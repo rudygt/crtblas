@@ -8,7 +8,7 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InSums {
-    int sums[]; // [34, M, N]
+    int sums[]; // [34, M, sum_stride]
 };
 
 layout(std430, binding = 1) readonly buffer InExpA {
@@ -30,6 +30,7 @@ layout(push_constant) uniform PC {
     uint stride_c;
     int  P;
     uint negate_out; // 1 to flip output sign (for alpha == -1.0 && beta == 0.0)
+    uint sum_stride; // INT32 row stride of sums (N rounded up to a multiple of 4)
 } pc;
 
 const uint MODULI34[34] = uint[34](
@@ -245,8 +246,8 @@ void main() {
     uint row = gl_GlobalInvocationID.y;
     if (row >= pc.M || col >= pc.N) return;
 
-    uint stride_ch = pc.M * pc.N;
-    uint idx = row * pc.N + col;
+    uint stride_ch = pc.M * pc.sum_stride;
+    uint idx = row * pc.sum_stride + col;
 
     int64_t a0 = 0l, a1 = 0l, a2 = 0l, a3 = 0l, a4 = 0l, a5 = 0l;
     double q_over_m = 0.0lf;

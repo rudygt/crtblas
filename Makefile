@@ -37,7 +37,16 @@ endif
 SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat reconstruct reconstruct_f128 native_fp64
 SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
-.PHONY: all clean
+# `make check` runs on Mesa's CPU Vulkan driver by default (no GPU needed; DP4A path only).
+# Use CHECK_DEVICE=<index or name> to test a real GPU, e.g. `make check CHECK_DEVICE=4070`.
+CHECK_DEVICE ?= llvmpipe
+CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
+ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
+    CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
+endif
+CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim check-fork
+
+.PHONY: all clean check check-device $(CHECKS)
 
 all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_qgemm
 
@@ -70,6 +79,40 @@ build/test_edge_cases: tests/test_edge_cases.cpp build/libcrtblas.so
 
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
+
+check: $(CHECKS)
+	@echo "ALL CHECKS PASS on '$(CHECK_DEVICE)'"
+
+check-device: all
+	@$(CHECK_ENV) ./build/test_edge_cases "$(CHECK_DEVICE)" >/dev/null 2>build/check-device.log || \
+	  { ! grep -q "Failed to open device" build/check-device.log || \
+	    { echo "No usable Vulkan device '$(CHECK_DEVICE)'. For the CPU driver, install mesa-vulkan-drivers."; exit 1; }; }
+
+check-edge: check-device
+	$(CHECK_ENV) ./build/test_edge_cases "$(CHECK_DEVICE)"
+
+check-fp64: check-device
+	$(CHECK_ENV) python3 tests/verify_all_gpus.py "$(CHECK_DEVICE)"
+
+check-fp128: check-device
+	$(CHECK_ENV) python3 tests/verify_f128_all_gpus.py "$(CHECK_DEVICE)"
+
+check-accuracy: check-device
+	$(CHECK_ENV) python3 tests/accuracy_report.py "$(CHECK_DEVICE)"
+
+# The shim falls back to CPU BLAS silently, so also require that calls were really offloaded.
+define run_shim
+	@$(CHECK_ENV) CRTBLAS_VERBOSE=1 $(2) LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so \
+	  python3 $(1) >build/$@.log 2>&1 || { cat build/$@.log; exit 1; }
+	@cat build/$@.log
+	@grep -q "Summary: offloaded=[1-9]" build/$@.log || { echo "FAIL $@: no call was offloaded"; exit 1; }
+endef
+
+check-shim: check-device
+	$(call run_shim,tests/test_numpy_shim.py,)
+
+check-fork: check-device
+	$(call run_shim,tests/test_fork_shim.py,CRTBLAS_ACCURACY=fast)
 
 clean:
 	rm -rf build

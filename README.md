@@ -202,10 +202,20 @@ Environment variables:
 - `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; adaptive spread guard derived from $P(K)$)*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
 - `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
+- `CRTBLAS_ALLOW_SOFT_DP4A=1` — Testing only: accept devices without hardware-accelerated DP4A, such as `llvmpipe`.
 - `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.
 
 ### 4. Verify & Benchmark Across GPUs
+
+`make check` runs the edge-case, bit-exactness, accuracy, shim and fork-safety tests. It needs NumPy but no GPU: by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
+
+```bash
+make -j check                      # CPU Vulkan driver
+make -j check CHECK_DEVICE=4070    # real GPU, including the Tensor Core path
+```
+
+Per-device verification and benchmarks:
 
 ```bash
 ./build/test_crtblas --list

@@ -34,6 +34,7 @@ struct GemmDp4aPC {
     uint32_t M_pad;
     uint32_t N_pad;
     uint32_t K_words;
+    uint32_t sum_stride;
 };
 
 struct ReconstructPC {
@@ -42,7 +43,7 @@ struct ReconstructPC {
     uint32_t stride_r;
     uint32_t stride_c;
     int32_t  P;
-    int32_t  _pad;
+    uint32_t sum_stride;
     double   alpha;
     double   beta;
 };
@@ -54,6 +55,7 @@ struct ReconstructF128PC {
     uint32_t stride_c;
     int32_t  P;
     uint32_t negate_out;
+    uint32_t sum_stride;
 };
 
 struct NativeFp64PC {
@@ -65,6 +67,12 @@ struct NativeFp64PC {
 
 static uint32_t round_up(uint32_t x, uint32_t a) {
     return ((x + a - 1u) / a) * a;
+}
+
+// Row stride (in INT32 elements) of the raw channel sums. Cooperative matrix stores need
+// 16-byte aligned pointers and strides, so rows are padded to a multiple of 4 elements.
+static uint32_t sums_row_stride(uint32_t N) {
+    return round_up(N, 4u);
 }
 
 static int32_t choose_scale_bits(int64_t K) {
@@ -240,10 +248,15 @@ static void query_device_info(VkInstance inst, VkPhysicalDevice pd, uint32_t idx
 
     info->has_fp64 = feats2.features.shaderFloat64 ? 1 : 0;
     info->has_int64 = feats2.features.shaderInt64 ? 1 : 0;
-    info->has_dp4a_signed = (api_13 && f13.shaderIntegerDotProduct &&
-                             dp_props.integerDotProduct4x8BitPackedSignedAccelerated) ? 1 : 0;
-    info->has_dp4a_unsigned = (api_13 && f13.shaderIntegerDotProduct &&
-                               dp_props.integerDotProduct4x8BitPackedUnsignedAccelerated) ? 1 : 0;
+    // Testing only: accept devices that support packed 4x8 dot products without hardware
+    // acceleration (e.g. Mesa llvmpipe), so the test suite can run without a GPU.
+    const char *soft_env = std::getenv("CRTBLAS_ALLOW_SOFT_DP4A");
+    bool allow_soft = soft_env && std::strcmp(soft_env, "1") == 0;
+    bool has_dp = api_13 && f13.shaderIntegerDotProduct;
+    info->has_dp4a_signed =
+        (has_dp && (allow_soft || dp_props.integerDotProduct4x8BitPackedSignedAccelerated)) ? 1 : 0;
+    info->has_dp4a_unsigned =
+        (has_dp && (allow_soft || dp_props.integerDotProduct4x8BitPackedUnsignedAccelerated)) ? 1 : 0;
     info->has_coop_matrix = (api_13 && check_nv_coopmat_s8_16x16x32(inst, pd, info->subgroup_size)) ? 1 : 0;
 }
 
@@ -527,7 +540,7 @@ struct crtblas_ctx {
             }
             if (!buf_ok(static_cast<uint64_t>(num_ch) * M_pad * K_words, sizeof(uint32_t)) ||
                 !buf_ok(static_cast<uint64_t>(num_ch) * N_pad * K_words, sizeof(uint32_t)) ||
-                !buf_ok(static_cast<uint64_t>(num_ch) * uM * uN, sizeof(int32_t))) {
+                !buf_ok(static_cast<uint64_t>(num_ch) * uM * sums_row_stride(static_cast<uint32_t>(uN)), sizeof(int32_t))) {
                 return false;
             }
         } else {
@@ -574,7 +587,7 @@ struct crtblas_ctx {
             VkDeviceSize szExpB = static_cast<VkDeviceSize>(N_pad) * sizeof(int32_t);
             VkDeviceSize szPackA = static_cast<VkDeviceSize>(num_ch) * M_pad * K_words * sizeof(uint32_t);
             VkDeviceSize szPackB = static_cast<VkDeviceSize>(num_ch) * N_pad * K_words * sizeof(uint32_t);
-            VkDeviceSize szSums  = static_cast<VkDeviceSize>(num_ch) * M * N * sizeof(int32_t);
+            VkDeviceSize szSums  = static_cast<VkDeviceSize>(num_ch) * M * sums_row_stride(N) * sizeof(int32_t);
 
             if (!ensure_buf(d_expA, szExpA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
             if (!ensure_buf(d_expB, szExpB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
@@ -648,7 +661,7 @@ struct crtblas_ctx {
         // 2. 34-channel INT8 GEMM (reuses exact same CoopMat / DP4A shader!)
         PipelineObj &gemm_pipe = use_coopmat ? pipe_coopmat : pipe_gemm;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.pipeline);
-        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words};
+        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
         vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
         vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, kNumModuliF128);
@@ -660,7 +673,7 @@ struct crtblas_ctx {
 
         // 3. Exact 34-channel CRT -> IEEE-754 binary128 reconstruction
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon_f128.pipeline);
-        ReconstructF128PC pcr{M, N, c_sr, c_sc, P, negate_out};
+        ReconstructF128PC pcr{M, N, c_sr, c_sc, P, negate_out, sums_row_stride(N)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon_f128.layout,
                                 0, 1, &ds_recon_f128, 0, nullptr);
         vkCmdPushConstants(cb, pipe_recon_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
@@ -716,7 +729,7 @@ struct crtblas_ctx {
         // 2. 16-channel INT8 GEMM in one single grid (Tensor Core coopmat or DP4A)
         PipelineObj &gemm_pipe = use_coopmat ? pipe_coopmat : pipe_gemm;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.pipeline);
-        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words};
+        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
         vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
         vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, kNumModuli);
@@ -728,7 +741,7 @@ struct crtblas_ctx {
 
         // 3. Exact CRT reconstruction
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.pipeline);
-        ReconstructPC pcr{M, N, c_sr, c_sc, P, 0, alpha, beta};
+        ReconstructPC pcr{M, N, c_sr, c_sc, P, sums_row_stride(N), alpha, beta};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.layout, 0, 1, &ds_recon, 0, nullptr);
         vkCmdPushConstants(cb, pipe_recon.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
         vkCmdDispatch(cb, (N + 15u) / 16u, (M + 15u) / 16u, 1);
@@ -1099,6 +1112,14 @@ void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread) {
     ctx->max_spread = max_spread;
 }
 
+// Copy padded [channels, M, sums_row_stride(N)] sums into the caller's compact [channels, M, N] array.
+static void unpack_sums(const int32_t *src, uint32_t channels, int64_t M, int64_t N, int32_t *dst) {
+    int64_t stride = sums_row_stride(static_cast<uint32_t>(N));
+    for (int64_t row = 0; row < static_cast<int64_t>(channels) * M; ++row) {
+        std::memcpy(dst + row * N, src + row * stride, static_cast<size_t>(N) * sizeof(int32_t));
+    }
+}
+
 static void pack_2d_to_contig(const double *src, int64_t outer, int64_t inner, int64_t ld, double *dst) {
     if (ld == inner) {
         std::memcpy(dst, src, static_cast<size_t>(outer * inner) * sizeof(double));
@@ -1296,7 +1317,7 @@ crtblas_status_t crtblas_dgemm_debug_sums(
         M, N, K, 1.0, A, K, B, N, 0.0, C_out, N, timing_out);
     if (st != CRTBLAS_OK || !raw_sums_out) return st;
 
-    VkDeviceSize szSums = static_cast<VkDeviceSize>(kNumModuli) * M * N * sizeof(int32_t);
+    VkDeviceSize szSums = static_cast<VkDeviceSize>(kNumModuli) * M * sums_row_stride(static_cast<uint32_t>(N)) * sizeof(int32_t);
     if (!ctx->ensure_buf(ctx->h_stage_down, szSums, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
@@ -1311,7 +1332,7 @@ crtblas_status_t crtblas_dgemm_debug_sums(
     vkCmdCopyBuffer(ctx->cmd, ctx->d_sums.buffer, ctx->h_stage_down.buffer, 1, &cp);
     vkEndCommandBuffer(ctx->cmd);
     if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
-    std::memcpy(raw_sums_out, ctx->h_stage_down.mapped, szSums);
+    unpack_sums(static_cast<const int32_t *>(ctx->h_stage_down.mapped), kNumModuli, M, N, raw_sums_out);
     return CRTBLAS_OK;
 }
 
@@ -1639,7 +1660,7 @@ crtblas_status_t crtblas_qgemm_debug_sums(
         M, N, K, one, A, K, B, N, zero, C_out, N, timing_out);
     if (st != CRTBLAS_OK || !raw_sums_out) return st;
 
-    VkDeviceSize szSums = static_cast<VkDeviceSize>(kNumModuliF128) * M * N * sizeof(int32_t);
+    VkDeviceSize szSums = static_cast<VkDeviceSize>(kNumModuliF128) * M * sums_row_stride(static_cast<uint32_t>(N)) * sizeof(int32_t);
     if (!ctx->ensure_buf(ctx->h_stage_down, szSums, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
@@ -1654,7 +1675,7 @@ crtblas_status_t crtblas_qgemm_debug_sums(
     vkCmdCopyBuffer(ctx->cmd, ctx->d_sums.buffer, ctx->h_stage_down.buffer, 1, &cp);
     vkEndCommandBuffer(ctx->cmd);
     if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
-    std::memcpy(raw_sums_out, ctx->h_stage_down.mapped, szSums);
+    unpack_sums(static_cast<const int32_t *>(ctx->h_stage_down.mapped), kNumModuliF128, M, N, raw_sums_out);
     return CRTBLAS_OK;
 }
 

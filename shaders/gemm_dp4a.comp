@@ -17,7 +17,7 @@ layout(std430, binding = 1) readonly buffer InB {
 };
 
 layout(std430, binding = 2) writeonly buffer OutC {
-    int C[];  // [16, M, N]
+    int C[];  // [channels, M, sum_stride]
 };
 
 layout(push_constant) uniform PC {
@@ -26,6 +26,7 @@ layout(push_constant) uniform PC {
     uint M_pad;
     uint N_pad;
     uint K_words; // multiple of 8 (BK = 32 INT8 elements)
+    uint sum_stride; // INT32 row stride of C: N rounded up to a multiple of 4
 } pc;
 
 // 64x64 output tile, BK=32 (8 uint words), +1 padding avoids shared-memory bank conflicts.
@@ -94,7 +95,7 @@ void main() {
         barrier();
     }
 
-    uint c_ch_base = ch * pc.M * pc.N;
+    uint c_ch_base = ch * pc.M * pc.sum_stride;
     uint r0 = tile_m + ty;
     uint r1 = r0 + 16u;
     uint r2 = r0 + 32u;
@@ -105,27 +106,27 @@ void main() {
     uint c3 = c0 + 48u;
 
     if (r0 < pc.M) {
-        if (c0 < pc.N) C[c_ch_base + r0 * pc.N + c0] = acc00;
-        if (c1 < pc.N) C[c_ch_base + r0 * pc.N + c1] = acc01;
-        if (c2 < pc.N) C[c_ch_base + r0 * pc.N + c2] = acc02;
-        if (c3 < pc.N) C[c_ch_base + r0 * pc.N + c3] = acc03;
+        if (c0 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c0] = acc00;
+        if (c1 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c1] = acc01;
+        if (c2 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c2] = acc02;
+        if (c3 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c3] = acc03;
     }
     if (r1 < pc.M) {
-        if (c0 < pc.N) C[c_ch_base + r1 * pc.N + c0] = acc10;
-        if (c1 < pc.N) C[c_ch_base + r1 * pc.N + c1] = acc11;
-        if (c2 < pc.N) C[c_ch_base + r1 * pc.N + c2] = acc12;
-        if (c3 < pc.N) C[c_ch_base + r1 * pc.N + c3] = acc13;
+        if (c0 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c0] = acc10;
+        if (c1 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c1] = acc11;
+        if (c2 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c2] = acc12;
+        if (c3 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c3] = acc13;
     }
     if (r2 < pc.M) {
-        if (c0 < pc.N) C[c_ch_base + r2 * pc.N + c0] = acc20;
-        if (c1 < pc.N) C[c_ch_base + r2 * pc.N + c1] = acc21;
-        if (c2 < pc.N) C[c_ch_base + r2 * pc.N + c2] = acc22;
-        if (c3 < pc.N) C[c_ch_base + r2 * pc.N + c3] = acc23;
+        if (c0 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c0] = acc20;
+        if (c1 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c1] = acc21;
+        if (c2 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c2] = acc22;
+        if (c3 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c3] = acc23;
     }
     if (r3 < pc.M) {
-        if (c0 < pc.N) C[c_ch_base + r3 * pc.N + c0] = acc30;
-        if (c1 < pc.N) C[c_ch_base + r3 * pc.N + c1] = acc31;
-        if (c2 < pc.N) C[c_ch_base + r3 * pc.N + c2] = acc32;
-        if (c3 < pc.N) C[c_ch_base + r3 * pc.N + c3] = acc33;
+        if (c0 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c0] = acc30;
+        if (c1 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c1] = acc31;
+        if (c2 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c2] = acc32;
+        if (c3 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c3] = acc33;
     }
 }
