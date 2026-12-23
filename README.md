@@ -59,6 +59,47 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 | Stock NumPy (Ryzen 7800X3D, AVX-512 OpenBLAS) | 303.32 ms | 453 GFLOPS |
 | Stock NumPy + `LD_PRELOAD=build/libcrtblas_shim.so` (RTX 4070 Ti SUPER) | **78.11 ms** | **1.76 TFLOPS** (**3.88×** speedup E2E) |
 
+### 4. Real-World Scientific Workload: Quantum Chemistry (`PySCF`)
+
+Reproducible scripts: [`benchmarks/bench_pyscf_qc.py`](benchmarks/bench_pyscf_qc.py) (end-to-end unmodified PySCF via `LD_PRELOAD`) and [`benchmarks/bench_pyscf_gpu_vs_gpu.py`](benchmarks/bench_pyscf_gpu_vs_gpu.py) (GPU-resident real PySCF DF-MP2 contractions `L_i^T @ L_j` vs. **NVIDIA cuBLAS 12.9** `cublasDgemm_v2` and Vulkan Native FP64).
+
+#### 4a. Unmodified PySCF End-to-End (`LD_PRELOAD`, zero code changes) vs. 16-Thread AVX-512 OpenBLAS
+
+Run with `CRTBLAS_DEVICE=4070 CRTBLAS_ACCURACY=fast` (Ryzen 7800X3D 16-thread OpenBLAS baseline; chemical accuracy = $1.6 \times 10^{-3}\text{ Ha} = 1.0\text{ kcal/mol}$):
+
+| Molecule / Basis | Atoms / AOs | Offloaded | CPU DF-MP2 | `crtblas` 4070 DF-MP2 | **DF-MP2 Speedup** | Full Pipeline (RHF+MP2) | $\|\Delta E\|$ (Ha) | $\|\Delta E\|$ (kcal/mol) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Naphthalene** ($\text{C}_{10}\text{H}_8$) / `cc-pVQZ` | 18 / 790 | 1.40 TF | 4.25 s | **2.81 s** | **1.51×** | 25.44 s → 26.68 s (0.95×) | `1.48e-12` | `9.27e-10` |
+| **Anthracene** ($\text{C}_{14}\text{H}_{10}$) / `cc-pVQZ` | 24 / 1,070 | 5.42 TF | 15.83 s | **7.78 s** | **2.03×** | 70.72 s → **58.52 s** (**1.21×**) | `7.96e-13` | `4.99e-10` |
+| **Coronene** ($\text{C}_{24}\text{H}_{12}$) / `def2-TZVP` | 36 / 816 | 6.33 TF | 19.36 s | **9.15 s** | **2.12×** | 66.65 s → **50.88 s** (**1.31×**) | `2.27e-13` | `1.43e-10` |
+| **Ovalene** ($\text{C}_{32}\text{H}_{14}$) / `def2-TZVP` | 46 / 1,076 | **23.95 TF** | 70.93 s | **28.05 s** | **2.53×** | 228.49 s → **167.21 s** (**1.37×**) | `2.05e-12` | `1.28e-09` |
+
+Additional unmodified PySCF runs:
+- **Gold-standard `CCSD(T)` (`Naphthalene / cc-pVDZ`, 7.29 TFLOPs offloaded):** CCSD `83.64 s → 74.07 s` (**1.13×**), $|\Delta E_{\text{CCSD}}| = 1.0 \times 10^{-12}\text{ Ha}$, $|\Delta E_{\text{(T)}}| = 0.0\text{ Ha}$ (12 digits exact).
+- **GTX 1080 (90 W) on `Coronene / def2-TZVP` (6.33 TFLOPs offloaded):** DF-MP2 `25.88 s` vs. `19.34 s` on 16-thread Zen 4 AVX-512 (`0.75×`, $|\Delta E| = 2.84 \times 10^{-12}\text{ Ha}$).
+
+#### 4b. Direct GPU-vs-GPU: `crtblas` Ozaki-II vs. NVIDIA cuBLAS 12.9 (`cublasDgemm_v2`) & Vulkan Native FP64
+
+Measured GPU-resident on real PySCF DF-MP2 3-center MO integral slices $L_i^T L_j$ (producing exact $(ia|jb)$ blocks):
+
+| Molecule / Basis | Contraction Shape (`pairs`) | NVIDIA cuBLAS 12.9 FP64 | Vulkan Native FP64 | **`crtblas` Ozaki-II** | **vs. cuBLAS 12** | **vs. CPU (16T)** | Rel. Frob. Err (cuBLAS → `crtblas`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **RTX 4070 Ti SUPER** (Ada, `CoopMat`) | | | | | | | |
+| Naphthalene / `cc-pVQZ` | `756×756×1468` (300) | 513 GF (`3.27 ms`) | 644 GF (`2.60 ms`) | **3,633 GF (`0.46 ms`)** | **7.08×** | **6.99×** | `1.12e-15` → **`4.61e-16`** |
+| Coronene / `def2-TZVP` | `737×737×2016` (1,485) | 489 GF (`4.48 ms`) | 614 GF (`3.57 ms`) | **4,103 GF (`0.53 ms`)** | **8.38×** | **8.06×** | `1.39e-15` → **`5.14e-16`** |
+| Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | 552 GF (`7.56 ms`) | 666 GF (`6.27 ms`) | **4,710 GF (`0.89 ms`)** | **8.53×** | **9.53×** | `1.34e-15` → **`4.82e-16`** |
+| Ovalene / `def2-TZVP` | `971×971×2652` (2,556) | 577 GF (`8.67 ms`) | 640 GF (`7.81 ms`) | **4,799 GF (`1.04 ms`)** | **8.32×** | **8.83×** | `8.00e-16` → **`5.39e-16`** |
+| **GTX 1080** (Pascal, 90 W, `DP4A`) | | | | | | | |
+| Naphthalene / `cc-pVQZ` | `756×756×1468` (300) | 242 GF (`6.94 ms`) | 193 GF (`8.68 ms`) | **534 GF (`3.14 ms`)** | **2.21×** | **1.03×** | `5.23e-16` → **`4.61e-16`** |
+| Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | 214 GF (`19.53 ms`) | 202 GF (`20.66 ms`) | **390 GF (`10.71 ms`)** | **1.82×** | 0.79× | `1.34e-15` → **`4.82e-16`** |
+| Ovalene / `def2-TZVP` | `971×971×2652` (2,556) | 195 GF (`25.68 ms`) | 198 GF (`25.30 ms`) | **291 GF (`17.18 ms`)** | **1.50×** | 0.54× | `1.64e-15` → **`5.39e-16`** |
+| **AMD Radeon iGPU** (RADV, 2 CU, `DP4A`) | | | | | | | |
+| Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | — | 33.6 GF (`124.2 ms`) | **49.9 GF (`83.6 ms`)** | — | 0.10× (`1.49×` vs Vk) | `1.34e-15` → **`4.82e-16`** |
+
+On **Ovalene** (12.78 TFLOPs of DF-MP2 contractions), projected GPU-resident compute time drops from **22.15 s** (NVIDIA cuBLAS 12.9 FP64) / **23.52 s** (16-thread AVX-512 CPU) to **2.66 s** (**8.32× faster than cuBLAS 12.9**), while producing **lower Frobenius error than cuBLAS 12.9** (`5.39e-16` vs. `8.00e-16`) because Ozaki-II accumulates all $K=2652$ products with exact integer arithmetic before a single final IEEE-754 rounding.
+
+> **Practical accuracy note for Quantum Chemistry:** Symmetry-forbidden and long-range orbital elements in real quantum chemistry tensors are typically numerical noise at $10^{-18}\text{–}10^{-29}$ alongside $O(1)$ amplitudes (`spread = 62–95`). In `CRTBLAS_ACCURACY=accurate`, the adaptive exponent-spread guard detects those tiny entries and falls back (`1,644 / 1,644` calls on `naphthalene_qz`). Because PySCF itself screens integrals at $10^{-12}$ and physical amplitudes are well-conditioned, `CRTBLAS_ACCURACY=fast` (which retains NaN/Inf guards while letting sub-$2^{-56}$ noise quantize to zero) reproduces all DF-RHF, DF-MP2, CCSD, and CCSD(T) energies to **$2 \times 10^{-13}\text{–}2 \times 10^{-12}\text{ Ha}$** (~$10^9\times$ tighter than chemical accuracy).
+
 ### Accuracy & Numerical Contract
 
 It is important to distinguish four separate layers of correctness in Ozaki Scheme II:
@@ -139,6 +180,7 @@ Or configure persistently in `~/.flexiblasrc`:
 device = 4070
 accuracy = accurate
 min_ops = 134217728
+min_ai = 32
 verbose = 1
 ```
 
@@ -156,6 +198,7 @@ LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
 Environment variables:
 - `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
 - `CRTBLAS_MIN_OPS` — Minimum $M \cdot N \cdot K$ to offload to GPU (default: `134217728` $\approx 512^3$). Smaller calls pass through to CPU BLAS.
+- `CRTBLAS_MIN_AI` — Minimum arithmetic intensity $\frac{2MNK}{8(MK + KN + MN)}$ in FLOPs/byte to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
 - `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; adaptive spread guard derived from $P(K)$)*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
 - `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
@@ -171,6 +214,9 @@ python3 tests/verify_f128_all_gpus.py 4070 1080 radv
 ./build/test_edge_cases 4070
 ./build/test_qgemm --bench 4070 7 128 256 512 1024 2048 4096
 ./build/test_crtblas --bench 4070 7 128 512 1024 2048 4096
+# Quantum Chemistry (requires PySCF; optional nvidia-cublas-cu12 for cuBLAS comparison):
+python3 benchmarks/bench_pyscf_qc.py --compare naphthalene_qz anthracene_qz coronene_tz ovalene_tz --device 4070 --accuracy fast
+python3 benchmarks/bench_pyscf_gpu_vs_gpu.py --devices 4070 1080 radv
 ```
 
 ---

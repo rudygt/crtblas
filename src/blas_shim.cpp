@@ -61,6 +61,7 @@ struct ShimState {
     bool verbose = false;
     bool forked_child = false;
     int64_t min_ops = 512LL * 512LL * 512LL; // 134M MACs (~N=512 cube)
+    double min_ai = 32.0;                    // Minimum arithmetic intensity (FLOPs/byte) to amortize PCIe
     crtblas_accuracy_t accuracy = CRTBLAS_ACCURACY_ACCURATE;
     bool has_explicit_spread = false;
     uint32_t max_spread = 0u;
@@ -89,6 +90,10 @@ struct ShimState {
         if (const char *e = std::getenv("CRTBLAS_MIN_OPS")) {
             long long v = std::atoll(e);
             if (v >= 0) min_ops = v;
+        }
+        if (const char *e = std::getenv("CRTBLAS_MIN_AI")) {
+            double v = std::atof(e);
+            if (v >= 0.0) min_ai = v;
         }
         if (const char *e = std::getenv("CRTBLAS_ACCURACY")) {
             if (std::strcmp(e, "fast") == 0) {
@@ -256,7 +261,11 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     }
 
     double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    if (ops < static_cast<double>(st.min_ops)) {
+    double bytes = 8.0 * (static_cast<double>(M) * static_cast<double>(K) +
+                          static_cast<double>(K) * static_cast<double>(N) +
+                          static_cast<double>(M) * static_cast<double>(N));
+    double ai = (bytes > 0.0) ? (2.0 * ops / bytes) : 0.0;
+    if (ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
         st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&st.mu);
         return false;

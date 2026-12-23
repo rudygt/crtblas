@@ -59,6 +59,7 @@ flexiblas_option_t flexiblas_options[] = {
     {"device",     "Vulkan device index or name substring (default: auto)",          FLEXIBLAS_OPTIONS_STRING, ""},
     {"accuracy",   "Accuracy mode: fast, accurate, or strict (default: accurate)",   FLEXIBLAS_OPTIONS_STRING, "accurate"},
     {"min_ops",    "Minimum M*N*K to offload to GPU (default: 134217728)",           FLEXIBLAS_OPTIONS_INT,    "134217728"},
+    {"min_ai",     "Minimum arithmetic intensity FLOPs/byte (default: 32)",          FLEXIBLAS_OPTIONS_INT,    "32"},
     {"max_spread", "Optional explicit max row/col exponent spread (-1 = adaptive)",  FLEXIBLAS_OPTIONS_INT,    "-1"},
     {"verbose",    "Print offload timings and exit summary (0 or 1)",                FLEXIBLAS_OPTIONS_INT,    "0"},
     {nullptr,      nullptr,                                                          FLEXIBLAS_OPTIONS_INT,    nullptr}
@@ -99,6 +100,7 @@ struct HookState {
     bool verbose = false;
     bool forked_child = false;
     int64_t min_ops = 512LL * 512LL * 512LL;
+    double min_ai = 32.0;
     crtblas_accuracy_t accuracy = CRTBLAS_ACCURACY_ACCURATE;
     bool has_explicit_spread = false;
     uint32_t max_spread = 0u;
@@ -129,6 +131,9 @@ struct HookState {
         int iv = 0;
         if (get_int(cfg, HOOK_CFG_STR, "min_ops", &iv) == 0 && iv >= 0) {
             min_ops = iv;
+        }
+        if (get_int(cfg, HOOK_CFG_STR, "min_ai", &iv) == 0 && iv >= 0) {
+            min_ai = static_cast<double>(iv);
         }
         if (get_int(cfg, HOOK_CFG_STR, "max_spread", &iv) == 0 && iv >= 0) {
             has_explicit_spread = true;
@@ -166,6 +171,10 @@ struct HookState {
         if (const char *e = std::getenv("CRTBLAS_MIN_OPS")) {
             long long v = std::atoll(e);
             if (v >= 0) min_ops = v;
+        }
+        if (const char *e = std::getenv("CRTBLAS_MIN_AI")) {
+            double v = std::atof(e);
+            if (v >= 0.0) min_ai = v;
         }
         if (const char *e = std::getenv("CRTBLAS_ACCURACY")) {
             if (std::strcmp(e, "fast") == 0) accuracy = CRTBLAS_ACCURACY_FAST;
@@ -249,7 +258,11 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     }
 
     double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    if (ops < static_cast<double>(st.min_ops)) {
+    double bytes = 8.0 * (static_cast<double>(M) * static_cast<double>(K) +
+                          static_cast<double>(K) * static_cast<double>(N) +
+                          static_cast<double>(M) * static_cast<double>(N));
+    double ai = (bytes > 0.0) ? (2.0 * ops / bytes) : 0.0;
+    if (ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
         st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&st.mu);
         return false;
