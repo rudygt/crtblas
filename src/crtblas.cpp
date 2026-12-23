@@ -15,6 +15,7 @@
 namespace {
 
 constexpr uint32_t kNumModuli = 16;
+constexpr uint32_t kNumModuliF128 = 34;
 
 struct SplitPC {
     uint32_t rows;
@@ -46,6 +47,15 @@ struct ReconstructPC {
     double   beta;
 };
 
+struct ReconstructF128PC {
+    uint32_t M;
+    uint32_t N;
+    uint32_t stride_r;
+    uint32_t stride_c;
+    int32_t  P;
+    uint32_t negate_out;
+};
+
 struct NativeFp64PC {
     uint32_t M;
     uint32_t N;
@@ -65,6 +75,44 @@ static int32_t choose_scale_bits(int64_t K) {
     if (p > 56) p = 56;
     if (p < 48) p = 48;
     return p;
+}
+
+static int32_t choose_scale_bits_f128(int64_t K) {
+    // M34_PROD ~ 2^254.9536; require K * 2^(2P) < M34 / 4 => 2P + log2(K) <= 252.5
+    if (K <= 1) return 120;
+    double max_p = std::floor((252.5 - std::log2(static_cast<double>(K))) * 0.5);
+    int32_t p = static_cast<int32_t>(max_p);
+    if (p > 120) p = 120;
+    if (p < 114) p = 114;
+    return p;
+}
+
+static bool f128_is_finite(crtblas_f128_t x) {
+    return ((x.hi >> 48) & 0x7FFFu) != 0x7FFFu;
+}
+
+static bool f128_is_zero(crtblas_f128_t x) {
+    return ((x.hi & 0x7FFFFFFFFFFFFFFFull) | x.lo) == 0ull;
+}
+
+static bool f128_is_pos_one(crtblas_f128_t x) {
+    return x.lo == 0ull && x.hi == 0x3FFF000000000000ull;
+}
+
+static bool f128_is_neg_one(crtblas_f128_t x) {
+    return x.lo == 0ull && x.hi == 0xBFFF000000000000ull;
+}
+
+static __float128 to_q(crtblas_f128_t x) {
+    __float128 q{};
+    std::memcpy(&q, &x, sizeof(q));
+    return q;
+}
+
+static crtblas_f128_t from_q(__float128 q) {
+    crtblas_f128_t x{};
+    std::memcpy(&x, &q, sizeof(x));
+    return x;
 }
 
 static std::string to_lower(const std::string &s) {
@@ -223,15 +271,20 @@ struct crtblas_ctx {
 
     bool use_coopmat = false;
     PipelineObj pipe_split;
+    PipelineObj pipe_split_f128;
     PipelineObj pipe_gemm;
     PipelineObj pipe_coopmat;
     PipelineObj pipe_recon;
+    PipelineObj pipe_recon_f128;
     PipelineObj pipe_native;
 
     VkDescriptorSet ds_split_a = VK_NULL_HANDLE;
     VkDescriptorSet ds_split_b = VK_NULL_HANDLE;
+    VkDescriptorSet ds_split_f128_a = VK_NULL_HANDLE;
+    VkDescriptorSet ds_split_f128_b = VK_NULL_HANDLE;
     VkDescriptorSet ds_gemm = VK_NULL_HANDLE;
     VkDescriptorSet ds_recon = VK_NULL_HANDLE;
+    VkDescriptorSet ds_recon_f128 = VK_NULL_HANDLE;
     VkDescriptorSet ds_native = VK_NULL_HANDLE;
 
     // Reusable buffers
@@ -416,7 +469,8 @@ struct crtblas_ctx {
         return vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
     }
 
-    bool check_limits(int64_t M, int64_t N, int64_t K, bool need_ozaki) const {
+    bool check_limits_n(int64_t M, int64_t N, int64_t K, bool need_ozaki,
+                        uint32_t num_ch, uint64_t elem_bytes) const {
         if (M <= 0 || N <= 0 || K <= 0) return false;
         if (need_ozaki && K > 131071) return false;
         if (M > UINT32_MAX / 2 || N > UINT32_MAX / 2 || K > UINT32_MAX / 2) return false;
@@ -432,9 +486,9 @@ struct crtblas_ctx {
             return true;
         };
 
-        if (!buf_ok(uM * uK, sizeof(double)) ||
-            !buf_ok(uK * uN, sizeof(double)) ||
-            !buf_ok(uM * uN, sizeof(double))) {
+        if (!buf_ok(uM * uK, elem_bytes) ||
+            !buf_ok(uK * uN, elem_bytes) ||
+            !buf_ok(uM * uN, elem_bytes)) {
             return false;
         }
         if (need_ozaki) {
@@ -448,14 +502,14 @@ struct crtblas_ctx {
             if (M_pad > max_wg_count[0] || N_pad > max_wg_count[0] ||
                 (N_pad / tile_mn) > max_wg_count[0] ||
                 (M_pad / tile_mn) > max_wg_count[1] ||
-                kNumModuli > max_wg_count[2] ||
+                num_ch > max_wg_count[2] ||
                 ((uN + 15ull) / 16ull) > max_wg_count[0] ||
                 ((uM + 15ull) / 16ull) > max_wg_count[1]) {
                 return false;
             }
-            if (!buf_ok(static_cast<uint64_t>(kNumModuli) * M_pad * K_words, sizeof(uint32_t)) ||
-                !buf_ok(static_cast<uint64_t>(kNumModuli) * N_pad * K_words, sizeof(uint32_t)) ||
-                !buf_ok(static_cast<uint64_t>(kNumModuli) * uM * uN, sizeof(int32_t))) {
+            if (!buf_ok(static_cast<uint64_t>(num_ch) * M_pad * K_words, sizeof(uint32_t)) ||
+                !buf_ok(static_cast<uint64_t>(num_ch) * N_pad * K_words, sizeof(uint32_t)) ||
+                !buf_ok(static_cast<uint64_t>(num_ch) * uM * uN, sizeof(int32_t))) {
                 return false;
             }
         } else {
@@ -467,6 +521,10 @@ struct crtblas_ctx {
         return true;
     }
 
+    bool check_limits(int64_t M, int64_t N, int64_t K, bool need_ozaki) const {
+        return check_limits_n(M, N, K, need_ozaki, kNumModuli, sizeof(double));
+    }
+
     uint64_t ts_delta(uint64_t end_v, uint64_t start_v) const {
         if (timestamp_valid_bits == 0) return 0;
         if (timestamp_valid_bits >= 64) return end_v - start_v;
@@ -474,10 +532,11 @@ struct crtblas_ctx {
         return (end_v - start_v) & mask;
     }
 
-    bool allocate_workspace(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki) {
-        VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(double);
-        VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(double);
-        VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(double);
+    bool allocate_workspace_n(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki,
+                              uint32_t num_ch, uint64_t elem_bytes) {
+        VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * elem_bytes;
+        VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * elem_bytes;
+        VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * elem_bytes;
         VkBufferUsageFlags dev_usage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -495,9 +554,9 @@ struct crtblas_ctx {
 
             VkDeviceSize szExpA = static_cast<VkDeviceSize>(M_pad) * sizeof(int32_t);
             VkDeviceSize szExpB = static_cast<VkDeviceSize>(N_pad) * sizeof(int32_t);
-            VkDeviceSize szPackA = static_cast<VkDeviceSize>(kNumModuli) * M_pad * K_words * sizeof(uint32_t);
-            VkDeviceSize szPackB = static_cast<VkDeviceSize>(kNumModuli) * N_pad * K_words * sizeof(uint32_t);
-            VkDeviceSize szSums  = static_cast<VkDeviceSize>(kNumModuli) * M * N * sizeof(int32_t);
+            VkDeviceSize szPackA = static_cast<VkDeviceSize>(num_ch) * M_pad * K_words * sizeof(uint32_t);
+            VkDeviceSize szPackB = static_cast<VkDeviceSize>(num_ch) * N_pad * K_words * sizeof(uint32_t);
+            VkDeviceSize szSums  = static_cast<VkDeviceSize>(num_ch) * M * N * sizeof(int32_t);
 
             if (!ensure_buf(d_expA, szExpA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
             if (!ensure_buf(d_expB, szExpB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
@@ -506,13 +565,92 @@ struct crtblas_ctx {
             if (!ensure_buf(d_sums, szSums, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
             if (!ensure_buf(d_flags, 64, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
 
-            bind_buffers(ds_split_a, {d_A.buffer, d_expA.buffer, d_packA.buffer, d_flags.buffer});
-            bind_buffers(ds_split_b, {d_B.buffer, d_expB.buffer, d_packB.buffer, d_flags.buffer});
+            if (num_ch == kNumModuli) {
+                bind_buffers(ds_split_a, {d_A.buffer, d_expA.buffer, d_packA.buffer, d_flags.buffer});
+                bind_buffers(ds_split_b, {d_B.buffer, d_expB.buffer, d_packB.buffer, d_flags.buffer});
+                bind_buffers(ds_recon, {d_sums.buffer, d_expA.buffer, d_expB.buffer, d_C.buffer});
+            } else {
+                bind_buffers(ds_split_f128_a, {d_A.buffer, d_expA.buffer, d_packA.buffer, d_flags.buffer});
+                bind_buffers(ds_split_f128_b, {d_B.buffer, d_expB.buffer, d_packB.buffer, d_flags.buffer});
+                bind_buffers(ds_recon_f128, {d_sums.buffer, d_expA.buffer, d_expB.buffer, d_C.buffer});
+            }
             bind_buffers(ds_gemm, {d_packA.buffer, d_packB.buffer, d_sums.buffer});
-            bind_buffers(ds_recon, {d_sums.buffer, d_expA.buffer, d_expB.buffer, d_C.buffer});
         }
         bind_buffers(ds_native, {d_A.buffer, d_B.buffer, d_C.buffer});
         return true;
+    }
+
+    bool allocate_workspace(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki) {
+        return allocate_workspace_n(M, N, K, need_ozaki, kNumModuli, sizeof(double));
+    }
+
+    void record_ozaki_f128_compute(VkCommandBuffer cb,
+                                   uint32_t M, uint32_t N, uint32_t K,
+                                   uint32_t a_sr, uint32_t a_sk,
+                                   uint32_t b_sr, uint32_t b_sk,
+                                   uint32_t c_sr, uint32_t c_sc,
+                                   int32_t P, uint32_t negate_out,
+                                   bool with_timestamps) {
+        uint32_t tile_mn = use_coopmat ? 128u : 64u;
+        uint32_t tile_k  = use_coopmat ? 64u  : 32u;
+        uint32_t M_pad = round_up(M, tile_mn);
+        uint32_t N_pad = round_up(N, tile_mn);
+        uint32_t K_pad = round_up(K, tile_k);
+        uint32_t K_words = K_pad / 4u;
+
+        vkCmdFillBuffer(cb, d_flags.buffer, 0, 16, 0u);
+        mem_barrier(cb);
+
+        bool do_ts = with_timestamps && (timestamp_valid_bits > 0);
+        if (do_ts) {
+            vkCmdResetQueryPool(cb, query_pool, 0, 4);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool, 0);
+        }
+
+        // 1. Split A and B into 34 INT8 residue planes
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.pipeline);
+        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, max_spread};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.layout,
+                                0, 1, &ds_split_f128_a, 0, nullptr);
+        vkCmdPushConstants(cb, pipe_split_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pca), &pca);
+        vkCmdDispatch(cb, M_pad, 1, 1);
+
+        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, max_spread};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.layout,
+                                0, 1, &ds_split_f128_b, 0, nullptr);
+        vkCmdPushConstants(cb, pipe_split_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcb), &pcb);
+        vkCmdDispatch(cb, N_pad, 1, 1);
+
+        mem_barrier(cb);
+        if (do_ts) {
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 1);
+        }
+
+        // 2. 34-channel INT8 GEMM (reuses exact same CoopMat / DP4A shader!)
+        PipelineObj &gemm_pipe = use_coopmat ? pipe_coopmat : pipe_gemm;
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.pipeline);
+        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
+        vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
+        vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, kNumModuliF128);
+
+        mem_barrier(cb);
+        if (do_ts) {
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 2);
+        }
+
+        // 3. Exact 34-channel CRT -> IEEE-754 binary128 reconstruction
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon_f128.pipeline);
+        ReconstructF128PC pcr{M, N, c_sr, c_sc, P, negate_out};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon_f128.layout,
+                                0, 1, &ds_recon_f128, 0, nullptr);
+        vkCmdPushConstants(cb, pipe_recon_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
+        vkCmdDispatch(cb, (N + 15u) / 16u, (M + 15u) / 16u, 1);
+
+        mem_barrier(cb);
+        if (do_ts) {
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, 3);
+        }
     }
 
     void record_ozaki_compute(VkCommandBuffer cb,
@@ -827,10 +965,14 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
 
     if (!ctx->create_pipeline(ctx->pipe_split, crtblas_spv::split_matrix_words,
                               crtblas_spv::split_matrix_size, 4, sizeof(SplitPC)) ||
+        !ctx->create_pipeline(ctx->pipe_split_f128, crtblas_spv::split_f128_words,
+                              crtblas_spv::split_f128_size, 4, sizeof(SplitPC)) ||
         !ctx->create_pipeline(ctx->pipe_gemm, crtblas_spv::gemm_dp4a_words,
                               crtblas_spv::gemm_dp4a_size, 3, sizeof(GemmDp4aPC)) ||
         !ctx->create_pipeline(ctx->pipe_recon, crtblas_spv::reconstruct_words,
                               crtblas_spv::reconstruct_size, 4, sizeof(ReconstructPC)) ||
+        !ctx->create_pipeline(ctx->pipe_recon_f128, crtblas_spv::reconstruct_f128_words,
+                              crtblas_spv::reconstruct_f128_size, 4, sizeof(ReconstructF128PC)) ||
         !ctx->create_pipeline(ctx->pipe_native, crtblas_spv::native_fp64_words,
                               crtblas_spv::native_fp64_size, 3, sizeof(NativeFp64PC))) {
         crtblas_destroy(ctx);
@@ -843,10 +985,10 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         }
     }
 
-    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32};
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 8;
+    dpci.maxSets = 12;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
     if (vkCreateDescriptorPool(ctx->device, &dpci, nullptr, &ctx->desc_pool) != VK_SUCCESS) {
@@ -854,28 +996,34 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         return nullptr;
     }
 
-    VkDescriptorSetLayout dsls[5] = {
+    VkDescriptorSetLayout dsls[8] = {
         ctx->pipe_split.dsl,
         ctx->pipe_split.dsl,
+        ctx->pipe_split_f128.dsl,
+        ctx->pipe_split_f128.dsl,
         ctx->pipe_gemm.dsl,
         ctx->pipe_recon.dsl,
+        ctx->pipe_recon_f128.dsl,
         ctx->pipe_native.dsl,
     };
-    VkDescriptorSet sets[5] = {};
+    VkDescriptorSet sets[8] = {};
     VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = ctx->desc_pool;
-    dsai.descriptorSetCount = 5;
+    dsai.descriptorSetCount = 8;
     dsai.pSetLayouts = dsls;
     if (vkAllocateDescriptorSets(ctx->device, &dsai, sets) != VK_SUCCESS) {
         crtblas_destroy(ctx);
         return nullptr;
     }
-    ctx->ds_split_a = sets[0];
-    ctx->ds_split_b = sets[1];
-    ctx->ds_gemm    = sets[2];
-    ctx->ds_recon   = sets[3];
-    ctx->ds_native  = sets[4];
+    ctx->ds_split_a      = sets[0];
+    ctx->ds_split_b      = sets[1];
+    ctx->ds_split_f128_a = sets[2];
+    ctx->ds_split_f128_b = sets[3];
+    ctx->ds_gemm         = sets[4];
+    ctx->ds_recon        = sets[5];
+    ctx->ds_recon_f128   = sets[6];
+    ctx->ds_native       = sets[7];
 
     return ctx;
 }
@@ -896,9 +1044,11 @@ void crtblas_destroy(crtblas_ctx_t *ctx) {
         ctx->destroy_buf(ctx->h_stage_up);
         ctx->destroy_buf(ctx->h_stage_down);
         ctx->destroy_pipeline(ctx->pipe_split);
+        ctx->destroy_pipeline(ctx->pipe_split_f128);
         ctx->destroy_pipeline(ctx->pipe_gemm);
         ctx->destroy_pipeline(ctx->pipe_coopmat);
         ctx->destroy_pipeline(ctx->pipe_recon);
+        ctx->destroy_pipeline(ctx->pipe_recon_f128);
         ctx->destroy_pipeline(ctx->pipe_native);
         if (ctx->desc_pool) vkDestroyDescriptorPool(ctx->device, ctx->desc_pool, nullptr);
         if (ctx->query_pool) vkDestroyQueryPool(ctx->device, ctx->query_pool, nullptr);
@@ -1225,6 +1375,320 @@ crtblas_status_t crtblas_bench_resident(
             t.total_gpu_ms = static_cast<double>(ctx->ts_delta(ts[1], ts[0])) *
                              static_cast<double>(ctx->timestamp_period_ns) * 1e-6;
         }
+        if (it >= warmup_iters) {
+            samples.push_back(t.total_gpu_ms);
+            last_t = t;
+        }
+    }
+
+    if (C_out) {
+        if (!ctx->ensure_buf(ctx->h_stage_down, szC, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
+            return CRTBLAS_ERR_VULKAN;
+        }
+        vkResetCommandBuffer(ctx->cmd, 0);
+        vkBeginCommandBuffer(ctx->cmd, &bi);
+        VkBufferCopy rC{0, 0, szC};
+        vkCmdCopyBuffer(ctx->cmd, ctx->d_C.buffer, ctx->h_stage_down.buffer, 1, &rC);
+        vkEndCommandBuffer(ctx->cmd);
+        if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
+        std::memcpy(C_out, ctx->h_stage_down.mapped, szC);
+    }
+
+    std::sort(samples.begin(), samples.end());
+    if (median_ms_out) {
+        size_t mid = samples.size() / 2;
+        *median_ms_out = (samples.size() % 2 == 1)
+                             ? samples[mid]
+                             : 0.5 * (samples[mid - 1] + samples[mid]);
+    }
+    if (last_timing_out) *last_timing_out = last_t;
+    return CRTBLAS_OK;
+}
+
+static void pack_2d_f128(const crtblas_f128_t *src, int64_t outer, int64_t inner, int64_t ld, crtblas_f128_t *dst) {
+    if (ld == inner) {
+        std::memcpy(dst, src, static_cast<size_t>(outer * inner) * sizeof(crtblas_f128_t));
+    } else {
+        for (int64_t i = 0; i < outer; ++i) {
+            std::memcpy(dst + i * inner, src + i * ld, static_cast<size_t>(inner) * sizeof(crtblas_f128_t));
+        }
+    }
+}
+
+static void unpack_2d_f128(const crtblas_f128_t *src, int64_t outer, int64_t inner, int64_t ld, crtblas_f128_t *dst) {
+    if (ld == inner) {
+        std::memcpy(dst, src, static_cast<size_t>(outer * inner) * sizeof(crtblas_f128_t));
+    } else {
+        for (int64_t i = 0; i < outer; ++i) {
+            std::memcpy(dst + i * ld, src + i * inner, static_cast<size_t>(inner) * sizeof(crtblas_f128_t));
+        }
+    }
+}
+
+crtblas_status_t crtblas_qgemm(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_trans_t transa,
+    crtblas_trans_t transb,
+    int64_t M, int64_t N, int64_t K,
+    crtblas_f128_t alpha,
+    const crtblas_f128_t *A, int64_t lda,
+    const crtblas_f128_t *B, int64_t ldb,
+    crtblas_f128_t beta,
+    crtblas_f128_t *C, int64_t ldc,
+    crtblas_timing_t *timing_out)
+{
+    if (!ctx || !A || !B || !C || M <= 0 || N <= 0 || K <= 0) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+    if ((layout != CRTBLAS_ROW_MAJOR && layout != CRTBLAS_COL_MAJOR) ||
+        (transa != CRTBLAS_NO_TRANS && transa != CRTBLAS_TRANS) ||
+        (transb != CRTBLAS_NO_TRANS && transb != CRTBLAS_TRANS)) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+    if (!f128_is_finite(alpha) || !f128_is_finite(beta)) {
+        return CRTBLAS_ERR_FALLBACK;
+    }
+
+    auto t_start = std::chrono::steady_clock::now();
+    if (timing_out) std::memset(timing_out, 0, sizeof(*timing_out));
+
+    bool row_major = (layout == CRTBLAS_ROW_MAJOR);
+    bool ta = (transa == CRTBLAS_TRANS);
+    bool tb = (transb == CRTBLAS_TRANS);
+
+    int64_t a_outer = row_major ? (ta ? K : M) : (ta ? M : K);
+    int64_t a_inner = row_major ? (ta ? M : K) : (ta ? K : M);
+    int64_t b_outer = row_major ? (tb ? N : K) : (tb ? K : N);
+    int64_t b_inner = row_major ? (tb ? K : N) : (tb ? N : K);
+    int64_t c_outer = row_major ? M : N;
+    int64_t c_inner = row_major ? N : M;
+
+    if (lda < a_inner || ldb < b_inner || ldc < c_inner) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+
+    if (f128_is_zero(alpha)) {
+        __float128 bq = to_q(beta);
+        crtblas_f128_t z{0ull, 0ull};
+        for (int64_t i = 0; i < c_outer; ++i) {
+            crtblas_f128_t *row = C + i * ldc;
+            if (f128_is_zero(beta)) {
+                for (int64_t j = 0; j < c_inner; ++j) row[j] = z;
+            } else if (!f128_is_pos_one(beta)) {
+                for (int64_t j = 0; j < c_inner; ++j) row[j] = from_q(to_q(row[j]) * bq);
+            }
+        }
+        if (timing_out) {
+            auto t_end = std::chrono::steady_clock::now();
+            timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        }
+        return CRTBLAS_OK;
+    }
+
+    if (!ctx->check_limits_n(M, N, K, true, kNumModuliF128, sizeof(crtblas_f128_t))) {
+        return CRTBLAS_ERR_FALLBACK;
+    }
+
+    uint32_t a_sr = (row_major != ta) ? static_cast<uint32_t>(K) : 1u;
+    uint32_t a_sk = (row_major != ta) ? 1u : static_cast<uint32_t>(M);
+    uint32_t b_sr = (row_major != tb) ? 1u : static_cast<uint32_t>(K);
+    uint32_t b_sk = (row_major != tb) ? static_cast<uint32_t>(N) : 1u;
+    uint32_t c_sr = row_major ? static_cast<uint32_t>(N) : 1u;
+    uint32_t c_sc = row_major ? 1u : static_cast<uint32_t>(M);
+
+    uint32_t uM = static_cast<uint32_t>(M);
+    uint32_t uN = static_cast<uint32_t>(N);
+    uint32_t uK = static_cast<uint32_t>(K);
+    int32_t P = choose_scale_bits_f128(K);
+
+    if (!ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t))) {
+        return CRTBLAS_ERR_VULKAN;
+    }
+
+    VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(crtblas_f128_t);
+    VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(crtblas_f128_t);
+    VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(crtblas_f128_t);
+
+    if (!ctx->ensure_buf(ctx->h_stage_up, szA + szB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true) ||
+        !ctx->ensure_buf(ctx->h_stage_down, szC + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
+        return CRTBLAS_ERR_VULKAN;
+    }
+
+    auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
+    pack_2d_f128(A, a_outer, a_inner, lda, reinterpret_cast<crtblas_f128_t *>(up_ptr));
+    pack_2d_f128(B, b_outer, b_inner, ldb, reinterpret_cast<crtblas_f128_t *>(up_ptr + szA));
+
+    bool direct_gpu = f128_is_zero(beta) && (f128_is_pos_one(alpha) || f128_is_neg_one(alpha));
+    uint32_t negate_out = (direct_gpu && f128_is_neg_one(alpha)) ? 1u : 0u;
+
+    vkResetCommandBuffer(ctx->cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(ctx->cmd, &bi);
+
+    VkBufferCopy cA{0, 0, szA};
+    VkBufferCopy cB{szA, 0, szB};
+    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_A.buffer, 1, &cA);
+    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
+    ctx->mem_barrier(ctx->cmd);
+
+    ctx->record_ozaki_f128_compute(ctx->cmd, uM, uN, uK, a_sr, a_sk, b_sr, b_sk, c_sr, c_sc,
+                                   P, negate_out, true);
+
+    VkBufferCopy rC{0, 0, szC};
+    VkBufferCopy rF{0, szC, 16};
+    vkCmdCopyBuffer(ctx->cmd, ctx->d_C.buffer, ctx->h_stage_down.buffer, 1, &rC);
+    vkCmdCopyBuffer(ctx->cmd, ctx->d_flags.buffer, ctx->h_stage_down.buffer, 1, &rF);
+
+    vkEndCommandBuffer(ctx->cmd);
+    if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
+
+    auto *down_ptr = static_cast<uint8_t *>(ctx->h_stage_down.mapped);
+    uint32_t flags[4] = {};
+    std::memcpy(flags, down_ptr + szC, 16);
+
+    if (timing_out) {
+        ctx->read_timestamps(timing_out);
+        timing_out->flags = flags[0];
+        timing_out->max_spread = flags[1];
+    }
+
+    if (flags[0] != 0u) {
+        if (timing_out) {
+            auto t_end = std::chrono::steady_clock::now();
+            timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        }
+        return CRTBLAS_ERR_FALLBACK;
+    }
+
+    const auto *gpu_res = reinterpret_cast<const crtblas_f128_t *>(down_ptr);
+    if (direct_gpu) {
+        unpack_2d_f128(gpu_res, c_outer, c_inner, ldc, C);
+    } else {
+        __float128 aq = to_q(alpha);
+        __float128 bq = to_q(beta);
+        bool beta_zero = f128_is_zero(beta);
+        for (int64_t i = 0; i < c_outer; ++i) {
+            const crtblas_f128_t *srow = gpu_res + i * c_inner;
+            crtblas_f128_t *drow = C + i * ldc;
+            if (beta_zero) {
+                for (int64_t j = 0; j < c_inner; ++j) drow[j] = from_q(aq * to_q(srow[j]));
+            } else {
+                for (int64_t j = 0; j < c_inner; ++j) drow[j] = from_q(aq * to_q(srow[j]) + bq * to_q(drow[j]));
+            }
+        }
+    }
+
+    if (timing_out) {
+        auto t_end = std::chrono::steady_clock::now();
+        timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    }
+    return CRTBLAS_OK;
+}
+
+crtblas_status_t crtblas_qgemm_debug_sums(
+    crtblas_ctx_t *ctx,
+    int64_t M, int64_t N, int64_t K,
+    const crtblas_f128_t *A, const crtblas_f128_t *B,
+    int32_t *raw_sums_out,
+    crtblas_f128_t *C_out,
+    crtblas_timing_t *timing_out)
+{
+    crtblas_f128_t one{0ull, 0x3FFF000000000000ull};
+    crtblas_f128_t zero{0ull, 0ull};
+    crtblas_status_t st = crtblas_qgemm(
+        ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+        M, N, K, one, A, K, B, N, zero, C_out, N, timing_out);
+    if (st != CRTBLAS_OK || !raw_sums_out) return st;
+
+    VkDeviceSize szSums = static_cast<VkDeviceSize>(kNumModuliF128) * M * N * sizeof(int32_t);
+    if (!ctx->ensure_buf(ctx->h_stage_down, szSums, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
+        return CRTBLAS_ERR_VULKAN;
+    }
+    vkResetCommandBuffer(ctx->cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(ctx->cmd, &bi);
+    VkBufferCopy cp{0, 0, szSums};
+    vkCmdCopyBuffer(ctx->cmd, ctx->d_sums.buffer, ctx->h_stage_down.buffer, 1, &cp);
+    vkEndCommandBuffer(ctx->cmd);
+    if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
+    std::memcpy(raw_sums_out, ctx->h_stage_down.mapped, szSums);
+    return CRTBLAS_OK;
+}
+
+crtblas_status_t crtblas_bench_qgemm_resident(
+    crtblas_ctx_t *ctx,
+    int64_t M, int64_t N, int64_t K,
+    const crtblas_f128_t *A, const crtblas_f128_t *B,
+    crtblas_f128_t *C_out,
+    int warmup_iters,
+    int bench_iters,
+    double *median_ms_out,
+    crtblas_timing_t *last_timing_out)
+{
+    if (!ctx || !A || !B || M <= 0 || N <= 0 || K <= 0 || warmup_iters < 0 || bench_iters <= 0) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+    if (!ctx->check_limits_n(M, N, K, true, kNumModuliF128, sizeof(crtblas_f128_t))) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+
+    uint32_t uM = static_cast<uint32_t>(M);
+    uint32_t uN = static_cast<uint32_t>(N);
+    uint32_t uK = static_cast<uint32_t>(K);
+    int32_t P = choose_scale_bits_f128(K);
+
+    if (!ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t))) {
+        return CRTBLAS_ERR_VULKAN;
+    }
+
+    VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(crtblas_f128_t);
+    VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(crtblas_f128_t);
+    VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(crtblas_f128_t);
+    if (!ctx->ensure_buf(ctx->h_stage_up, szA + szB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true)) {
+        return CRTBLAS_ERR_VULKAN;
+    }
+    auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
+    std::memcpy(up_ptr, A, szA);
+    std::memcpy(up_ptr + szA, B, szB);
+
+    vkResetCommandBuffer(ctx->cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(ctx->cmd, &bi);
+    VkBufferCopy cA{0, 0, szA};
+    VkBufferCopy cB{szA, 0, szB};
+    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_A.buffer, 1, &cA);
+    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
+    vkEndCommandBuffer(ctx->cmd);
+    if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<size_t>(bench_iters));
+    crtblas_timing_t last_t{};
+
+    for (int it = 0; it < warmup_iters + bench_iters; ++it) {
+        vkResetCommandBuffer(ctx->cmd, 0);
+        vkBeginCommandBuffer(ctx->cmd, &bi);
+        ctx->record_ozaki_f128_compute(ctx->cmd, uM, uN, uK, uK, 1u, 1u, uN, uN, 1u, P, 0u, true);
+        vkEndCommandBuffer(ctx->cmd);
+        if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
+
+        crtblas_timing_t t{};
+        ctx->read_timestamps(&t);
         if (it >= warmup_iters) {
             samples.push_back(t.total_gpu_ms);
             last_t = t;

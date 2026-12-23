@@ -34,12 +34,12 @@ else
     SPIRV_VAL := true
 endif
 
-SHADERS := split_matrix gemm_dp4a gemm_coopmat reconstruct native_fp64
+SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat reconstruct reconstruct_f128 native_fp64
 SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
 .PHONY: all clean
 
-all: build/libcrtblas.so build/libcrtblas_shim.so build/test_crtblas build/test_edge_cases
+all: build/libcrtblas.so build/libcrtblas_shim.so build/test_crtblas build/test_edge_cases build/test_qgemm
 
 build/spv/%.spv: shaders/%.comp
 	@mkdir -p build/spv
@@ -61,6 +61,9 @@ build/test_crtblas: tests/test_crtblas.cpp build/libcrtblas.so
 
 build/test_edge_cases: tests/test_edge_cases.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_edge_cases.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+
+build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
 
 clean:
 	rm -rf build

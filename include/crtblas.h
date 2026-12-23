@@ -116,6 +116,59 @@ crtblas_status_t crtblas_dgemm_debug_sums(
     crtblas_timing_t *timing_out
 );
 
+/* Portable 16-byte IEEE-754 binary128 (FP128 / quad precision) value.
+ * Bit-for-bit identical in memory to GCC/Clang __float128 / _Float128 and Fortran REAL(16)
+ * on little-endian hosts (lo = bits 0..63, hi = bits 64..127).
+ */
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+} crtblas_f128_t;
+
+/* Full Ozaki-II IEEE-754 binary128 (FP128 / quad precision) GEMM using 34 coprime INT8 channels:
+ *   C = alpha * op(A) * op(B) + beta * C
+ * Notes:
+ *  - Delivers full 113-bit mantissa precision (~34 decimal digits) across the 15-bit exponent range
+ *    (normals and subnormals down to 2^-16494) on GPUs with zero native FP128 hardware.
+ *  - NaN/Inf in A, B, alpha, or beta returns CRTBLAS_ERR_FALLBACK with host C untouched.
+ *  - Shapes exceeding Vulkan buffer/dispatch limits or K > 131071 return CRTBLAS_ERR_FALLBACK.
+ */
+crtblas_status_t crtblas_qgemm(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_trans_t transa,
+    crtblas_trans_t transb,
+    int64_t M, int64_t N, int64_t K,
+    crtblas_f128_t alpha,
+    const crtblas_f128_t *A, int64_t lda,
+    const crtblas_f128_t *B, int64_t ldb,
+    crtblas_f128_t beta,
+    crtblas_f128_t *C, int64_t ldc,
+    crtblas_timing_t *timing_out
+);
+
+/* Debug/verification helper for FP128: copies out raw 34 x M x N INT32 sums and C_out. */
+crtblas_status_t crtblas_qgemm_debug_sums(
+    crtblas_ctx_t *ctx,
+    int64_t M, int64_t N, int64_t K,
+    const crtblas_f128_t *A, const crtblas_f128_t *B,
+    int32_t *raw_sums_out, /* [34 * M * N], may be NULL */
+    crtblas_f128_t *C_out,
+    crtblas_timing_t *timing_out
+);
+
+/* GPU-resident benchmark helper for FP128 (34-channel Ozaki-II QGEMM). */
+crtblas_status_t crtblas_bench_qgemm_resident(
+    crtblas_ctx_t *ctx,
+    int64_t M, int64_t N, int64_t K,
+    const crtblas_f128_t *A, const crtblas_f128_t *B,
+    crtblas_f128_t *C_out,
+    int warmup_iters,
+    int bench_iters,
+    double *median_ms_out,
+    crtblas_timing_t *last_timing_out
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,328 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Exact 34-channel CRT reconstruction -> IEEE-754 binary128 (FP128, 16 bytes)
+// Uses 6 x 44-bit signed int64 limbs (264-bit signed exact accumulator, >100x headroom)
+// and single-step exact IEEE-754 binary128 round-to-nearest-even (normals + subnormals).
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InSums {
+    int sums[]; // [34, M, N]
+};
+
+layout(std430, binding = 1) readonly buffer InExpA {
+    int exp_a[];
+};
+
+layout(std430, binding = 2) readonly buffer InExpB {
+    int exp_b[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutC {
+    uvec4 C[]; // IEEE-754 binary128 elements (16 bytes each)
+};
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint stride_r;
+    uint stride_c;
+    int  P;
+    uint negate_out; // 1 to flip output sign (for alpha == -1.0 && beta == 0.0)
+} pc;
+
+const uint MODULI34[34] = uint[34](
+    256u, 253u, 251u, 249u, 247u, 241u, 239u, 235u, 233u, 229u, 227u, 223u, 217u, 211u, 199u, 197u, 193u,
+    191u, 181u, 179u, 173u, 167u, 163u, 157u, 151u, 149u, 139u, 137u, 131u, 127u, 113u, 109u, 107u, 103u
+);
+
+const uint M34_INV[34] = uint[34](
+    221u, 3u, 88u, 178u, 46u, 102u, 96u, 23u, 105u, 66u, 16u, 104u, 178u, 149u, 125u, 107u, 138u,
+    111u, 45u, 88u, 83u, 141u, 87u, 8u, 5u, 66u, 50u, 82u, 68u, 32u, 18u, 19u, 60u, 96u
+);
+
+const double INV_MOD34[34] = double[34](
+    1.0lf / 256.0lf, 1.0lf / 253.0lf, 1.0lf / 251.0lf, 1.0lf / 249.0lf, 1.0lf / 247.0lf,
+    1.0lf / 241.0lf, 1.0lf / 239.0lf, 1.0lf / 235.0lf, 1.0lf / 233.0lf, 1.0lf / 229.0lf,
+    1.0lf / 227.0lf, 1.0lf / 223.0lf, 1.0lf / 217.0lf, 1.0lf / 211.0lf, 1.0lf / 199.0lf,
+    1.0lf / 197.0lf, 1.0lf / 193.0lf, 1.0lf / 191.0lf, 1.0lf / 181.0lf, 1.0lf / 179.0lf,
+    1.0lf / 173.0lf, 1.0lf / 167.0lf, 1.0lf / 163.0lf, 1.0lf / 157.0lf, 1.0lf / 151.0lf,
+    1.0lf / 149.0lf, 1.0lf / 139.0lf, 1.0lf / 137.0lf, 1.0lf / 131.0lf, 1.0lf / 127.0lf,
+    1.0lf / 113.0lf, 1.0lf / 109.0lf, 1.0lf / 107.0lf, 1.0lf / 103.0lf
+);
+
+// M34_PROD in 6 x 44-bit limbs
+const int64_t M34_LIMBS[6] = int64_t[6](
+    8465662178560l, 11659363715352l, 5709257379720l, 12441654167410l, 7021664501321l, 33271282367l
+);
+
+// M34_PARTIALS[c] = M34_PROD / MODULI34[c] in 6 x 44-bit limbs
+const int64_t MP34[34][6] = int64_t[34][6](
+    int64_t[6]( 1682336434549l,  9391393225609l,  7856322134543l,  5065122013319l, 13152848433534l, 129965946l),
+    int64_t[6](14357533546752l,  4426747369618l, 12469211696957l,  1996137800043l, 16368321679601l, 131507044l),
+    int64_t[6](  314081300224l, 10629798631164l, 10395827856387l, 11824417966650l, 14606360006931l, 132554909l),
+    int64_t[6](16283809045760l,  4427208427586l, 14577106757146l,  7115101440196l, 15854101760845l, 133619607l),
+    int64_t[6](12569596785408l, 15930027739352l,  3655509091679l, 12799364194809l,   811885469594l, 134701548l),
+    int64_t[6]( 2006036038912l,  9683933284557l,  8929277820740l,  9541186057848l,  9810682964535l, 138055113l),
+    int64_t[6]( 6512878803712l,  6526241571648l,   833570309072l,  3364393414921l,  8347023797156l, 139210386l),
+    int64_t[6](10516475354880l, 10380344841892l,  7734912425338l,  4769146276449l, 17023182538654l, 141579924l),
+    int64_t[6](10606745529600l, 13489564290220l, 15955624518246l,  8736236262983l,  5164336118118l, 142795203l),
+    int64_t[6](15324500807936l,   665488436989l,  5863386012032l,  2512627107374l, 11477106485237l, 145289442l),
+    int64_t[6](15382019819264l,  9971185803526l, 12114935155544l, 12919579460530l, 14910666894401l, 146569525l),
+    int64_t[6]( 3035734223616l,  8966710254414l, 15882236109001l, 14019096789367l, 11233686469992l, 149198575l),
+    int64_t[6]( 1336131976448l, 13511346760776l,  8376518064306l,  3300134082691l, 15435654437513l, 153323881l),
+    int64_t[6](13713669068544l, 13895555673404l, 16952241821782l,  1309594525277l, 12122694980766l, 157683802l),
+    int64_t[6]( 8440820785920l, 15440702188159l, 15057190376534l, 13499768507128l, 12411697038791l, 167192373l),
+    int64_t[6]( 7901411340544l,  2648897253824l,  4672603714159l, 15512131166758l,  3696960874732l, 168889758l),
+    int64_t[6](  135014757632l, 15647270348759l, 16710255458589l, 16380533451387l,  1403650026774l, 172390064l),
+    int64_t[6]( 1978542246656l,  3468954174653l,  8687825892957l,  4854635227628l, 11273656345131l, 174195195l),
+    int64_t[6](15209097707776l,   258805170188l, 12958397797166l, 17077758077017l, 10535788714354l, 183819239l),
+    int64_t[6]( 1914621212416l, 16969359571815l,  8975408868276l,  2723076409869l, 14977843258394l, 185873085l),
+    int64_t[6]( 6658715347200l, 12676823313427l,  3185358524604l, 12274589476863l,  4514900869685l, 192319551l),
+    int64_t[6]( 5317814158080l,  1228583294634l, 17415688351547l,  8923265161067l, 12893822526467l, 199229235l),
+    int64_t[6]( 7067225491200l,  8489876534845l,  7913735206270l,  4501357558211l, 12886452783968l, 204118296l),
+    int64_t[6](12267604719872l,   298367743975l, 16059820775358l, 16887067266431l, 17076649320079l, 211918995l),
+    int64_t[6](  638586704640l, 10329614143205l,  9125164032080l,  6839658574460l,  5755223713097l, 220339618l),
+    int64_t[6]( 6904781562112l,  9523719780326l,  4879120034904l,  6341124258533l,  1700082343108l, 223297197l),
+    int64_t[6](16134340214528l,  6665129769963l,  7128573207676l,  8695757591278l, 11441139629487l, 239361743l),
+    int64_t[6]( 4941377604864l, 10999964799202l,  4150797159131l,  7795422020674l, 11864983799909l, 242856075l),
+    int64_t[6](16179602958080l, 15532524876512l, 13204148776583l, 11241168670640l, 12542709668946l, 253979254l),
+    int64_t[6]( 2282997156608l,  6325257761528l, 17083056227109l,  1067613830537l,  5596134695102l, 261978601l),
+    int64_t[6](  230600426752l, 14893071132167l,  2697136461369l, 16456824679921l,  2553067621344l, 294436127l),
+    int64_t[6]( 3144194468096l,  1398136257529l,  6185434193280l,  2696482852092l, 11200756895101l, 305241122l),
+    int64_t[6]( 3367377411840l, 13755241171980l,  1204248221407l,  2089232585985l,  3189469152759l, 310946564l),
+    int64_t[6]( 1960968045312l,  6945114616427l,  7058144516512l, 11051859815631l, 15952378316815l, 323022158l)
+);
+
+int msb64(uint64_t x) {
+    uint hi = uint(x >> 32ul);
+    if (hi != 0u) return 32 + findMSB(hi);
+    return findMSB(uint(x));
+}
+
+uint64_t get_word(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3, int idx) {
+    if (idx == 0) return w0;
+    if (idx == 1) return w1;
+    if (idx == 2) return w2;
+    if (idx == 3) return w3;
+    return 0ul;
+}
+
+// Single-step exact right-shift of 256-bit (w3, w2, w1, w0) by s >= 1 bits into 128-bit (q_hi, q_lo) with RNE.
+void rshift_rne_u256(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3,
+                     int s, out uint64_t q_lo, out uint64_t q_hi) {
+    if (s >= 256) {
+        if (s == 256) {
+            bool rb = (w3 >> 63ul) != 0ul;
+            bool st = (w0 | w1 | w2 | (w3 & 0x7FFFFFFFFFFFFFFFul)) != 0ul;
+            q_lo = (rb && st) ? 1ul : 0ul; // q==0 is even, so only > half rounds up
+            q_hi = 0ul;
+            return;
+        }
+        q_lo = 0ul;
+        q_hi = 0ul;
+        return;
+    }
+
+    int ws = s >> 6; // 0..3
+    int bs = s & 63; // 0..63
+
+    uint64_t v0 = get_word(w0, w1, w2, w3, ws);
+    uint64_t v1 = get_word(w0, w1, w2, w3, ws + 1);
+    uint64_t v2 = get_word(w0, w1, w2, w3, ws + 2);
+
+    if (bs == 0) {
+        q_lo = v0;
+        q_hi = v1;
+    } else {
+        uint ubs = uint(bs);
+        q_lo = (v0 >> ubs) | (v1 << (64u - ubs));
+        q_hi = (v1 >> ubs) | (v2 << (64u - ubs));
+    }
+
+    // Round bit is bit (s - 1); sticky is OR of all bits 0..(s - 2)
+    int rb_idx = s - 1;
+    int rb_w = rb_idx >> 6;
+    uint rb_b = uint(rb_idx & 63);
+    uint64_t rword = get_word(w0, w1, w2, w3, rb_w);
+    bool round_bit = ((rword >> rb_b) & 1ul) != 0ul;
+
+    bool sticky = false;
+    if (rb_w > 0 && w0 != 0ul) sticky = true;
+    if (rb_w > 1 && w1 != 0ul) sticky = true;
+    if (rb_w > 2 && w2 != 0ul) sticky = true;
+    if (rb_b > 0u) {
+        uint64_t mask = (1ul << rb_b) - 1ul;
+        if ((rword & mask) != 0ul) sticky = true;
+    }
+
+    if (round_bit && (sticky || ((q_lo & 1ul) != 0ul))) {
+        q_lo += 1ul;
+        if (q_lo == 0ul) q_hi += 1ul;
+    }
+}
+
+uvec4 pack_f128(uint64_t lo, uint64_t hi) {
+    return uvec4(uint(lo), uint(lo >> 32ul), uint(hi), uint(hi >> 32ul));
+}
+
+uvec4 u256_to_f128_exact(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3, bool neg, int exp_shift) {
+    if ((w0 | w1 | w2 | w3) == 0ul) {
+        return uvec4(0u);
+    }
+
+    int hb;
+    if (w3 != 0ul)      hb = 192 + msb64(w3);
+    else if (w2 != 0ul) hb = 128 + msb64(w2);
+    else if (w1 != 0ul) hb = 64  + msb64(w1);
+    else                hb = msb64(w0);
+
+    int be_raw = hb + exp_shift + 16383;
+    uint64_t sign_hi = neg ? 0x8000000000000000ul : 0ul;
+
+    // Subnormal / underflow: single-step exact RNE directly from 256-bit (w3..w0)
+    if (be_raw <= 0) {
+        int s_sub = -16494 - exp_shift;
+        uint64_t sub_lo = 0ul, sub_hi = 0ul;
+        if (s_sub <= 0) {
+            // Guaranteed hb < 112 when be_raw <= 0 and s_sub <= 0
+            int ls = -s_sub;
+            if (ls == 0) {
+                sub_lo = w0;
+                sub_hi = w1;
+            } else if (ls < 64) {
+                uint uls = uint(ls);
+                sub_lo = w0 << uls;
+                sub_hi = (w1 << uls) | (w0 >> (64u - uls));
+            } else {
+                uint uls = uint(ls - 64);
+                sub_lo = 0ul;
+                sub_hi = w0 << uls;
+            }
+        } else {
+            rshift_rne_u256(w0, w1, w2, w3, s_sub, sub_lo, sub_hi);
+        }
+        // If sub rounded up to 2^112 (sub_hi == 0x0001000000000000ul, sub_lo == 0), bit 48 of hi cleanly sets be=1!
+        return pack_f128(sub_lo, sign_hi | sub_hi);
+    }
+
+    // Normal range: 113-bit significand (bit 112 = bit 48 of sig_hi is implicit 1)
+    uint64_t sig_lo = 0ul, sig_hi = 0ul;
+    if (hb <= 112) {
+        int ls = 112 - hb;
+        if (ls == 0) {
+            sig_lo = w0;
+            sig_hi = w1;
+        } else if (ls < 64) {
+            uint uls = uint(ls);
+            sig_lo = w0 << uls;
+            sig_hi = (w1 << uls) | (w0 >> (64u - uls));
+        } else {
+            uint uls = uint(ls - 64);
+            sig_lo = 0ul;
+            sig_hi = w0 << uls;
+        }
+    } else {
+        rshift_rne_u256(w0, w1, w2, w3, hb - 112, sig_lo, sig_hi);
+        if (sig_hi == 0x0002000000000000ul && sig_lo == 0ul) {
+            sig_hi = 0x0001000000000000ul;
+            be_raw += 1;
+        }
+    }
+
+    if (be_raw >= 32767) {
+        return pack_f128(0ul, sign_hi | 0x7FFF000000000000ul);
+    }
+
+    uint64_t frac_hi = sig_hi & 0x0000FFFFFFFFFFFFul;
+    uint64_t hi = sign_hi | (uint64_t(uint(be_raw)) << 48ul) | frac_hi;
+    return pack_f128(sig_lo, hi);
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (row >= pc.M || col >= pc.N) return;
+
+    uint stride_ch = pc.M * pc.N;
+    uint idx = row * pc.N + col;
+
+    int64_t a0 = 0l, a1 = 0l, a2 = 0l, a3 = 0l, a4 = 0l, a5 = 0l;
+    double q_over_m = 0.0lf;
+
+    // Channel 0 (mod 256)
+    {
+        uint ur = uint(sums[idx]) & 255u;
+        int64_t q = int64_t((ur * M34_INV[0]) & 255u);
+        q_over_m += double(q) * INV_MOD34[0];
+        a0 += q * MP34[0][0]; a1 += q * MP34[0][1]; a2 += q * MP34[0][2];
+        a3 += q * MP34[0][3]; a4 += q * MP34[0][4]; a5 += q * MP34[0][5];
+    }
+
+    // Channels 1..33 (strictly unsigned modulo)
+    for (int c = 1; c < 34; ++c) {
+        uint um = MODULI34[c];
+        int s = sums[uint(c) * stride_ch + idx];
+        uint ur;
+        if (s >= 0) {
+            ur = uint(s) % um;
+        } else {
+            uint rem = (0u - uint(s)) % um;
+            ur = (rem == 0u) ? 0u : (um - rem);
+        }
+        int64_t q = int64_t((ur * M34_INV[c]) % um);
+        q_over_m += double(q) * INV_MOD34[c];
+        a0 += q * MP34[c][0]; a1 += q * MP34[c][1]; a2 += q * MP34[c][2];
+        a3 += q * MP34[c][3]; a4 += q * MP34[c][4]; a5 += q * MP34[c][5];
+    }
+
+    int64_t t = int64_t(round(q_over_m));
+    a0 -= t * M34_LIMBS[0];
+    a1 -= t * M34_LIMBS[1];
+    a2 -= t * M34_LIMBS[2];
+    a3 -= t * M34_LIMBS[3];
+    a4 -= t * M34_LIMBS[4];
+    a5 -= t * M34_LIMBS[5];
+
+    // Signed carry propagation across 6 x 44-bit limbs
+    const int64_t MASK44 = 0x00000FFFFFFFFFFFl;
+    int64_t carry = 0l;
+    int64_t v;
+    v = a0;         a0 = v & MASK44; carry = v >> 44l;
+    v = a1 + carry; a1 = v & MASK44; carry = v >> 44l;
+    v = a2 + carry; a2 = v & MASK44; carry = v >> 44l;
+    v = a3 + carry; a3 = v & MASK44; carry = v >> 44l;
+    v = a4 + carry; a4 = v & MASK44; carry = v >> 44l;
+    a5 = a5 + carry;
+
+    bool neg = (a5 < 0l);
+    if (neg) {
+        int64_t borrow = 0l;
+        v = -a0;          a0 = v & MASK44; borrow = -(v >> 44l);
+        v = -a1 - borrow; a1 = v & MASK44; borrow = -(v >> 44l);
+        v = -a2 - borrow; a2 = v & MASK44; borrow = -(v >> 44l);
+        v = -a3 - borrow; a3 = v & MASK44; borrow = -(v >> 44l);
+        v = -a4 - borrow; a4 = v & MASK44; borrow = -(v >> 44l);
+        a5 = -a5 - borrow;
+    }
+
+    // Pack 6 x 44-bit limbs into 256-bit unsigned (w3, w2, w1, w0)
+    uint64_t u0 = uint64_t(a0);
+    uint64_t u1 = uint64_t(a1);
+    uint64_t u2 = uint64_t(a2);
+    uint64_t u3 = uint64_t(a3);
+    uint64_t u4 = uint64_t(a4);
+    uint64_t u5 = uint64_t(a5);
+
+    uint64_t w0 = u0 | (u1 << 44ul);
+    uint64_t w1 = (u1 >> 20ul) | (u2 << 24ul);
+    uint64_t w2 = (u2 >> 40ul) | (u3 << 4ul) | (u4 << 48ul);
+    uint64_t w3 = (u4 >> 16ul) | (u5 << 28ul);
+
+    int exp_shift = exp_a[row] + exp_b[col] - 2 * pc.P;
+    bool out_neg = (pc.negate_out != 0u) ? !neg : neg;
+    uvec4 res = u256_to_f128_exact(w0, w1, w2, w3, out_neg, exp_shift);
+
+    C[row * pc.stride_r + col * pc.stride_c] = res;
+}
