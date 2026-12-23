@@ -112,6 +112,9 @@ def main() -> None:
         print(f"\n--- Verifying FP128 on device: {dev} ---")
         subprocess.run([str(ROOT / "build" / "test_qgemm"), "--verify-edge", dev], check=True)
         verify_device(dev, 48, 40, 96)
+        # N % 4 = 1, 2, 3: raw sums are stored with a padded row stride
+        for N in (37, 38, 39):
+            verify_device(dev, 20, N, 40)
     print("\nALL DEVICES FP128 128-BIT BIT-EXACT PASS!")
 
 

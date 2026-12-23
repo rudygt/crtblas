@@ -62,6 +62,9 @@ def main() -> None:
         print(f"\n--- Verifying device: {dev} ---")
         verify_device(dev, 128, 128, 256)
         verify_device(dev, 192, 160, 512)
+        # N % 4 = 1, 2, 3: raw sums are stored with a padded row stride
+        for N in (53, 54, 55):
+            verify_device(dev, 67, N, 72)
     print("\nALL DEVICES BIT-EXACT PASS!")
 
 

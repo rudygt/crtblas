@@ -23,7 +23,7 @@ layout(std430, binding = 1) readonly buffer InB {
 };
 
 layout(std430, binding = 2) writeonly buffer OutC {
-    int C[]; // [16, M, N]
+    int C[]; // [channels, M, sum_stride]
 };
 
 layout(push_constant) uniform PC {
@@ -32,6 +32,7 @@ layout(push_constant) uniform PC {
     uint M_pad;   // multiple of 128
     uint N_pad;   // multiple of 128
     uint K_words; // multiple of 16 (K_v4 = K_words / 4, multiple of 4)
+    uint sum_stride; // INT32 row stride of C: N rounded up to a multiple of 4 (16 bytes)
 } pc;
 
 // Stride = 5 uvec4 = 80 bytes (64 bytes data + 16 bytes skew avoids bank conflicts).
@@ -41,10 +42,12 @@ shared uvec4 Bs[128 * 5];
 
 void store_tile(icoopmatNV<32, gl_ScopeSubgroup, 16, 16> m,
                 uint c_ch_base, uint gm, uint gn, uint cs_v4_base, uint lane_id) {
-    // Direct stores corrupted odd-width rows on RTX 4070 Ti SUPER (Windows 560.94).
-    // Keep every INT32 row and channel base 16-byte aligned on the direct path.
-    if ((pc.N % 4u) == 0u && gm + 16u <= pc.M && gn + 16u <= pc.N) {
-        coopMatStoreNV(m, C, c_ch_base + gm * pc.N + gn, pc.N, false);
+    // Vulkan requires the pointer and stride of a cooperative matrix store to be 16-byte
+    // aligned here (VUID-RuntimeSpirv-OpCooperativeMatrixLoadNV-06324). sum_stride is a
+    // multiple of 4 INT32s, so every row and channel base satisfies this for any N.
+    // Unaligned stores corrupted odd-width rows on RTX 4070 Ti SUPER (Windows 560.94).
+    if (gm + 16u <= pc.M && gn + 16u <= pc.N) {
+        coopMatStoreNV(m, C, c_ch_base + gm * pc.sum_stride + gn, pc.sum_stride, false);
     } else if (gm < pc.M && gn < pc.N) {
         coopMatStoreNV(m, As, cs_v4_base, 4u, false);
         // Subgroup execution + shared memory barrier (prevents RAW race under Volta+ ITS)
@@ -55,10 +58,10 @@ void store_tile(icoopmatNV<32, gl_ScopeSubgroup, 16, 16> m,
             uint lc_base = (row_v & 3u) << 2u;
             if (gm + lr < pc.M) {
                 uvec4 v = As[cs_v4_base + row_v];
-                if (gn + lc_base + 0u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 0u)] = int(v.x);
-                if (gn + lc_base + 1u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 1u)] = int(v.y);
-                if (gn + lc_base + 2u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 2u)] = int(v.z);
-                if (gn + lc_base + 3u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 3u)] = int(v.w);
+                if (gn + lc_base + 0u < pc.N) C[c_ch_base + (gm + lr) * pc.sum_stride + (gn + lc_base + 0u)] = int(v.x);
+                if (gn + lc_base + 1u < pc.N) C[c_ch_base + (gm + lr) * pc.sum_stride + (gn + lc_base + 1u)] = int(v.y);
+                if (gn + lc_base + 2u < pc.N) C[c_ch_base + (gm + lr) * pc.sum_stride + (gn + lc_base + 2u)] = int(v.z);
+                if (gn + lc_base + 3u < pc.N) C[c_ch_base + (gm + lr) * pc.sum_stride + (gn + lc_base + 3u)] = int(v.w);
             }
         }
         // Prevent WAR race before next store_tile() reuses As[cs_v4_base..]
@@ -149,7 +152,7 @@ void main() {
         barrier();
     }
 
-    uint c_ch_base = ch * pc.M * pc.N;
+    uint c_ch_base = ch * pc.M * pc.sum_stride;
     uint cs_v4_base = warp_id * 64u;
     uint gm0 = tile_m + warp_m * 32u;
     uint gm1 = gm0 + 16u;
