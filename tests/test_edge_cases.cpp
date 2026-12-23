@@ -69,7 +69,10 @@ static int test_partial_tiles(crtblas_ctx_t *ctx) {
     std::uniform_int_distribution<int> idist(-10, 10);
 
     const int64_t dims[][3] = {
-        {1, 1, 1}, {1, 17, 3}, {15, 16, 31}, {16, 17, 32}, {17, 31, 33},
+        {1, 1, 1}, {1, 17, 3}, {15, 16, 31},
+        // Exercise all four INT32 row alignments with full and partial 16x16 tiles.
+        {67, 52, 71}, {67, 53, 71}, {67, 54, 71}, {67, 55, 71}, {67, 59, 71},
+        {16, 17, 32}, {17, 31, 33},
         {33, 63, 64}, {65, 127, 65}, {129, 131, 97}, {255, 257, 131}
     };
     for (const auto &d : dims) {
