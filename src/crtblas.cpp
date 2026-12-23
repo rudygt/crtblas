@@ -261,7 +261,25 @@ struct crtblas_ctx {
     uint64_t max_mem_alloc_size = 0;
     uint32_t max_wg_count[3] = {65535u, 65535u, 65535u};
     crtblas_device_info_t info{};
-    uint32_t max_spread = 0; // 0 = disabled by default in raw API; shim enables safety guard
+    crtblas_accuracy_t accuracy = CRTBLAS_ACCURACY_FAST;
+    bool has_explicit_spread = false;
+    uint32_t max_spread = 0;
+
+    uint32_t effective_max_spread(int32_t P, bool is_f128) const {
+        if (has_explicit_spread) return max_spread;
+        if (accuracy == CRTBLAS_ACCURACY_ACCURATE) {
+            int32_t floor_bits = is_f128 ? 88 : 40;
+            return (P > floor_bits) ? static_cast<uint32_t>(P - floor_bits) : 0u;
+        }
+        return 0u;
+    }
+
+    bool should_fallback(uint32_t flags, uint32_t eff_spread) const {
+        if (flags & CRTBLAS_FLAG_NONFINITE) return true;
+        if (eff_spread != 0u && (flags & CRTBLAS_FLAG_SPREAD)) return true;
+        if (accuracy == CRTBLAS_ACCURACY_STRICT && (flags & CRTBLAS_FLAG_TRUNCATED)) return true;
+        return false;
+    }
 
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -608,14 +626,15 @@ struct crtblas_ctx {
         }
 
         // 1. Split A and B into 34 INT8 residue planes
+        uint32_t eff_spread = effective_max_spread(P, true);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.pipeline);
-        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, max_spread};
+        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, eff_spread};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.layout,
                                 0, 1, &ds_split_f128_a, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pca), &pca);
         vkCmdDispatch(cb, M_pad, 1, 1);
 
-        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, max_spread};
+        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.layout,
                                 0, 1, &ds_split_f128_b, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcb), &pcb);
@@ -677,13 +696,14 @@ struct crtblas_ctx {
         }
 
         // 1. Split A and B
+        uint32_t eff_spread = effective_max_spread(P, false);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.pipeline);
-        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, max_spread};
+        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, eff_spread};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.layout, 0, 1, &ds_split_a, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pca), &pca);
         vkCmdDispatch(cb, M_pad, 1, 1);
 
-        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, max_spread};
+        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.layout, 0, 1, &ds_split_b, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcb), &pcb);
         vkCmdDispatch(cb, N_pad, 1, 1);
@@ -1066,8 +1086,17 @@ const crtblas_device_info_t *crtblas_device_info(const crtblas_ctx_t *ctx) {
     return ctx ? &ctx->info : nullptr;
 }
 
+void crtblas_set_accuracy(crtblas_ctx_t *ctx, crtblas_accuracy_t mode) {
+    if (!ctx) return;
+    ctx->accuracy = mode;
+    ctx->has_explicit_spread = false;
+    ctx->max_spread = 0;
+}
+
 void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread) {
-    if (ctx) ctx->max_spread = max_spread;
+    if (!ctx) return;
+    ctx->has_explicit_spread = true;
+    ctx->max_spread = max_spread;
 }
 
 static void pack_2d_to_contig(const double *src, int64_t outer, int64_t inner, int64_t ld, double *dst) {
@@ -1235,8 +1264,9 @@ crtblas_status_t crtblas_dgemm(
         timing_out->max_spread = flags[1];
     }
 
-    if (flags[0] != 0u) {
-        // Safety guard triggered (NaN/Inf or extreme exponent spread) — host C untouched!
+    uint32_t eff_spread = ctx->effective_max_spread(P, false);
+    if (ctx->should_fallback(flags[0], eff_spread)) {
+        // Safety guard triggered (NaN/Inf, spread, or STRICT truncation) — host C untouched!
         if (timing_out) {
             auto t_end = std::chrono::steady_clock::now();
             timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -1560,7 +1590,8 @@ crtblas_status_t crtblas_qgemm(
         timing_out->max_spread = flags[1];
     }
 
-    if (flags[0] != 0u) {
+    uint32_t eff_spread = ctx->effective_max_spread(P, true);
+    if (ctx->should_fallback(flags[0], eff_spread)) {
         if (timing_out) {
             auto t_end = std::chrono::steady_clock::now();
             timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();

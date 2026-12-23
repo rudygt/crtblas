@@ -23,8 +23,35 @@ typedef enum {
     CRTBLAS_ERR_NO_DEVICE   = -1,
     CRTBLAS_ERR_VULKAN      = -2,
     CRTBLAS_ERR_INVALID_ARG = -3,
-    CRTBLAS_ERR_FALLBACK    = 1   /* Input triggered safety guard (NaN/Inf/spread) */
+    CRTBLAS_ERR_FALLBACK    = 1   /* Input triggered safety guard (NaN/Inf/spread/truncation/limits) */
 } crtblas_status_t;
+
+/* Accuracy contract modes controlling input-splitting safety guards:
+ *  - CRTBLAS_ACCURACY_FAST:
+ *      Only guards NaN/Inf and hardware/K limits. Standard Ozaki-II normwise-accurate mode
+ *      (|C_ij - (AB)_ij| <= O(K * 2^-P(K) * ||A_i||_inf * ||B_j||_inf)).
+ *      May truncate small entries in rows/columns with wide exponent spread.
+ *  - CRTBLAS_ACCURACY_ACCURATE:
+ *      Adaptive row/column exponent-spread guard derived from actual scaling precision P(K):
+ *      FP64 allows spread <= P(K) - 40 (16 bits at K<=2048, shrinking with K);
+ *      FP128 allows spread <= P(K) - 88 (32 bits at K<=2048, shrinking with K).
+ *      Protects against severe anti-aligned scaling while accelerating well-scaled dense matrices.
+ *  - CRTBLAS_ACCURACY_STRICT:
+ *      Zero input-bit truncation allowed (exact per-element dropped-bit check during split).
+ *      Returns CRTBLAS_ERR_FALLBACK whenever any non-zero input mantissa bit would be truncated.
+ *      When CRTBLAS_OK is returned, the result is the exact correctly-rounded mathematical
+ *      product (<= 0.5 ULP of the infinite-precision dot product, immune to cancellation).
+ */
+typedef enum {
+    CRTBLAS_ACCURACY_FAST     = 0,
+    CRTBLAS_ACCURACY_ACCURATE = 1,
+    CRTBLAS_ACCURACY_STRICT   = 2
+} crtblas_accuracy_t;
+
+/* Diagnostic bitmask reported in crtblas_timing_t::flags */
+#define CRTBLAS_FLAG_NONFINITE 0x1u /* NaN or Inf encountered in A or B */
+#define CRTBLAS_FLAG_SPREAD    0x2u /* Row/column exponent spread exceeded max_spread */
+#define CRTBLAS_FLAG_TRUNCATED 0x4u /* At least one non-zero input mantissa bit was truncated */
 
 typedef struct {
     uint32_t index;
@@ -65,7 +92,11 @@ crtblas_ctx_t *crtblas_create(const char *device_spec);
 void crtblas_destroy(crtblas_ctx_t *ctx);
 const crtblas_device_info_t *crtblas_device_info(const crtblas_ctx_t *ctx);
 
-/* Configure dynamic-range safety guard (max allowed intra-row/col exponent spread; 0 disables). */
+/* Set the numerical accuracy mode (FAST / ACCURATE / STRICT) and clear any explicit spread override. */
+void crtblas_set_accuracy(crtblas_ctx_t *ctx, crtblas_accuracy_t mode);
+
+/* Explicitly override the dynamic-range safety guard (max allowed intra-row/col exponent spread;
+ * 0 disables the spread guard while keeping NaN/Inf and STRICT truncation checks). */
 void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread);
 
 /* Full Ozaki-II FP64 DGEMM: C = alpha * op(A) * op(B) + beta * C.

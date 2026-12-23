@@ -61,7 +61,9 @@ struct ShimState {
     bool verbose = false;
     bool forked_child = false;
     int64_t min_ops = 512LL * 512LL * 512LL; // 134M MACs (~N=512 cube)
-    uint32_t max_spread = 32u;               // safety guard: fall back if intra-row spread > 2^32
+    crtblas_accuracy_t accuracy = CRTBLAS_ACCURACY_ACCURATE;
+    bool has_explicit_spread = false;
+    uint32_t max_spread = 0u;
 
     std::atomic<uint64_t> offloaded_calls{0};
     std::atomic<uint64_t> cpu_small_calls{0};
@@ -88,7 +90,17 @@ struct ShimState {
             long long v = std::atoll(e);
             if (v >= 0) min_ops = v;
         }
+        if (const char *e = std::getenv("CRTBLAS_ACCURACY")) {
+            if (std::strcmp(e, "fast") == 0) {
+                accuracy = CRTBLAS_ACCURACY_FAST;
+            } else if (std::strcmp(e, "accurate") == 0) {
+                accuracy = CRTBLAS_ACCURACY_ACCURATE;
+            } else if (std::strcmp(e, "strict") == 0) {
+                accuracy = CRTBLAS_ACCURACY_STRICT;
+            }
+        }
         if (const char *e = std::getenv("CRTBLAS_MAX_SPREAD")) {
+            has_explicit_spread = true;
             max_spread = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
         }
 
@@ -100,11 +112,21 @@ struct ShimState {
             }
             return;
         }
-        crtblas_set_max_spread(ctx, max_spread);
+        crtblas_set_accuracy(ctx, accuracy);
+        if (has_explicit_spread) {
+            crtblas_set_max_spread(ctx, max_spread);
+        }
         if (verbose) {
             const auto *info = crtblas_device_info(ctx);
-            std::fprintf(stderr, "[crtblas] Active on Vulkan GPU [%u]: %s (min_ops=%lld, max_spread=%u)\n",
-                         info->index, info->name, static_cast<long long>(min_ops), max_spread);
+            const char *aname = (accuracy == CRTBLAS_ACCURACY_STRICT) ? "strict"
+                              : (accuracy == CRTBLAS_ACCURACY_ACCURATE) ? "accurate" : "fast";
+            if (has_explicit_spread) {
+                std::fprintf(stderr, "[crtblas] Active on Vulkan GPU [%u]: %s (min_ops=%lld, accuracy=%s, max_spread=%u)\n",
+                             info->index, info->name, static_cast<long long>(min_ops), aname, max_spread);
+            } else {
+                std::fprintf(stderr, "[crtblas] Active on Vulkan GPU [%u]: %s (min_ops=%lld, accuracy=%s, adaptive_spread)\n",
+                             info->index, info->name, static_cast<long long>(min_ops), aname);
+            }
         }
     }
 

@@ -14,16 +14,15 @@ def main() -> None:
     c_sm = a_sm @ b_sm
     assert c_sm.shape == (64, 64)
 
-    # 2. Large dense matrix -> should offload to Vulkan Ozaki-II!
+    # 2. Large well-scaled dense matrix (spread <= 3) -> offloads to Vulkan even in ACCURATE and STRICT!
     N = 1024
-    A = rng.standard_normal((N, N))
-    B = rng.standard_normal((N, N))
+    A = rng.uniform(0.5, 4.0, (N, N)) * rng.choice([-1.0, 1.0], (N, N))
+    B = rng.uniform(0.5, 4.0, (N, N)) * rng.choice([-1.0, 1.0], (N, N))
     t0 = time.perf_counter()
     C = A @ B
     t1 = time.perf_counter()
-    # Check against transposed path and a sampled exact dot product
     sample_err = max(abs(C[i, j] - float(np.dot(A[i], B[:, j]))) for i in range(0, N, 64) for j in range(0, N, 64))
-    print(f"NumPy {N}x{N} matmul: {(t1-t0)*1e3:.2f} ms, sample max diff vs np.dot = {sample_err:.3e}")
+    print(f"NumPy {N}x{N} matmul (well-scaled): {(t1-t0)*1e3:.2f} ms, sample max diff vs np.dot = {sample_err:.3e}")
     assert sample_err < 1e-11, f"Unexpected error: {sample_err}"
 
     # 3. Transposed inputs (A.T @ B)
@@ -32,7 +31,18 @@ def main() -> None:
     print(f"NumPy {N}x{N} A.T @ B: sample max diff vs np.dot = {sample_err_t:.3e}")
     assert sample_err_t < 1e-11
 
-    # 4. Extreme dynamic range row -> safety guard should transparently fall back to CPU BLAS!
+    # 4. Reviewer adversarial spread=30 cancellation embedded in 512x512 -> default ACCURATE guard must fall back!
+    A_rev = np.zeros((512, 512), dtype=np.float64)
+    B_rev = np.zeros((512, 512), dtype=np.float64)
+    A_rev[0, 0] = 1.0
+    A_rev[0, 1] = 2.0**-30 + 2.0**-56
+    B_rev[0, 0] = -(2.0**-30)
+    B_rev[1, 0] = 1.0
+    C_rev = A_rev @ B_rev
+    assert C_rev[0, 0] == 2.0**-56, f"Reviewer spread=30 cancellation failed: got {C_rev[0, 0]!r}, expected 2^-56"
+    print(f"Reviewer 512x512 spread=30 cancellation check: exact {C_rev[0, 0]:.3e} (CPU fallback)")
+
+    # 5. Extreme dynamic range row -> safety guard should transparently fall back to CPU BLAS!
     A_bad = A.copy()
     A_bad[0, 0] = 1e22
     A_bad[0, 1] = 1.0

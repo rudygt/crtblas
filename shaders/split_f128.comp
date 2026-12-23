@@ -163,6 +163,7 @@ void main() {
     }
 
     // Pass 2: encode 4 consecutive K elements into 1 packed uint word per channel
+    uint local_trunc = 0u;
     for (uint w = tid; w < pc.K_words; w += 256u) {
         uint b0[4], b1[4], b2[4], b3[4], neg[4];
 
@@ -191,30 +192,40 @@ void main() {
                     shift = -16494 + pc.P - row_exp;
                 }
 
-                if (shift == 0) {
-                    mag_lo = m_lo;
-                    mag_hi = m_hi;
-                    neg[j] = sign_bit;
-                } else if (shift > 0 && shift < 64) {
-                    uint us = uint(shift);
-                    mag_hi = (m_hi << us) | (m_lo >> (64u - us));
-                    mag_lo = m_lo << us;
-                    neg[j] = sign_bit;
-                } else if (shift >= 64 && shift < 120) {
-                    uint us = uint(shift - 64);
-                    mag_hi = m_lo << us;
-                    mag_lo = 0ul;
-                    neg[j] = sign_bit;
-                } else if (shift < 0 && shift > -64) {
-                    uint us = uint(-shift);
-                    mag_lo = (m_lo >> us) | (m_hi << (64u - us));
-                    mag_hi = m_hi >> us;
-                    neg[j] = sign_bit;
-                } else if (shift <= -64 && shift > -113) {
-                    uint us = uint(-shift - 64);
-                    mag_lo = m_hi >> us;
-                    mag_hi = 0ul;
-                    neg[j] = sign_bit;
+                if ((m_lo | m_hi) != 0ul) {
+                    if (shift == 0) {
+                        mag_lo = m_lo;
+                        mag_hi = m_hi;
+                        neg[j] = sign_bit;
+                    } else if (shift > 0 && shift < 64) {
+                        uint us = uint(shift);
+                        mag_hi = (m_hi << us) | (m_lo >> (64u - us));
+                        mag_lo = m_lo << us;
+                        neg[j] = sign_bit;
+                    } else if (shift >= 64 && shift < 120) {
+                        uint us = uint(shift - 64);
+                        mag_hi = m_lo << us;
+                        mag_lo = 0ul;
+                        neg[j] = sign_bit;
+                    } else if (shift < 0 && shift > -64) {
+                        uint us = uint(-shift);
+                        mag_lo = (m_lo >> us) | (m_hi << (64u - us));
+                        mag_hi = m_hi >> us;
+                        neg[j] = sign_bit;
+                        if ((m_lo & ((1ul << us) - 1ul)) != 0ul) {
+                            local_trunc = 1u;
+                        }
+                    } else if (shift <= -64 && shift > -113) {
+                        uint us = uint(-shift - 64);
+                        mag_lo = m_hi >> us;
+                        mag_hi = 0ul;
+                        neg[j] = sign_bit;
+                        if (m_lo != 0ul || (us > 0u && (m_hi & ((1ul << us) - 1ul)) != 0ul)) {
+                            local_trunc = 1u;
+                        }
+                    } else {
+                        local_trunc = 1u;
+                    }
                 }
             }
             b0[j] = uint(mag_lo);
@@ -248,5 +259,8 @@ void main() {
             }
             packed[(c * pc.rows_pad + r) * pc.K_words + w] = word;
         }
+    }
+    if (local_trunc != 0u) {
+        atomicOr(flags[0], 4u);
     }
 }

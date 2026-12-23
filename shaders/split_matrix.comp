@@ -22,8 +22,10 @@ layout(std430, binding = 2) writeonly buffer OutPacked {
 };
 
 layout(std430, binding = 3) buffer OutFlags {
-    // flags[0]: bit 0 = NaN/Inf seen, bit 1 = extreme row spread seen
-    // flags[1]: max row exponent spread observed across all rows
+    // flags[0]: bit 0 (0x1) = NaN/Inf seen,
+    //           bit 1 (0x2) = row/col exponent spread > max_spread,
+    //           bit 2 (0x4) = at least one non-zero input mantissa bit was truncated during scaling
+    // flags[1]: max row/col exponent spread observed across all rows
     uint flags[];
 };
 
@@ -143,6 +145,7 @@ void main() {
     }
 
     // Pass 2: each thread encodes 4 consecutive K elements into 1 uint word per channel
+    uint local_trunc = 0u;
     for (uint w = tid; w < pc.K_words; w += 256u) {
         uint64_t mag[4];
         uint neg[4];
@@ -167,12 +170,20 @@ void main() {
                     m53 = (uint64_t(hi_abs) << 32) | uint64_t(bits.x);
                     shift = -1074 + pc.P - row_exp;
                 }
-                if (shift >= 0) {
-                    mag[j] = m53 << uint(shift);
-                    neg[j] = sign_bit;
-                } else if (shift > -53) {
-                    mag[j] = m53 >> uint(-shift);
-                    neg[j] = sign_bit;
+                if (m53 != 0ul) {
+                    if (shift >= 0) {
+                        mag[j] = m53 << uint(shift);
+                        neg[j] = sign_bit;
+                    } else if (shift > -53) {
+                        uint us = uint(-shift);
+                        mag[j] = m53 >> us;
+                        neg[j] = sign_bit;
+                        if ((m53 & ((1ul << us) - 1ul)) != 0ul) {
+                            local_trunc = 1u;
+                        }
+                    } else {
+                        local_trunc = 1u;
+                    }
                 }
             }
         }
@@ -223,5 +234,8 @@ void main() {
                       | ((uint(r3) & 0xFFu) << 24u);
             packed[(c * pc.rows_pad + r) * pc.K_words + w] = word;
         }
+    }
+    if (local_trunc != 0u) {
+        atomicOr(flags[0], 4u);
     }
 }

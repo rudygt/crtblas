@@ -315,7 +315,66 @@ static int test_subnormals_extremes_and_specials(crtblas_ctx_t *ctx) {
         }
     }
 
-    std::printf("  PASS subnormals (incl. single-step RNE), extremes, alpha/beta/NaN, aliasing, limit guards, large-K\n");
+    // 6. Reviewer adversarial counterexamples & accuracy modes (FAST / ACCURATE / STRICT)
+    {
+        // A = [1, 2^-30 + 2^-56], B = [-2^-30, 1] -> exact math product = 2^-56
+        double A_adv[2] = {1.0, std::ldexp(1.0, -30) + std::ldexp(1.0, -56)};
+        double B_adv[2] = {-std::ldexp(1.0, -30), 1.0};
+        double C_out[1] = {42.0};
+        crtblas_timing_t t{};
+
+        // FAST mode runs and honestly reports CRTBLAS_FLAG_TRUNCATED (0x4)
+        crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_FAST);
+        crtblas_status_t rc = crtblas_dgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, 1.0, A_adv, 2, B_adv, 1, 0.0, C_out, 1, &t);
+        CHECK(rc == CRTBLAS_OK, "FAST mode should succeed");
+        CHECK((t.flags & CRTBLAS_FLAG_TRUNCATED) != 0u, "FAST mode must report CRTBLAS_FLAG_TRUNCATED");
+
+        // ACCURATE mode (adaptive spread = P-40 = 16 < 30) triggers fallback & leaves C untouched
+        C_out[0] = 42.0;
+        crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_ACCURATE);
+        rc = crtblas_dgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, 1.0, A_adv, 2, B_adv, 1, 0.0, C_out, 1, &t);
+        CHECK(rc == CRTBLAS_ERR_FALLBACK && C_out[0] == 42.0,
+              "ACCURATE mode must trigger fallback on spread=30 (rc=%d)", (int)rc);
+
+        // STRICT mode (zero dropped input bits) triggers fallback & leaves C untouched
+        C_out[0] = 42.0;
+        crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_STRICT);
+        rc = crtblas_dgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, 1.0, A_adv, 2, B_adv, 1, 0.0, C_out, 1, &t);
+        CHECK(rc == CRTBLAS_ERR_FALLBACK && (t.flags & CRTBLAS_FLAG_TRUNCATED) != 0u && C_out[0] == 42.0,
+              "STRICT mode must trigger fallback on truncated bit (rc=%d flags=0x%x)", (int)rc, t.flags);
+
+        // Exact 3-bit headroom cliff at P=56:
+        // spread=3: A = [1, 2^-3 + 2^-55], B = [-2^-3, 1] => exact 2^-55 in STRICT (0 dropped bits!)
+        double A_ok[2] = {1.0, std::ldexp(1.0, -3) + std::ldexp(1.0, -55)};
+        double B_ok[2] = {-std::ldexp(1.0, -3), 1.0};
+        C_out[0] = 0.0;
+        rc = crtblas_dgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, 1.0, A_ok, 2, B_ok, 1, 0.0, C_out, 1, &t);
+        CHECK(rc == CRTBLAS_OK && (t.flags & CRTBLAS_FLAG_TRUNCATED) == 0u &&
+              C_out[0] == std::ldexp(1.0, -55),
+              "STRICT within 3-bit headroom failed: rc=%d flags=0x%x C=%g", (int)rc, t.flags, C_out[0]);
+
+        // spread=4: A = [1, 2^-4 + 2^-56], B = [-2^-4, 1] => bit 2^-56 drops at P=56 -> STRICT fallback!
+        double A_cliff[2] = {1.0, std::ldexp(1.0, -4) + std::ldexp(1.0, -56)};
+        double B_cliff[2] = {-std::ldexp(1.0, -4), 1.0};
+        C_out[0] = 77.0;
+        rc = crtblas_dgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, 1.0, A_cliff, 2, B_cliff, 1, 0.0, C_out, 1, &t);
+        CHECK(rc == CRTBLAS_ERR_FALLBACK && (t.flags & CRTBLAS_FLAG_TRUNCATED) != 0u && C_out[0] == 77.0,
+              "STRICT spread=4 cliff must fallback: rc=%d flags=0x%x", (int)rc, t.flags);
+
+        crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_FAST);
+    }
+
+    std::printf("  PASS subnormals (incl. single-step RNE), extremes, alpha/beta/NaN, aliasing, limit guards, large-K, accuracy modes\n");
     return 0;
 }
 

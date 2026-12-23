@@ -221,6 +221,42 @@ static int run_verify_edge(const char *dev) {
         std::printf("  PASS FP128 limit guards\n");
     }
 
+    // 6. Reviewer FP128 adversarial counterexamples: spread=7 (exact) vs spread=8 (truncated -> STRICT fallback)
+    {
+        crtblas_timing_t t{};
+        // Spread = 7 (within 7-bit headroom at P=120): A=[1, 2^-7 + 2^-119], B=[-2^-7, 1] => exact 2^-119 in STRICT!
+        crtblas_f128_t A7[2] = {one, from_q(ldexpq(1.0Q, -7) + ldexpq(1.0Q, -119))};
+        crtblas_f128_t B7[2] = {from_q(-ldexpq(1.0Q, -7)), one};
+        crtblas_f128_t C7[1] = {zero};
+        crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_STRICT);
+        crtblas_status_t rc7 = crtblas_qgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, one, A7, 2, B7, 1, zero, C7, 1, &t);
+        CHECK(rc7 == CRTBLAS_OK && (t.flags & CRTBLAS_FLAG_TRUNCATED) == 0u &&
+              f128_bits_eq(C7[0], from_q(ldexpq(1.0Q, -119))),
+              "FP128 STRICT spread=7 failed: rc=%d flags=0x%x", (int)rc7, t.flags);
+
+        // Spread = 8 (exceeds 7-bit headroom at P=120): A=[1, 2^-8 + 2^-120], B=[-2^-8, 1]
+        crtblas_f128_t A8[2] = {one, from_q(ldexpq(1.0Q, -8) + ldexpq(1.0Q, -120))};
+        crtblas_f128_t B8[2] = {from_q(-ldexpq(1.0Q, -8)), one};
+        crtblas_f128_t C8[1] = {from_q(99.0Q)};
+        crtblas_status_t rc8 = crtblas_qgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, one, A8, 2, B8, 1, zero, C8, 1, &t);
+        CHECK(rc8 == CRTBLAS_ERR_FALLBACK && (t.flags & CRTBLAS_FLAG_TRUNCATED) != 0u &&
+              f128_bits_eq(C8[0], from_q(99.0Q)),
+              "FP128 STRICT spread=8 must trigger fallback: rc=%d flags=0x%x", (int)rc8, t.flags);
+
+        // FAST mode runs and reports CRTBLAS_FLAG_TRUNCATED (0x4)
+        crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_FAST);
+        rc8 = crtblas_qgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            1, 1, 2, one, A8, 2, B8, 1, zero, C8, 1, &t);
+        CHECK(rc8 == CRTBLAS_OK && (t.flags & CRTBLAS_FLAG_TRUNCATED) != 0u,
+              "FP128 FAST spread=8 must report CRTBLAS_FLAG_TRUNCATED");
+        std::printf("  PASS FP128 reviewer counterexamples (spread=7 exact in STRICT, spread=8 triggers STRICT fallback)\n");
+    }
+
     crtblas_destroy(ctx);
     std::printf("ALL FP128 EDGE TESTS PASS!\n");
     return 0;

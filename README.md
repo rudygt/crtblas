@@ -9,8 +9,9 @@
 - **Two automatic compute paths (shared by both FP64 and FP128):**
   1. **Tensor Core fast path (`VK_NV_cooperative_matrix`, `16×16×32` `SINT8 → SINT32`):** Vectorized `uvec4` loads + fully unrolled scalar cooperative accumulators (`BM=128, BN=128, BK=64`) launching all 16 or 34 channels in a single dispatch.
   2. **Universal DP4A path (Vulkan 1.3 core `OpSDot` / `OpUDot`, `PackedVectorFormat4x8Bit`):** Runs on GPUs without Tensor Cores (e.g., Pascal GTX 1080 `IDP.4A`, AMD RDNA2 `v_dot4_i32_i8`).
-- **Bit-reproducible across vendors:** Pure integer bit-level scaling (FTZ-safe, no `ldexp` overflow), exact multi-limb CRT reconstruction (`7×19-bit` for FP64, `6×44-bit` for FP128), single-step IEEE-754 round-to-nearest-even (including subnormals down to $2^{-16494}$), and `precise` `alpha/beta` scaling produce **0 bit differences** across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and the Python CPU reference.
-- **Drop-in `LD_PRELOAD` BLAS shim (`libcrtblas_shim.so`):** Intercepts both LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`) with automatic small-matrix CPU passthrough, `fork()` safety, and a **dynamic-range safety guard**.
+- **Bit-reproducible CRT pipeline across vendors:** Pure integer bit-level scaling (FTZ-safe, no `ldexp` overflow), exact multi-limb CRT reconstruction (`7×19-bit` for FP64, `6×44-bit` for FP128), and single-step IEEE-754 round-to-nearest-even produce **0 bit differences** relative to the quantized CRT model across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and the Python CPU reference.
+- **Explicit numerical accuracy modes (`fast` / `accurate` / `strict`):** Distinguish storage format (`binary64`/`binary128`), bit-exact CRT reconstruction of scaled operands, and accuracy relative to the original mathematical product. Includes hardware per-element truncation detection (`CRTBLAS_FLAG_TRUNCATED`) and adaptive exponent-spread guards derived from the actual scaling precision $P(K)$.
+- **Drop-in `LD_PRELOAD` BLAS shim (`libcrtblas_shim.so`):** Intercepts both LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`) with automatic small-matrix CPU passthrough, `fork()` safety, and configurable accuracy fallback (`CRTBLAS_ACCURACY=fast|accurate|strict`).
 
 ---
 
@@ -56,11 +57,33 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 | Stock NumPy (Ryzen 7800X3D, AVX-512 OpenBLAS) | 303.32 ms | 453 GFLOPS |
 | Stock NumPy + `LD_PRELOAD=build/libcrtblas_shim.so` (RTX 4070 Ti SUPER) | **78.11 ms** | **1.76 TFLOPS** (**3.88×** speedup E2E) |
 
-### Accuracy (Exact Rational Oracle)
+### Accuracy & Numerical Contract
 
-Evaluated against exact `fractions.Fraction` dot products:
-- **FP64** ($2^{-53}$ units): `crtblas` max error = **0.1134** (`128×128×256`) and **0.1948** (`192×160×512`) vs. NumPy OpenBLAS **1.2551** and **0.7148** (0 raw bit differences vs CPU CRT across all 3 GPUs).
-- **FP128** ($2^{-113}$ units): `crtblas` max error = **0.1808** (`48×40×96`, 0/65,280 INT32 mismatches and 0/1,920 raw 128-bit differences across RTX 4070, GTX 1080, AMD RADV, and CPU CRT).
+It is important to distinguish four separate layers of correctness in Ozaki Scheme II:
+1. **Storage format:** Inputs and outputs are standard IEEE-754 `binary64` (8 B) or `binary128` (16 B).
+2. **Quantized CRT exactness:** Given the row/column-scaled integer operands, INT32 accumulation, CRT reconstruction, and single-step RNE are **bit-exact** (0 raw bit differences across RTX 4070, GTX 1080, AMD RADV, and CPU CRT oracle).
+3. **Input-splitting precision budget:** Each row of $A$ and column of $B$ shares a single exponent scale and is truncated to $P(K)$ bits (`P <= 56` for FP64, `P <= 120` for FP128; `P` decreases as $K$ grows to keep $K \cdot 2^{2P} < M/4$). This leaves at most **3 guard bits** for FP64 ($56 - 53$) and **7 guard bits** for FP128 ($120 - 113$) at $K \le 2048$. Entries smaller than $2^{-(P - W)}$ relative to their row/column max lose trailing bits during splitting — which can lose accuracy under wide intra-row spread, anti-aligned magnitudes, or severe cancellation (e.g., `A = [1, 2^-30 + 2^-56], B = [-2^-30, 1]` in FP64 or `A = [1, 2^-8 + 2^-120], B = [-2^-8, 1]` in FP128).
+4. **Explicit accuracy modes (`crtblas_set_accuracy` / `CRTBLAS_ACCURACY`):**
+
+| Mode | Guard | Mathematical Contract |
+| --- | --- | --- |
+| **`strict`** | Exact per-element dropped-bit check (`CRTBLAS_FLAG_TRUNCATED`) | Zero input-bit truncation allowed. When `CRTBLAS_OK` is returned, the result is the **exact correctly-rounded mathematical product** ($\le 0.5$ ULP of the infinite-precision dot product, immune to cancellation). Falls back whenever any non-zero input bit would be truncated. |
+| **`accurate`** *(shim default)* | Adaptive spread guard derived from $P(K)$: `P(K) - 40` (FP64, `16` at $K \le 2048$) / `P(K) - 88` (FP128, `32` at $K \le 2048$) | Protects against extreme anti-aligned scaling while accelerating well-scaled dense matrices; shrinks automatically as $K$ increases. |
+| **`fast`** *(raw C-API default)* | NaN/Inf & hardware/K limits only | Standard Ozaki-II normwise-accurate mode ($|C_{ij} - (AB)_{ij}| \lesssim K \cdot 2^{-P(K)} \|A_i\|_\infty \|B_j\|_\infty$). Still sets `CRTBLAS_FLAG_TRUNCATED` in `timing.flags` for caller diagnostics. |
+
+Independent exact-rational validation (`python3 tests/accuracy_report.py 1080`, comparing GPU output against `fractions.Fraction` dot products of the **original unquantized inputs**):
+
+| Input Regime (`FP64`, `K <= 32`) | Recon Diff | Max ULP | Max Rel Err | Comp. Backward Err | Normwise Err | Cancel Fail | Trunc Flag | `accurate` / `strict` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| Uniform `[0.5, 4]` (spread $\le 3$) | 0 | `0.5` | `1.05e-16` | `3.44e-17` | `4.30e-16` | 0 | no | GPU / GPU |
+| Wide row/col scales ($2^{\pm 20}$), tight rows | 0 | `0.5` | `1.05e-16` | `3.44e-17` | `4.30e-16` | 0 | no | GPU / GPU |
+| Gaussian $\mathcal{N}(0, 1)$ (spread 12) | 0 | `24` | `2.90e-15` | `5.32e-17` | `2.36e-16` | 0 | YES | GPU / Fallback |
+| Near-cancel `A=[1, 2^-3+2^-55]` (spread 3) | 0 | `0` | `0.00e+00` | `0.00e+00` | `0.00e+00` | 0 | no | GPU / GPU |
+| Near-cancel cliff `A=[1, 2^-4+2^-56]` (spread 4) | 0 | `4.5e+15` | `1.00e+00` | `1.11e-16` | `1.39e-17` | 1 | YES | GPU / Fallback |
+| Adversarial cancel `A=[1, 2^-30+2^-56]` (spread 30) | 0 | `4.5e+15` | `1.00e+00` | `7.45e-09` | `1.39e-17` | 1 | YES | Fallback / Fallback |
+| Adversarial anti-align `B=[2^-30, 1]` (spread 30) | 0 | `3.4e+07` | `7.45e-09` | `7.45e-09` | `1.39e-17` | 0 | YES | Fallback / Fallback |
+
+*(Future roadmap: adaptive residue counts and multi-pass/outlier splitting for workloads that require GPU execution beyond the single-pass precision budget.)*
 
 ---
 
@@ -110,7 +133,8 @@ LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
 Environment variables:
 - `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
 - `CRTBLAS_MIN_OPS` — Minimum $M \cdot N \cdot K$ to offload to GPU (default: `134217728` $\approx 512^3$). Smaller calls pass through to CPU BLAS.
-- `CRTBLAS_MAX_SPREAD` — Dynamic-range safety guard in base-2 exponent bits (default: `32`; `0` disables). Because Ozaki-II scales each row/column by its maximum exponent before truncating to `P` bits, a spread of `S` bits leaves `P - S` bits of precision on the smallest entries; when exceeded (or on NaN/Inf), `crtblas` leaves host `C` untouched and transparently falls back to CPU BLAS.
+- `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; adaptive spread guard derived from $P(K)$)*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
+- `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
 - `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.
