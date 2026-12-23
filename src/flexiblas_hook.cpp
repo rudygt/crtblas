@@ -4,7 +4,8 @@
 // Usage with FlexiBLAS:
 //   1. Copy libflexiblas_hook_crtblas.so into FlexiBLAS's hook directory (or set FLEXIBLAS_LIBRARY_PATH)
 //   2. Run with: FLEXIBLAS_HOOK=CRTBLAS ./your_app
-//      or configure in ~/.flexiblasrc under [CRTBLAS].
+//      or configure in ~/.flexiblasrc with hooks_enabled = CRTBLAS and a [HOOK-CRTBLAS] section.
+//   ILP64 FlexiBLAS uses FLEXIBLAS64_HOOK=CRTBLAS64, ~/.flexiblas64rc and [HOOK-CRTBLAS64].
 //
 // Compatible with FlexiBLAS 3.x hook ABI (flexiblas_register, flexiblas_options,
 // __flexiblas_hook_initialize, __flexiblas_hook_finalize, hook_dgemm, hook_cblas_dgemm).
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <string>
+#include <vector>
 
 #ifdef FLEXIBLAS_INTEGER8
 using fb_int = int64_t;
@@ -118,15 +120,17 @@ struct HookState {
         void *cfg = get_mgmt();
         if (!cfg) return;
 
-        char buf[1024] = {};
-        if (get_str(cfg, HOOK_CFG_STR, "device", buf) == 0 && buf[0] != '\0') {
-            dev_spec = buf;
+        // FlexiBLAS zero-fills FLEXIBLAS_MGMT_MAX_BUFFER_LEN (32 KiB) bytes of this buffer,
+        // however short the value is, so a smaller one is overrun.
+        std::vector<char> buf(32 * 1024, '\0');
+        if (get_str(cfg, HOOK_CFG_STR, "device", buf.data()) == 0 && buf[0] != '\0') {
+            dev_spec = buf.data();
         }
         buf[0] = '\0';
-        if (get_str(cfg, HOOK_CFG_STR, "accuracy", buf) == 0) {
-            if (std::strcmp(buf, "fast") == 0) accuracy = CRTBLAS_ACCURACY_FAST;
-            else if (std::strcmp(buf, "strict") == 0) accuracy = CRTBLAS_ACCURACY_STRICT;
-            else if (std::strcmp(buf, "accurate") == 0) accuracy = CRTBLAS_ACCURACY_ACCURATE;
+        if (get_str(cfg, HOOK_CFG_STR, "accuracy", buf.data()) == 0) {
+            if (std::strcmp(buf.data(), "fast") == 0) accuracy = CRTBLAS_ACCURACY_FAST;
+            else if (std::strcmp(buf.data(), "strict") == 0) accuracy = CRTBLAS_ACCURACY_STRICT;
+            else if (std::strcmp(buf.data(), "accurate") == 0) accuracy = CRTBLAS_ACCURACY_ACCURATE;
         }
         int iv = 0;
         if (get_int(cfg, HOOK_CFG_STR, "min_ops", &iv) == 0 && iv >= 0) {
