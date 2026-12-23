@@ -1,0 +1,9 @@
+build/
+third_party/
+*.o
+*.so
+*.spv
+*.bin
+*.csv
+__pycache__/
+.pytest_cache/

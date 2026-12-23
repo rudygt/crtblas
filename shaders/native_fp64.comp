@@ -1,0 +1,70 @@
+#version 460
+
+// Native Vulkan FP64 tiled DGEMM baseline (32x32 tile, 2x2 per thread, 16x16 workgroup)
+// for apples-to-apples native FP64 vs Ozaki-II comparison on the same Vulkan device.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InA { double A[]; };
+layout(std430, binding = 1) readonly buffer InB { double B[]; };
+layout(std430, binding = 2) buffer OutC { double C[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint _pad;
+} pc;
+
+shared double As[16][33];
+shared double Bs[16][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tile_n = gl_WorkGroupID.x * 32u;
+    uint tile_m = gl_WorkGroupID.y * 32u;
+
+    double c00 = 0.0lf, c01 = 0.0lf;
+    double c10 = 0.0lf, c11 = 0.0lf;
+
+    for (uint kb = 0u; kb < pc.K; kb += 16u) {
+        uint r0 = tile_m + ty;
+        uint r1 = r0 + 16u;
+        uint k_a = kb + tx;
+        As[tx][ty]       = (r0 < pc.M && k_a < pc.K) ? A[r0 * pc.K + k_a] : 0.0lf;
+        As[tx][ty + 16u] = (r1 < pc.M && k_a < pc.K) ? A[r1 * pc.K + k_a] : 0.0lf;
+
+        uint k_b = kb + ty;
+        uint n0 = tile_n + tx;
+        uint n1 = n0 + 16u;
+        Bs[ty][tx]       = (k_b < pc.K && n0 < pc.N) ? B[k_b * pc.N + n0] : 0.0lf;
+        Bs[ty][tx + 16u] = (k_b < pc.K && n1 < pc.N) ? B[k_b * pc.N + n1] : 0.0lf;
+
+        barrier();
+
+        for (uint k = 0u; k < 16u; ++k) {
+            double a0 = As[k][ty];
+            double a1 = As[k][ty + 16u];
+            double b0 = Bs[k][tx];
+            double b1 = Bs[k][tx + 16u];
+            c00 = fma(a0, b0, c00);
+            c01 = fma(a0, b1, c01);
+            c10 = fma(a1, b0, c10);
+            c11 = fma(a1, b1, c11);
+        }
+        barrier();
+    }
+
+    uint r0 = tile_m + ty;
+    uint r1 = r0 + 16u;
+    uint n0 = tile_n + tx;
+    uint n1 = n0 + 16u;
+    if (r0 < pc.M) {
+        if (n0 < pc.N) C[r0 * pc.N + n0] = c00;
+        if (n1 < pc.N) C[r0 * pc.N + n1] = c01;
+    }
+    if (r1 < pc.M) {
+        if (n0 < pc.N) C[r1 * pc.N + n0] = c10;
+        if (n1 < pc.N) C[r1 * pc.N + n1] = c11;
+    }
+}

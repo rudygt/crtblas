@@ -1,0 +1,159 @@
+#version 460
+#extension GL_NV_cooperative_matrix : require
+#extension GL_NV_integer_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_memory_scope_semantics : require
+
+// Fully-unrolled Tensor Core INT8 x INT8 -> INT32 GEMM across all 16 Ozaki-II channels.
+// Uses explicit scalar icoopmatNV variables (zero Function-scope arrays -> zero spills!)
+// and uvec4 (128-bit) global/shared loads so coopMatLoadNV lowers to hardware LDSM + IMMA.
+//
+// Block tile: BM=128, BN=128, BK=64 (4 uvec4 per row).
+// Workgroup: 256 threads = 8 warps arranged as 4 (M) x 2 (N).
+// Each warp computes a 32 (M) x 64 (N) subtile = 2 x 4 = 8 cooperative 16x16 accumulators.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InA {
+    uvec4 A_v4[]; // [16, M_pad, K_v4] (each uvec4 = 16 int8 along K)
+};
+
+layout(std430, binding = 1) readonly buffer InB {
+    uvec4 B_v4[]; // [16, N_pad, K_v4] (transposed: each uvec4 = 16 int8 along K)
+};
+
+layout(std430, binding = 2) writeonly buffer OutC {
+    int C[]; // [16, M, N]
+};
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint M_pad;   // multiple of 128
+    uint N_pad;   // multiple of 128
+    uint K_words; // multiple of 16 (K_v4 = K_words / 4, multiple of 4)
+} pc;
+
+// Stride = 5 uvec4 = 80 bytes (64 bytes data + 16 bytes skew avoids bank conflicts).
+// Total shared memory = 20,480 bytes.
+shared uvec4 As[128 * 5];
+shared uvec4 Bs[128 * 5];
+
+void store_tile(icoopmatNV<32, gl_ScopeSubgroup, 16, 16> m,
+                uint c_ch_base, uint gm, uint gn, uint cs_v4_base, uint lane_id) {
+    if (gm + 16u <= pc.M && gn + 16u <= pc.N) {
+        coopMatStoreNV(m, C, c_ch_base + gm * pc.N + gn, pc.N, false);
+    } else if (gm < pc.M && gn < pc.N) {
+        coopMatStoreNV(m, As, cs_v4_base, 4u, false);
+        memoryBarrierShared();
+        for (uint row_v = lane_id; row_v < 64u; row_v += 32u) {
+            uint lr = row_v >> 2u;
+            uint lc_base = (row_v & 3u) << 2u;
+            if (gm + lr < pc.M) {
+                uvec4 v = As[cs_v4_base + row_v];
+                if (gn + lc_base + 0u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 0u)] = int(v.x);
+                if (gn + lc_base + 1u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 1u)] = int(v.y);
+                if (gn + lc_base + 2u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 2u)] = int(v.z);
+                if (gn + lc_base + 3u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 3u)] = int(v.w);
+            }
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp_id = tid >> 5u;      // 0..7
+    uint lane_id = tid & 31u;      // 0..31
+    uint warp_m = warp_id >> 1u;   // 0..3 -> 32 rows each (2 x 16)
+    uint warp_n = warp_id & 1u;    // 0..1 -> 64 cols each (4 x 16)
+
+    uint tile_n = gl_WorkGroupID.x * 128u;
+    uint tile_m = gl_WorkGroupID.y * 128u;
+    uint ch = gl_WorkGroupID.z;    // 0..15
+
+    uint K_v4 = pc.K_words >> 2u;
+    uint a_ch_base = ch * pc.M_pad * K_v4;
+    uint b_ch_base = ch * pc.N_pad * K_v4;
+
+    // 8 explicit register-resident Tensor Core accumulators (no arrays -> zero spills!)
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc00 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc01 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc02 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc03 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc10 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc11 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc12 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+    icoopmatNV<32, gl_ScopeSubgroup, 16, 16> acc13 = icoopmatNV<32, gl_ScopeSubgroup, 16, 16>(0);
+
+    uint load_r0 = tid >> 2u; // 0..63
+    uint load_v  = tid & 3u;  // 0..3
+
+    uint a_r0_off = (warp_m * 32u +  0u) * 5u;
+    uint a_r1_off = (warp_m * 32u + 16u) * 5u;
+    uint b_c0_off = (warp_n * 64u +  0u) * 5u;
+    uint b_c1_off = (warp_n * 64u + 16u) * 5u;
+    uint b_c2_off = (warp_n * 64u + 32u) * 5u;
+    uint b_c3_off = (warp_n * 64u + 48u) * 5u;
+
+    for (uint kv = 0u; kv < K_v4; kv += 4u) {
+        As[load_r0 * 5u + load_v]          = A_v4[a_ch_base + (tile_m + load_r0)       * K_v4 + (kv + load_v)];
+        As[(load_r0 + 64u) * 5u + load_v]  = A_v4[a_ch_base + (tile_m + load_r0 + 64u) * K_v4 + (kv + load_v)];
+        Bs[load_r0 * 5u + load_v]          = B_v4[b_ch_base + (tile_n + load_r0)       * K_v4 + (kv + load_v)];
+        Bs[(load_r0 + 64u) * 5u + load_v]  = B_v4[b_ch_base + (tile_n + load_r0 + 64u) * K_v4 + (kv + load_v)];
+        barrier();
+
+        icoopmatNV<8, gl_ScopeSubgroup, 16, 32> a0, a1;
+        icoopmatNV<8, gl_ScopeSubgroup, 32, 16> b0, b1, b2, b3;
+
+        // K-step 0 (elements 0..31)
+        coopMatLoadNV(a0, As, a_r0_off, 5u, false);
+        coopMatLoadNV(a1, As, a_r1_off, 5u, false);
+        coopMatLoadNV(b0, Bs, b_c0_off, 5u, true);
+        coopMatLoadNV(b1, Bs, b_c1_off, 5u, true);
+        coopMatLoadNV(b2, Bs, b_c2_off, 5u, true);
+        coopMatLoadNV(b3, Bs, b_c3_off, 5u, true);
+
+        acc00 = coopMatMulAddNV(a0, b0, acc00);
+        acc01 = coopMatMulAddNV(a0, b1, acc01);
+        acc02 = coopMatMulAddNV(a0, b2, acc02);
+        acc03 = coopMatMulAddNV(a0, b3, acc03);
+        acc10 = coopMatMulAddNV(a1, b0, acc10);
+        acc11 = coopMatMulAddNV(a1, b1, acc11);
+        acc12 = coopMatMulAddNV(a1, b2, acc12);
+        acc13 = coopMatMulAddNV(a1, b3, acc13);
+
+        // K-step 1 (elements 32..63)
+        coopMatLoadNV(a0, As, a_r0_off + 2u, 5u, false);
+        coopMatLoadNV(a1, As, a_r1_off + 2u, 5u, false);
+        coopMatLoadNV(b0, Bs, b_c0_off + 2u, 5u, true);
+        coopMatLoadNV(b1, Bs, b_c1_off + 2u, 5u, true);
+        coopMatLoadNV(b2, Bs, b_c2_off + 2u, 5u, true);
+        coopMatLoadNV(b3, Bs, b_c3_off + 2u, 5u, true);
+
+        acc00 = coopMatMulAddNV(a0, b0, acc00);
+        acc01 = coopMatMulAddNV(a0, b1, acc01);
+        acc02 = coopMatMulAddNV(a0, b2, acc02);
+        acc03 = coopMatMulAddNV(a0, b3, acc03);
+        acc10 = coopMatMulAddNV(a1, b0, acc10);
+        acc11 = coopMatMulAddNV(a1, b1, acc11);
+        acc12 = coopMatMulAddNV(a1, b2, acc12);
+        acc13 = coopMatMulAddNV(a1, b3, acc13);
+
+        barrier();
+    }
+
+    uint c_ch_base = ch * pc.M * pc.N;
+    uint cs_v4_base = warp_id * 64u;
+    uint gm0 = tile_m + warp_m * 32u;
+    uint gm1 = gm0 + 16u;
+    uint gn0 = tile_n + warp_n * 64u;
+
+    store_tile(acc00, c_ch_base, gm0, gn0 +  0u, cs_v4_base, lane_id);
+    store_tile(acc01, c_ch_base, gm0, gn0 + 16u, cs_v4_base, lane_id);
+    store_tile(acc02, c_ch_base, gm0, gn0 + 32u, cs_v4_base, lane_id);
+    store_tile(acc03, c_ch_base, gm0, gn0 + 48u, cs_v4_base, lane_id);
+    store_tile(acc10, c_ch_base, gm1, gn0 +  0u, cs_v4_base, lane_id);
+    store_tile(acc11, c_ch_base, gm1, gn0 + 16u, cs_v4_base, lane_id);
+    store_tile(acc12, c_ch_base, gm1, gn0 + 32u, cs_v4_base, lane_id);
+    store_tile(acc13, c_ch_base, gm1, gn0 + 48u, cs_v4_base, lane_id);
+}

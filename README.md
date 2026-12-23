@@ -1,0 +1,110 @@
+# crtblas
+
+**Cross-vendor Ozaki Scheme II FP64 BLAS (`DGEMM`) over Vulkan 1.3 Compute — with a drop-in `LD_PRELOAD` / FlexiBLAS shim.**
+
+`crtblas` emulates high-accuracy IEEE-754 double-precision matrix multiplication (`DGEMM`) on consumer and non-datacenter GPUs that have weak or cut-down native FP64 hardware, using the **Chinese Remainder Theorem (CRT)** and **16 pairwise coprime INT8 residue channels** with exact INT32 accumulation.
+
+- **Zero vendor lock-in:** Pure Vulkan 1.3 compute shaders compiled to embedded SPIR-V. Runs across **NVIDIA (Pascal through Ada/Blackwell)**, **AMD (RDNA/RADV)**, and **Intel** GPUs from a single self-contained `.so`.
+- **Two automatic compute paths:**
+  1. **Tensor Core fast path (`VK_NV_cooperative_matrix`, `16×16×32` `SINT8 → SINT32`):** Vectorized `uvec4` loads + fully unrolled scalar cooperative accumulators (`BM=128, BN=128, BK=64`) launching all 16 channels in a single dispatch.
+  2. **Universal DP4A path (Vulkan 1.3 core `OpSDot` / `OpUDot`, `PackedVectorFormat4x8Bit`):** Runs on GPUs without Tensor Cores (e.g., Pascal GTX 1080 `IDP.4A`, AMD RDNA2 `v_dot4_i32_i8`).
+- **Bit-reproducible across vendors:** Exact integer scaling (no FP64 `ldexp` overflow), exact 7×19-bit limb CRT reconstruction, and exact IEEE-754 round-to-nearest-even produce **0 bit differences** across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and Python CPU reference.
+- **Drop-in BLAS / FlexiBLAS / `LD_PRELOAD` shim (`libcrtblas_shim.so`):** Intercepts both LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`) with automatic small-matrix CPU passthrough and a **dynamic-range safety guard** that transparently falls back to CPU BLAS on NaN/Inf or extreme intra-row exponent spreads.
+
+---
+
+## Measured Results
+
+Tested on Ubuntu 22.04 (NVIDIA driver 580.196.07, Mesa RADV 23.2.1, Ryzen 7800X3D host). All GPUs verified **0 raw INT32 sum mismatches** and **0 FP64 bit differences** against the Python CPU CRT oracle.
+
+### GPU-Resident FP64 `DGEMM` (Vulkan Ozaki-II vs. Vulkan Native FP64)
+
+| GPU | Path | `N` | Native FP64 | Ozaki-II GPU | Effective FP64 | Speedup vs. Native | End-to-End (w/ PCIe) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 0.409 ms (657 GF) | **0.100 ms** | **2.70 TFLOPS** | **4.11×** | 0.722 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | 3.212 ms (669 GF) | **0.506 ms** | **4.25 TFLOPS** | **6.35×** | 3.636 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 26.226 ms (655 GF) | **2.535 ms** | **6.78 TFLOPS** | **10.34×** | 15.946 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 198.534 ms (692 GF) | **16.146 ms** | **8.51 TFLOPS** | **12.30×** | 69.807 ms |
+| **RTX 4070 Ti SUPER** (Ada) | Universal DP4A (`NO_COOPMAT=1`) | 2048 | 25.205 ms (682 GF) | **8.295 ms** | **2.07 TFLOPS** | **3.04×** | 21.490 ms |
+| **GTX 1080** (Pascal, 90 W cap) | Universal DP4A (no Tensor Cores) | 512 | 1.673 ms (160 GF) | **0.718 ms** | **374 GFLOPS** | **2.33×** | 2.972 ms |
+| **GTX 1080** (Pascal, 90 W cap) | Universal DP4A (no Tensor Cores) | 1024 | 10.238 ms (210 GF) | **3.633 ms** | **591 GFLOPS** | **2.82×** | 15.116 ms |
+| **AMD Radeon iGPU** (RADV, 2 CU) | Universal DP4A (`v_dot4_i32_i8`) | 1024 | 63.741 ms (33.7 GF) | **52.942 ms** | **40.6 GFLOPS** | **1.20×** | 56.237 ms |
+
+### Zero-Code-Change NumPy (`LD_PRELOAD`) at `4096 × 4096`
+
+| Configuration | Wall Time | Effective Throughput |
+| --- | ---: | ---: |
+| Stock NumPy (Ryzen 7800X3D, AVX-512 OpenBLAS) | 303.32 ms | 453 GFLOPS |
+| Stock NumPy + `LD_PRELOAD=build/libcrtblas_shim.so` (RTX 4070 Ti SUPER) | **78.11 ms** | **1.76 TFLOPS** (**3.88×** speedup E2E) |
+
+### Accuracy (Exact Rational Oracle)
+
+Evaluated against exact `fractions.Fraction` dot products (error normalized by $|A|\times|B|$ in units of $2^{-53}$):
+
+- `128 × 128 × 256`: `crtblas` max error = **0.1134** vs. NumPy OpenBLAS = **1.2551** (0/262,144 INT32 mismatches, 0/16,384 FP64 bit differences).
+- `192 × 160 × 512`: `crtblas` max error = **0.1948** vs. NumPy OpenBLAS = **0.7148** (0/491,520 INT32 mismatches, 0/30,720 FP64 bit differences).
+- Exact cancellation and zero rows produce exact `0.0`.
+
+---
+
+## Build
+
+Requires a Vulkan 1.3 driver, Vulkan headers (`libvulkan-dev`), `glslangValidator` (`glslang-tools`), `g++`, and `python3`.
+
+```bash
+make -j
+```
+
+This builds three artifacts in `build/`:
+- `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (SPIR-V shaders embedded).
+- `build/libcrtblas_shim.so` — Drop-in BLAS / `LD_PRELOAD` / FlexiBLAS interceptor.
+- `build/test_crtblas` — Device lister, verifier, and multi-GPU benchmark CLI.
+
+---
+
+## Usage
+
+### 1. Drop-in NumPy / SciPy / PySCF acceleration (`LD_PRELOAD`)
+
+```bash
+LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
+  CRTBLAS_DEVICE=4070 \
+  CRTBLAS_VERBOSE=1 \
+  python3 tests/test_numpy_shim.py
+```
+
+Environment variables:
+- `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
+- `CRTBLAS_MIN_OPS` — Minimum $M \cdot N \cdot K$ to offload to GPU (default: `134217728` $\approx 512^3$). Smaller calls pass through to CPU BLAS.
+- `CRTBLAS_MAX_SPREAD` — Dynamic-range safety guard in base-2 exponent bits (default: `48`; `0` disables). If any row/column has NaN/Inf or exponent spread exceeding this limit, `crtblas` leaves host `C` untouched and transparently falls back to CPU BLAS.
+- `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
+- `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`.
+- `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.
+
+### 2. Verify & Benchmark Across GPUs
+
+```bash
+./build/test_crtblas --list
+python3 tests/verify_all_gpus.py 4070 1080 radv
+./build/test_crtblas --bench 4070 7 128 512 1024 2048 4096
+./build/test_crtblas --bench 1080 7 128 512 1024 2048
+./build/test_crtblas --bench radv 5 128 512 1024
+```
+
+---
+
+## Algorithm & References
+
+`crtblas` uses 16 pairwise coprime moduli $\le 256$ (`256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191`, product $M > 2^{125.19}$):
+
+1. **Row/column scaling & residue encoding (`shaders/split_matrix.comp`):** Extracts exact IEEE-754 mantissa bits with pure integer bit-shifts (no `ldexp` overflow across the full FP64 exponent range), truncates to $P \in [48, 56]$ bits chosen dynamically for $K$, and encodes residues modulo each odd modulus using 2× unsigned DP4A (`OpUDot`).
+2. **16-channel INT8 GEMM (`shaders/gemm_coopmat.comp` / `shaders/gemm_dp4a.comp`):** Computes all 16 exact INT32 matrix products in a single Vulkan dispatch.
+3. **CRT reconstruction (`shaders/reconstruct.comp`):** Reconstructs exact 128-bit signed products via 7×19-bit limbs with strictly unsigned modulo (avoiding GLSL signed-`%` UB) and IEEE-754 round-to-nearest-even (`packDouble2x32`).
+
+### References
+- K. Ozaki, Y. Uchino, and T. Imamura, *"Ozaki Scheme II: A GEMM-oriented emulation of floating-point matrix multiplication using an integer modular technique"*, [arXiv:2504.08009](https://arxiv.org/abs/2504.08009).
+- P. Mazumder, A. Calotoiu, and T. Hoefler, *"FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have"*, arXiv:2609.37693.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

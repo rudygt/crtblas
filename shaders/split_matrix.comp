@@ -1,0 +1,228 @@
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// SPIR-V 1.6 core OpUDot (4451) with PackedVectorFormat4x8Bit (0).
+// Capabilities: DotProduct (6019), DotProductInput4x8BitPacked (6018).
+spirv_instruction(capabilities = [6019, 6018], id = 4451)
+uint udot4x8(uint a, uint b, spirv_literal int fmt);
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InMat {
+    double X[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutExps {
+    int exps[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutPacked {
+    uint packed[];
+};
+
+layout(std430, binding = 3) buffer OutFlags {
+    // flags[0]: bit 0 = NaN/Inf seen, bit 1 = extreme row spread seen
+    // flags[1]: max row exponent spread observed across all rows
+    uint flags[];
+};
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint K;
+    uint rows_pad;
+    uint K_words;      // K_pad / 4 (multiple of 8 for BK=32)
+    uint stride_r;     // element stride between consecutive rows
+    uint stride_k;     // element stride between consecutive k
+    int  P;            // magnitude scale bits (e.g. 56 for K<=2048, 55 for K<=8192)
+    uint max_spread;   // safety threshold on row exponent spread (0 = disable)
+} pc;
+
+const uint MODULI[16] = uint[16](
+    256u, 255u, 253u, 251u, 247u, 241u, 239u, 233u,
+    229u, 227u, 223u, 211u, 199u, 197u, 193u, 191u
+);
+
+const uint POW256_LO[16] = uint[16](
+    0x00000001u, 0x01010101u, 0x1b090301u, 0x7d190501u,
+    0xeb510901u, 0x01e10f01u, 0x85321101u, 0x333f1701u,
+    0xda2a1b01u, 0x64a01d01u, 0x22c52101u, 0xb87e2d01u,
+    0x7b413901u, 0x69843b01u, 0x706d3f01u, 0x9e174101u
+);
+
+const uint POW256_HI[16] = uint[16](
+    0x00000000u, 0x00010101u, 0x00dff351u, 0x003f717bu,
+    0x0090108bu, 0x0001e10fu, 0x0003c56eu, 0x0026b808u,
+    0x0079e1a1u, 0x000c6eb0u, 0x00290807u, 0x0060b933u,
+    0x0005232eu, 0x00be4658u, 0x00c0316cu, 0x00860593u
+);
+
+shared int s_max_exp[256];
+shared int s_min_exp[256];
+shared uint s_bad[256];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    // Padding rows: zero out packed residue planes so GEMM needs no bounds checks
+    if (r >= pc.rows) {
+        for (uint c = 0u; c < 16u; ++c) {
+            uint base = (c * pc.rows_pad + r) * pc.K_words;
+            for (uint w = tid; w < pc.K_words; w += 256u) {
+                packed[base + w] = 0u;
+            }
+        }
+        return;
+    }
+
+    // Pass 1: find max unbiased frexp exponent (and min nonzero exponent + NaN/Inf check)
+    int local_max = -1000000;
+    int local_min =  1000000;
+    uint local_bad = 0u;
+
+    uint row_off = r * pc.stride_r;
+    for (uint k = tid; k < pc.K; k += 256u) {
+        double v = X[row_off + k * pc.stride_k];
+        uvec2 bits = unpackDouble2x32(v);
+        uint hi_abs = bits.y & 0x7FFFFFFFu;
+        uint be = hi_abs >> 20;
+        if (be == 2047u) {
+            local_bad = 1u;
+        } else if (be != 0u) {
+            int e = int(be) - 1022;
+            local_max = max(local_max, e);
+            local_min = min(local_min, e);
+        } else if ((hi_abs | bits.x) != 0u) {
+            // Subnormal nonzero value: multiply by 2^64 to normalize
+            uvec2 nb = unpackDouble2x32(abs(v) * 18446744073709551616.0lf);
+            int e = int((nb.y & 0x7FFFFFFFu) >> 20) - 1022 - 64;
+            local_max = max(local_max, e);
+            local_min = min(local_min, e);
+        }
+    }
+
+    s_max_exp[tid] = local_max;
+    s_min_exp[tid] = local_min;
+    s_bad[tid] = local_bad;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_max_exp[tid] = max(s_max_exp[tid], s_max_exp[tid + s]);
+            s_min_exp[tid] = min(s_min_exp[tid], s_min_exp[tid + s]);
+            s_bad[tid] |= s_bad[tid + s];
+        }
+        barrier();
+    }
+
+    int row_exp = (s_max_exp[0] == -1000000) ? 0 : s_max_exp[0];
+    if (tid == 0u) {
+        exps[r] = row_exp;
+        if (s_bad[0] != 0u) {
+            atomicOr(flags[0], 1u);
+        }
+        if (s_max_exp[0] > -1000000 && s_min_exp[0] < 1000000) {
+            uint spread = uint(s_max_exp[0] - s_min_exp[0]);
+            atomicMax(flags[1], spread);
+            if (pc.max_spread != 0u && spread > pc.max_spread) {
+                atomicOr(flags[0], 2u);
+            }
+        }
+    }
+
+    // All-zero row fast path
+    if (s_max_exp[0] == -1000000) {
+        for (uint c = 0u; c < 16u; ++c) {
+            uint base = (c * pc.rows_pad + r) * pc.K_words;
+            for (uint w = tid; w < pc.K_words; w += 256u) {
+                packed[base + w] = 0u;
+            }
+        }
+        return;
+    }
+
+    // Pass 2: each thread encodes 4 consecutive K elements into 1 uint word per channel
+    for (uint w = tid; w < pc.K_words; w += 256u) {
+        uint64_t mag[4];
+        uint neg[4];
+
+        for (uint j = 0u; j < 4u; ++j) {
+            uint k = w * 4u + j;
+            mag[j] = 0ul;
+            neg[j] = 0u;
+            if (k < pc.K) {
+                double v = X[row_off + k * pc.stride_k];
+                uvec2 bits = unpackDouble2x32(v);
+                uint sign_bit = bits.y >> 31;
+                uint hi_abs = bits.y & 0x7FFFFFFFu;
+                uint be = hi_abs >> 20;
+                uint64_t m53 = 0ul;
+                int shift = -1000;
+                if (be != 0u && be != 2047u) {
+                    m53 = (uint64_t((hi_abs & 0xFFFFFu) | 0x100000u) << 32) | uint64_t(bits.x);
+                    shift = int(be) - 1075 + pc.P - row_exp;
+                } else if (be == 0u && (hi_abs | bits.x) != 0u) {
+                    uvec2 nb = unpackDouble2x32(abs(v) * 18446744073709551616.0lf);
+                    uint nbe = (nb.y & 0x7FFFFFFFu) >> 20;
+                    m53 = (uint64_t((nb.y & 0xFFFFFu) | 0x100000u) << 32) | uint64_t(nb.x);
+                    shift = int(nbe) - 1075 - 64 + pc.P - row_exp;
+                }
+                if (shift >= 0) {
+                    mag[j] = m53 << uint(shift);
+                    neg[j] = sign_bit;
+                } else if (shift > -53) {
+                    mag[j] = m53 >> uint(-shift);
+                    neg[j] = sign_bit;
+                }
+            }
+        }
+
+        // Channel 0: mod 256 (exact two's complement low byte)
+        uint word0 = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint b = uint(mag[j]) & 0xFFu;
+            if (neg[j] != 0u) {
+                b = (0u - b) & 0xFFu;
+            }
+            word0 |= (b << (j * 8u));
+        }
+        packed[r * pc.K_words + w] = word0;
+
+        // Pre-split 56-bit magnitudes into low 4 bytes and high 3 bytes for unsigned DP4A
+        uint lo0 = uint(mag[0]); uint hi0 = uint(mag[0] >> 32) & 0x00FFFFFFu;
+        uint lo1 = uint(mag[1]); uint hi1 = uint(mag[1] >> 32) & 0x00FFFFFFu;
+        uint lo2 = uint(mag[2]); uint hi2 = uint(mag[2] >> 32) & 0x00FFFFFFu;
+        uint lo3 = uint(mag[3]); uint hi3 = uint(mag[3] >> 32) & 0x00FFFFFFu;
+
+        // Channels 1..15: odd moduli using 2x unsigned DP4A per element
+        for (uint c = 1u; c < 16u; ++c) {
+            uint m = MODULI[c];
+            uint half_m = m >> 1;
+            uint plo = POW256_LO[c];
+            uint phi = POW256_HI[c];
+
+            uint s0 = (udot4x8(lo0, plo, 0) + udot4x8(hi0, phi, 0)) % m;
+            if (neg[0] != 0u && s0 != 0u) s0 = m - s0;
+            int r0 = (s0 > half_m) ? (int(s0) - int(m)) : int(s0);
+
+            uint s1 = (udot4x8(lo1, plo, 0) + udot4x8(hi1, phi, 0)) % m;
+            if (neg[1] != 0u && s1 != 0u) s1 = m - s1;
+            int r1 = (s1 > half_m) ? (int(s1) - int(m)) : int(s1);
+
+            uint s2 = (udot4x8(lo2, plo, 0) + udot4x8(hi2, phi, 0)) % m;
+            if (neg[2] != 0u && s2 != 0u) s2 = m - s2;
+            int r2 = (s2 > half_m) ? (int(s2) - int(m)) : int(s2);
+
+            uint s3 = (udot4x8(lo3, plo, 0) + udot4x8(hi3, phi, 0)) % m;
+            if (neg[3] != 0u && s3 != 0u) s3 = m - s3;
+            int r3 = (s3 > half_m) ? (int(s3) - int(m)) : int(s3);
+
+            uint word = (uint(r0) & 0xFFu)
+                      | ((uint(r1) & 0xFFu) << 8u)
+                      | ((uint(r2) & 0xFFu) << 16u)
+                      | ((uint(r3) & 0xFFu) << 24u);
+            packed[(c * pc.rows_pad + r) * pc.K_words + w] = word;
+        }
+    }
+}

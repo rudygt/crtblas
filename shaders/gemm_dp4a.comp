@@ -1,0 +1,131 @@
+#version 460
+#extension GL_EXT_spirv_intrinsics : require
+
+// SPIR-V 1.6 core OpSDot (4450) with PackedVectorFormat4x8Bit (0).
+// Compiles to IDP.4A on NVIDIA Pascal/Ada and v_dot4_i32_i8 on AMD RDNA.
+spirv_instruction(capabilities = [6019, 6018], id = 4450)
+int sdot4x8(int a, int b, spirv_literal int fmt);
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InA {
+    uint A[]; // [16, M_pad, K_words]
+};
+
+layout(std430, binding = 1) readonly buffer InB {
+    uint B[]; // [16, N_pad, K_words] (transposed so K is contiguous)
+};
+
+layout(std430, binding = 2) writeonly buffer OutC {
+    int C[];  // [16, M, N]
+};
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint M_pad;
+    uint N_pad;
+    uint K_words; // multiple of 8 (BK = 32 INT8 elements)
+} pc;
+
+// 64x64 output tile, BK=32 (8 uint words), +1 padding avoids shared-memory bank conflicts.
+shared int As[8][65];
+shared int Bs[8][65];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx; // 0..255
+
+    uint tile_n = gl_WorkGroupID.x * 64u;
+    uint tile_m = gl_WorkGroupID.y * 64u;
+    uint ch = gl_WorkGroupID.z; // 0..15
+
+    uint a_ch_base = ch * pc.M_pad * pc.K_words;
+    uint b_ch_base = ch * pc.N_pad * pc.K_words;
+
+    int acc00 = 0, acc01 = 0, acc02 = 0, acc03 = 0;
+    int acc10 = 0, acc11 = 0, acc12 = 0, acc13 = 0;
+    int acc20 = 0, acc21 = 0, acc22 = 0, acc23 = 0;
+    int acc30 = 0, acc31 = 0, acc32 = 0, acc33 = 0;
+
+    // Coalesced loader indices: 256 threads load 64 rows x 8 uint words (2 loads per thread)
+    uint load_r = tid >> 3u;  // 0..31
+    uint load_w = tid & 7u;   // 0..7
+
+    for (uint kw = 0u; kw < pc.K_words; kw += 8u) {
+        As[load_w][load_r]        = int(A[a_ch_base + (tile_m + load_r)        * pc.K_words + (kw + load_w)]);
+        As[load_w][load_r + 32u]  = int(A[a_ch_base + (tile_m + load_r + 32u)  * pc.K_words + (kw + load_w)]);
+        Bs[load_w][load_r]        = int(B[b_ch_base + (tile_n + load_r)        * pc.K_words + (kw + load_w)]);
+        Bs[load_w][load_r + 32u]  = int(B[b_ch_base + (tile_n + load_r + 32u)  * pc.K_words + (kw + load_w)]);
+        barrier();
+
+        for (uint k = 0u; k < 8u; ++k) {
+            int a0 = As[k][ty];
+            int a1 = As[k][ty + 16u];
+            int a2 = As[k][ty + 32u];
+            int a3 = As[k][ty + 48u];
+
+            int b0 = Bs[k][tx];
+            int b1 = Bs[k][tx + 16u];
+            int b2 = Bs[k][tx + 32u];
+            int b3 = Bs[k][tx + 48u];
+
+            acc00 += sdot4x8(a0, b0, 0);
+            acc01 += sdot4x8(a0, b1, 0);
+            acc02 += sdot4x8(a0, b2, 0);
+            acc03 += sdot4x8(a0, b3, 0);
+
+            acc10 += sdot4x8(a1, b0, 0);
+            acc11 += sdot4x8(a1, b1, 0);
+            acc12 += sdot4x8(a1, b2, 0);
+            acc13 += sdot4x8(a1, b3, 0);
+
+            acc20 += sdot4x8(a2, b0, 0);
+            acc21 += sdot4x8(a2, b1, 0);
+            acc22 += sdot4x8(a2, b2, 0);
+            acc23 += sdot4x8(a2, b3, 0);
+
+            acc30 += sdot4x8(a3, b0, 0);
+            acc31 += sdot4x8(a3, b1, 0);
+            acc32 += sdot4x8(a3, b2, 0);
+            acc33 += sdot4x8(a3, b3, 0);
+        }
+        barrier();
+    }
+
+    uint c_ch_base = ch * pc.M * pc.N;
+    uint r0 = tile_m + ty;
+    uint r1 = r0 + 16u;
+    uint r2 = r0 + 32u;
+    uint r3 = r0 + 48u;
+    uint c0 = tile_n + tx;
+    uint c1 = c0 + 16u;
+    uint c2 = c0 + 32u;
+    uint c3 = c0 + 48u;
+
+    if (r0 < pc.M) {
+        if (c0 < pc.N) C[c_ch_base + r0 * pc.N + c0] = acc00;
+        if (c1 < pc.N) C[c_ch_base + r0 * pc.N + c1] = acc01;
+        if (c2 < pc.N) C[c_ch_base + r0 * pc.N + c2] = acc02;
+        if (c3 < pc.N) C[c_ch_base + r0 * pc.N + c3] = acc03;
+    }
+    if (r1 < pc.M) {
+        if (c0 < pc.N) C[c_ch_base + r1 * pc.N + c0] = acc10;
+        if (c1 < pc.N) C[c_ch_base + r1 * pc.N + c1] = acc11;
+        if (c2 < pc.N) C[c_ch_base + r1 * pc.N + c2] = acc12;
+        if (c3 < pc.N) C[c_ch_base + r1 * pc.N + c3] = acc13;
+    }
+    if (r2 < pc.M) {
+        if (c0 < pc.N) C[c_ch_base + r2 * pc.N + c0] = acc20;
+        if (c1 < pc.N) C[c_ch_base + r2 * pc.N + c1] = acc21;
+        if (c2 < pc.N) C[c_ch_base + r2 * pc.N + c2] = acc22;
+        if (c3 < pc.N) C[c_ch_base + r2 * pc.N + c3] = acc23;
+    }
+    if (r3 < pc.M) {
+        if (c0 < pc.N) C[c_ch_base + r3 * pc.N + c0] = acc30;
+        if (c1 < pc.N) C[c_ch_base + r3 * pc.N + c1] = acc31;
+        if (c2 < pc.N) C[c_ch_base + r3 * pc.N + c2] = acc32;
+        if (c3 < pc.N) C[c_ch_base + r3 * pc.N + c3] = acc33;
+    }
+}

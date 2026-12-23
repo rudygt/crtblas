@@ -1,0 +1,114 @@
+#ifndef CRTBLAS_H
+#define CRTBLAS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    CRTBLAS_ROW_MAJOR = 101,
+    CRTBLAS_COL_MAJOR = 102
+} crtblas_layout_t;
+
+typedef enum {
+    CRTBLAS_NO_TRANS = 111,
+    CRTBLAS_TRANS    = 112
+} crtblas_trans_t;
+
+typedef enum {
+    CRTBLAS_OK              = 0,
+    CRTBLAS_ERR_NO_DEVICE   = -1,
+    CRTBLAS_ERR_VULKAN      = -2,
+    CRTBLAS_ERR_INVALID_ARG = -3,
+    CRTBLAS_ERR_FALLBACK    = 1   /* Input triggered safety guard (NaN/Inf/spread) */
+} crtblas_status_t;
+
+typedef struct {
+    uint32_t index;
+    char     name[256];
+    uint32_t vendor_id;
+    uint32_t device_type; /* VkPhysicalDeviceType */
+    int      has_dp4a_signed;
+    int      has_dp4a_unsigned;
+    int      has_coop_matrix;
+    int      has_fp64;
+    int      has_int64;
+    uint32_t subgroup_size;
+    uint32_t max_shared_mem;
+} crtblas_device_info_t;
+
+typedef struct {
+    double split_ms;
+    double gemm_ms;
+    double reconstruct_ms;
+    double total_gpu_ms;
+    double total_wall_ms;
+    uint32_t flags;
+    uint32_t max_spread;
+} crtblas_timing_t;
+
+typedef struct crtblas_ctx crtblas_ctx_t;
+
+/* Enumerate available Vulkan compute devices. Returns count written (or total if out==NULL). */
+int crtblas_list_devices(crtblas_device_info_t *out, int max_count);
+
+/* Create a Vulkan Ozaki-II context.
+ * device_spec: NULL/empty uses CRTBLAS_DEVICE env var or auto-selects best DP4A GPU;
+ *              may be an integer index ("0", "1") or case-insensitive name substring ("1080", "4070", "radv").
+ */
+crtblas_ctx_t *crtblas_create(const char *device_spec);
+void crtblas_destroy(crtblas_ctx_t *ctx);
+const crtblas_device_info_t *crtblas_device_info(const crtblas_ctx_t *ctx);
+
+/* Configure dynamic-range safety guard (max allowed intra-row/col exponent spread; 0 disables). */
+void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread);
+
+/* Full Ozaki-II FP64 DGEMM: C = alpha * op(A) * op(B) + beta * C */
+crtblas_status_t crtblas_dgemm(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_trans_t transa,
+    crtblas_trans_t transb,
+    int64_t M, int64_t N, int64_t K,
+    double alpha,
+    const double *A, int64_t lda,
+    const double *B, int64_t ldb,
+    double beta,
+    double *C, int64_t ldc,
+    crtblas_timing_t *timing_out /* optional, may be NULL */
+);
+
+/* Benchmark helper: keeps A, B, C resident in device-local VRAM and runs `iters` iterations
+ * of either Ozaki-II (mode=0) or native Vulkan FP64 GEMM (mode=1).
+ * Outputs median GPU time in milliseconds via *median_ms_out and final result in C_out (if non-NULL).
+ */
+crtblas_status_t crtblas_bench_resident(
+    crtblas_ctx_t *ctx,
+    int64_t M, int64_t N, int64_t K,
+    const double *A, const double *B,
+    double *C_out,
+    int mode,          /* 0 = Ozaki-II DP4A, 1 = Native Vulkan FP64 */
+    int warmup_iters,
+    int bench_iters,
+    double *median_ms_out,
+    crtblas_timing_t *last_timing_out
+);
+
+/* Debug/verification helper: also copies out the raw 16 x M x N INT32 dot products. */
+crtblas_status_t crtblas_dgemm_debug_sums(
+    crtblas_ctx_t *ctx,
+    int64_t M, int64_t N, int64_t K,
+    const double *A, const double *B,
+    int32_t *raw_sums_out, /* [16 * M * N], may be NULL */
+    double *C_out,
+    crtblas_timing_t *timing_out
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CRTBLAS_H */

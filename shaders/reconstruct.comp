@@ -1,0 +1,245 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InSums {
+    int sums[]; // [16, M, N]
+};
+
+layout(std430, binding = 1) readonly buffer InExpA {
+    int exp_a[];
+};
+
+layout(std430, binding = 2) readonly buffer InExpB {
+    int exp_b[];
+};
+
+layout(std430, binding = 3) buffer OutC {
+    double C[];
+};
+
+layout(push_constant) uniform PC {
+    uint   M;
+    uint   N;
+    uint   stride_r;  // element stride along M for C
+    uint   stride_c;  // element stride along N for C
+    int    P;         // scale bits used during split
+    int    _pad;
+    double alpha;
+    double beta;
+} pc;
+
+const int MODULI[16] = int[16](
+    256, 255, 253, 251, 247, 241, 239, 233,
+    229, 227, 223, 211, 199, 197, 193, 191
+);
+
+const int M_INV[16] = int[16](
+    71, 133, 203, 181, 187, 147, 164, 88,
+    130, 123, 90, 43, 48, 43, 152, 54
+);
+
+const double INV_MOD[16] = double[16](
+    1.0lf / 256.0lf, 1.0lf / 255.0lf, 1.0lf / 253.0lf, 1.0lf / 251.0lf,
+    1.0lf / 247.0lf, 1.0lf / 241.0lf, 1.0lf / 239.0lf, 1.0lf / 233.0lf,
+    1.0lf / 229.0lf, 1.0lf / 227.0lf, 1.0lf / 223.0lf, 1.0lf / 211.0lf,
+    1.0lf / 199.0lf, 1.0lf / 197.0lf, 1.0lf / 193.0lf, 1.0lf / 191.0lf
+);
+
+// M_PROD in 7 x 19-bit limbs
+const int M_LIMBS[7] = int[7](
+    96000, 470591, 188649, 317435, 120176, 386261, 2338
+);
+
+// M_PARTIALS[c] = (M_PROD / MODULI[c]) in 7 x 19-bit limbs
+const int MP[16][7] = int[16][7](
+    int[7](129399, 479022, 514784, 230615, 436693,  71140,  9),
+    int[7](493824, 295857, 181670,  34141,  51872,  89924,  9),
+    int[7]( 33536, 227739, 137516, 515181,  43992, 127936,  9),
+    int[7]( 46336, 379947, 307804,  63928, 439126, 166553,  9),
+    int[7](229632,  57093, 393449,  54350, 267937, 245665,  9),
+    int[7]( 59136, 249956, 161767, 410305, 516084, 369256,  9),
+    int[7](522496, 210367, 128022,  21071,  66313, 411833,  9),
+    int[7](220928, 494805, 239326, 374889,  41018,  19659, 10),
+    int[7](469760, 182922,  67218, 319622,  82945, 111581, 10),
+    int[7](351488,  36717, 275678, 128428,  14387, 158757, 10),
+    int[7](157952, 107908, 428740, 292955, 198028, 255647, 10),
+    int[7](412928, 275555, 497849, 185377, 437890,  44071, 11),
+    int[7](119040, 455518, 137947, 225537, 187661, 394498, 11),
+    int[7](330496, 281831, 288384, 283715, 181582, 457053, 11),
+    int[7]( 14080, 336570,  28142, 422705, 394517,  61764, 12),
+    int[7](346368, 389503,  72356, 438111, 327279, 128290, 12)
+);
+
+int msb64(uint64_t x) {
+    uint hi = uint(x >> 32);
+    if (hi != 0u) return 32 + findMSB(hi);
+    return findMSB(uint(x));
+}
+
+double u128_to_double_exact(uint64_t w1, uint64_t w0, bool neg, int exp_shift) {
+    if (w1 == 0ul && w0 == 0ul) {
+        return 0.0lf;
+    }
+
+    int hb = (w1 != 0ul) ? (64 + msb64(w1)) : msb64(w0);
+
+    uint64_t sig = 0ul;
+    bool round_bit = false;
+    bool sticky = false;
+
+    if (hb <= 52) {
+        sig = w0 << uint(52 - hb);
+    } else {
+        int s = hb - 52; // 1..72
+        if (s < 64) {
+            uint us = uint(s);
+            sig = (w0 >> us) | (w1 << (64u - us));
+            round_bit = ((w0 >> (us - 1u)) & 1ul) != 0ul;
+            if (us > 1u) {
+                uint64_t mask = (1ul << (us - 1u)) - 1ul;
+                sticky = (w0 & mask) != 0ul;
+            }
+        } else if (s == 64) {
+            sig = w1;
+            round_bit = (w0 >> 63u) != 0ul;
+            sticky = (w0 & 0x7FFFFFFFFFFFFFFFul) != 0ul;
+        } else {
+            uint us = uint(s - 64); // 1..8
+            sig = w1 >> us;
+            round_bit = ((w1 >> (us - 1u)) & 1ul) != 0ul;
+            uint64_t mask = (us > 1u) ? ((1ul << (us - 1u)) - 1ul) : 0ul;
+            sticky = (w0 != 0ul) || ((w1 & mask) != 0ul);
+        }
+
+        // IEEE-754 round-to-nearest-even
+        if (round_bit && (sticky || ((sig & 1ul) != 0ul))) {
+            sig += 1ul;
+            if (sig == (1ul << 53u)) {
+                sig >>= 1u;
+                hb += 1;
+            }
+        }
+    }
+
+    int be = hb + exp_shift + 1023;
+    uint sign_hi = neg ? 0x80000000u : 0u;
+
+    if (be >= 2047) {
+        return packDouble2x32(uvec2(0u, sign_hi | 0x7FF00000u));
+    }
+    if (be <= 0) {
+        // Subnormal or underflow
+        int shift = 1 - be;
+        if (shift > 53) {
+            return packDouble2x32(uvec2(0u, sign_hi));
+        }
+        bool rb = ((sig >> uint(shift - 1)) & 1ul) != 0ul;
+        bool st = (shift > 1) ? ((sig & ((1ul << uint(shift - 1)) - 1ul)) != 0ul) : false;
+        uint64_t sub = sig >> uint(shift);
+        if (rb && (st || ((sub & 1ul) != 0ul))) {
+            sub += 1ul;
+        }
+        uint lo = uint(sub);
+        uint hi = sign_hi | uint(sub >> 32u);
+        return packDouble2x32(uvec2(lo, hi));
+    }
+
+    uint64_t frac = sig & 0x000FFFFFFFFFFFFFul;
+    uint lo = uint(frac);
+    uint hi = sign_hi | (uint(be) << 20u) | uint(frac >> 32u);
+    return packDouble2x32(uvec2(lo, hi));
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (row >= pc.M || col >= pc.N) return;
+
+    uint stride_ch = pc.M * pc.N;
+    uint idx = row * pc.N + col;
+
+    int a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0;
+    double q_over_m = 0.0lf;
+
+    // Channel 0 (mod 256)
+    {
+        int r = sums[idx] & 255;
+        int q = (r * M_INV[0]) & 255;
+        q_over_m += double(q) * INV_MOD[0];
+        a0 += q * MP[0][0]; a1 += q * MP[0][1]; a2 += q * MP[0][2];
+        a3 += q * MP[0][3]; a4 += q * MP[0][4]; a5 += q * MP[0][5]; a6 += q * MP[0][6];
+    }
+
+    // Channels 1..15 (strictly unsigned modulo: signed '%' is undefined in GLSL for s < 0)
+    for (int c = 1; c < 16; ++c) {
+        uint um = uint(MODULI[c]);
+        int s = sums[uint(c) * stride_ch + idx];
+        uint ur;
+        if (s >= 0) {
+            ur = uint(s) % um;
+        } else {
+            uint rem = uint(-s) % um;
+            ur = (rem == 0u) ? 0u : (um - rem);
+        }
+        int q = int((ur * uint(M_INV[c])) % um);
+        q_over_m += double(q) * INV_MOD[c];
+        a0 += q * MP[c][0]; a1 += q * MP[c][1]; a2 += q * MP[c][2];
+        a3 += q * MP[c][3]; a4 += q * MP[c][4]; a5 += q * MP[c][5]; a6 += q * MP[c][6];
+    }
+
+    int t = int(round(q_over_m));
+    a0 -= t * M_LIMBS[0];
+    a1 -= t * M_LIMBS[1];
+    a2 -= t * M_LIMBS[2];
+    a3 -= t * M_LIMBS[3];
+    a4 -= t * M_LIMBS[4];
+    a5 -= t * M_LIMBS[5];
+    a6 -= t * M_LIMBS[6];
+
+    // Signed carry propagation across 7 x 19-bit limbs
+    int carry = 0;
+    int v;
+    v = a0;         a0 = v & 0x7FFFF; carry = v >> 19;
+    v = a1 + carry; a1 = v & 0x7FFFF; carry = v >> 19;
+    v = a2 + carry; a2 = v & 0x7FFFF; carry = v >> 19;
+    v = a3 + carry; a3 = v & 0x7FFFF; carry = v >> 19;
+    v = a4 + carry; a4 = v & 0x7FFFF; carry = v >> 19;
+    v = a5 + carry; a5 = v & 0x7FFFF; carry = v >> 19;
+    a6 = a6 + carry;
+
+    bool neg = (a6 < 0);
+    if (neg) {
+        int borrow = 0;
+        v = -a0;          a0 = v & 0x7FFFF; borrow = -(v >> 19);
+        v = -a1 - borrow; a1 = v & 0x7FFFF; borrow = -(v >> 19);
+        v = -a2 - borrow; a2 = v & 0x7FFFF; borrow = -(v >> 19);
+        v = -a3 - borrow; a3 = v & 0x7FFFF; borrow = -(v >> 19);
+        v = -a4 - borrow; a4 = v & 0x7FFFF; borrow = -(v >> 19);
+        v = -a5 - borrow; a5 = v & 0x7FFFF; borrow = -(v >> 19);
+        a6 = -a6 - borrow;
+    }
+
+    // Pack 7 x 19-bit non-negative limbs into 128-bit unsigned (w1, w0)
+    uint64_t u0 = uint64_t(uint(a0));
+    uint64_t u1 = uint64_t(uint(a1));
+    uint64_t u2 = uint64_t(uint(a2));
+    uint64_t u3 = uint64_t(uint(a3));
+    uint64_t u4 = uint64_t(uint(a4));
+    uint64_t u5 = uint64_t(uint(a5));
+    uint64_t u6 = uint64_t(uint(a6));
+
+    uint64_t w0 = u0 | (u1 << 19ul) | (u2 << 38ul) | (u3 << 57ul);
+    uint64_t w1 = (u3 >> 7ul) | (u4 << 12ul) | (u5 << 31ul) | (u6 << 50ul);
+
+    int exp_shift = exp_a[row] + exp_b[col] - 2 * pc.P;
+    double val = u128_to_double_exact(w1, w0, neg, exp_shift);
+
+    uint c_idx = row * pc.stride_r + col * pc.stride_c;
+    if (pc.beta == 0.0lf) {
+        C[c_idx] = pc.alpha * val;
+    } else {
+        C[c_idx] = pc.alpha * val + pc.beta * C[c_idx];
+    }
+}
