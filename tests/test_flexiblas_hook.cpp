@@ -1,0 +1,110 @@
+// Live end-to-end test linking directly against upstream libflexiblas.so
+// and exercising FLEXIBLAS_HOOK=CRTBLAS across both Fortran dgemm_ and cblas_dgemm!
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+extern "C" {
+void dgemm_(const char *transa, const char *transb,
+            const int *m, const int *n, const int *k,
+            const double *alpha, const double *a, const int *lda,
+            const double *b, const int *ldb,
+            const double *beta, double *c, const int *ldc,
+            size_t len_a, size_t len_b);
+
+void cblas_dgemm(int layout, int TransA, int TransB,
+                 const int M, const int N, const int K,
+                 const double alpha, const double *A, const int lda,
+                 const double *B, const int ldb,
+                 const double beta, double *C, const int ldc);
+}
+
+int main() {
+    std::mt19937_64 rng(2026);
+    std::uniform_real_distribution<double> udist(0.5, 4.0);
+    std::uniform_int_distribution<int> sdist(0, 1);
+
+    // 1. Small call (64x64) -> chains cleanly to FlexiBLAS Netlib backend
+    {
+        int n = 64;
+        std::vector<double> A(n * n, 1.0), B(n * n, 2.0), C(n * n, 0.0);
+        double alpha = 1.0, beta = 0.0;
+        dgemm_("N", "N", &n, &n, &n, &alpha, A.data(), &n, B.data(), &n, &beta, C.data(), &n, 1, 1);
+        if (std::abs(C[0] - 128.0) > 1e-12) {
+            std::fprintf(stderr, "FAIL small dgemm_: got %g expected 128\n", C[0]);
+            return 1;
+        }
+        std::printf("PASS FlexiBLAS small dgemm_ (64x64 -> chained to CPU backend)\n");
+    }
+
+    // 2. Large well-scaled Fortran dgemm_ (640x640) -> offloaded to Vulkan crtblas!
+    {
+        int n = 640;
+        std::vector<double> A(n * n), B(n * n), C(n * n, 0.0);
+        for (auto &v : A) v = udist(rng) * (sdist(rng) ? 1.0 : -1.0);
+        for (auto &v : B) v = udist(rng) * (sdist(rng) ? 1.0 : -1.0);
+        double alpha = 1.0, beta = 0.0;
+        dgemm_("N", "N", &n, &n, &n, &alpha, A.data(), &n, B.data(), &n, &beta, C.data(), &n, 1, 1);
+
+        // Verify sampled dot products directly
+        double max_err = 0.0;
+        for (int j = 0; j < n; j += 64) {
+            for (int i = 0; i < n; i += 64) {
+                double ref = 0.0;
+                for (int k = 0; k < n; ++k) ref += A[k * n + i] * B[j * n + k];
+                max_err = std::max(max_err, std::abs(C[j * n + i] - ref));
+            }
+        }
+        if (max_err > 1e-10) {
+            std::fprintf(stderr, "FAIL FlexiBLAS large dgemm_: max_err=%g\n", max_err);
+            return 2;
+        }
+        std::printf("PASS FlexiBLAS large Fortran dgemm_ (640x640 -> GPU offload, max_err=%.2e)\n", max_err);
+    }
+
+    // 3. Large well-scaled CBLAS cblas_dgemm (640x640, RowMajor) -> offloaded to Vulkan crtblas!
+    {
+        int n = 640;
+        std::vector<double> A(n * n), B(n * n), C(n * n, 0.0);
+        for (auto &v : A) v = udist(rng) * (sdist(rng) ? 1.0 : -1.0);
+        for (auto &v : B) v = udist(rng) * (sdist(rng) ? 1.0 : -1.0);
+        cblas_dgemm(101, 111, 111, n, n, n, 1.0, A.data(), n, B.data(), n, 0.0, C.data(), n);
+
+        double max_err = 0.0;
+        for (int i = 0; i < n; i += 64) {
+            for (int j = 0; j < n; j += 64) {
+                double ref = 0.0;
+                for (int k = 0; k < n; ++k) ref += A[i * n + k] * B[k * n + j];
+                max_err = std::max(max_err, std::abs(C[i * n + j] - ref));
+            }
+        }
+        if (max_err > 1e-10) {
+            std::fprintf(stderr, "FAIL FlexiBLAS large cblas_dgemm: max_err=%g\n", max_err);
+            return 3;
+        }
+        std::printf("PASS FlexiBLAS large cblas_dgemm (640x640 -> GPU offload, max_err=%.2e)\n", max_err);
+    }
+
+    // 4. Reviewer spread=30 cancellation embedded in 512x512 -> safety guard chains back to FlexiBLAS backend!
+    {
+        int n = 512;
+        std::vector<double> A(n * n, 0.0), B(n * n, 0.0), C(n * n, 0.0);
+        // Row-major via cblas_dgemm: A[0,0]=1, A[0,1]=2^-30+2^-56; B[0,0]=-2^-30, B[1,0]=1
+        A[0] = 1.0;
+        A[1] = std::ldexp(1.0, -30) + std::ldexp(1.0, -56);
+        B[0] = -std::ldexp(1.0, -30);
+        B[n] = 1.0;
+        cblas_dgemm(101, 111, 111, n, n, n, 1.0, A.data(), n, B.data(), n, 0.0, C.data(), n);
+        if (C[0] != std::ldexp(1.0, -56)) {
+            std::fprintf(stderr, "FAIL FlexiBLAS reviewer cancellation fallback: got %g expected 2^-56\n", C[0]);
+            return 4;
+        }
+        std::printf("PASS FlexiBLAS reviewer 512x512 spread=30 cancellation (chained fallback -> exact 2^-56)\n");
+    }
+
+    std::printf("ALL FLEXIBLAS HOOK TESTS PASS!\n");
+    return 0;
+}

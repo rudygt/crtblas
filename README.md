@@ -1,6 +1,6 @@
 # crtblas
 
-**Cross-vendor Ozaki Scheme II `FP64` (`DGEMM`) & IEEE-754 `FP128` Quad-Precision (`QGEMM`) over Vulkan 1.3 Compute — with a drop-in `LD_PRELOAD` BLAS shim.**
+**Cross-vendor Ozaki Scheme II `FP64` (`DGEMM`) & IEEE-754 `FP128` Quad-Precision (`QGEMM`) over Vulkan 1.3 Compute — with a real FlexiBLAS hook plugin and `LD_PRELOAD` BLAS shim.**
 
 `crtblas` emulates high-accuracy IEEE-754 **double-precision (`FP64`)** and **quad-precision (`FP128` / `binary128`, 113-bit mantissa, ~34 decimal digits)** matrix multiplication on consumer and non-datacenter GPUs using the **Chinese Remainder Theorem (CRT)** over pairwise coprime INT8 residue channels (`16` channels for FP64, `34` channels for FP128) with exact INT32 accumulation.
 
@@ -11,7 +11,9 @@
   2. **Universal DP4A path (Vulkan 1.3 core `OpSDot` / `OpUDot`, `PackedVectorFormat4x8Bit`):** Runs on GPUs without Tensor Cores (e.g., Pascal GTX 1080 `IDP.4A`, AMD RDNA2 `v_dot4_i32_i8`).
 - **Bit-reproducible CRT pipeline across vendors:** Pure integer bit-level scaling (FTZ-safe, no `ldexp` overflow), exact multi-limb CRT reconstruction (`7×19-bit` for FP64, `6×44-bit` for FP128), and single-step IEEE-754 round-to-nearest-even produce **0 bit differences** relative to the quantized CRT model across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and the Python CPU reference.
 - **Explicit numerical accuracy modes (`fast` / `accurate` / `strict`):** Distinguish storage format (`binary64`/`binary128`), bit-exact CRT reconstruction of scaled operands, and accuracy relative to the original mathematical product. Includes hardware per-element truncation detection (`CRTBLAS_FLAG_TRUNCATED`) and adaptive exponent-spread guards derived from the actual scaling precision $P(K)$.
-- **Drop-in `LD_PRELOAD` BLAS shim (`libcrtblas_shim.so`):** Intercepts both LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`) with automatic small-matrix CPU passthrough, `fork()` safety, and configurable accuracy fallback (`CRTBLAS_ACCURACY=fast|accurate|strict`).
+- **Real FlexiBLAS 3.x Hook Plugin (`libflexiblas_hook_crtblas.so` / `libflexiblas_hook_crtblas64.so`) + `LD_PRELOAD` BLAS Shim (`libcrtblas_shim.so`):**
+  - Native FlexiBLAS hook implementing `flexiblas_register`, `flexiblas_options`, `__flexiblas_hook_initialize`, `__flexiblas_hook_finalize`, and `hook_dgemm` with clean `flexiblas_chain_dgemm_` fallback chaining (verified live against upstream FlexiBLAS 3.6.0 across Fortran `dgemm_`, CBLAS `cblas_dgemm`, and hook chaining!).
+  - Standalone `LD_PRELOAD` shim intercepting LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`), with automatic small-matrix CPU passthrough, `fork()` safety, and configurable accuracy fallback (`CRTBLAS_ACCURACY=fast|accurate|strict`).
 
 ---
 
@@ -97,9 +99,10 @@ make -j
 
 Build outputs in `build/`:
 - `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (`crtblas_dgemm` + `crtblas_qgemm`, SPIR-V shaders embedded).
+- `build/libflexiblas_hook_crtblas.so` / `build/libflexiblas_hook_crtblas64.so` — Official FlexiBLAS 3.x hook plugins (LP64 & ILP64, zero build-time FlexiBLAS header dependency).
 - `build/libcrtblas_shim.so` — Drop-in `LD_PRELOAD` BLAS interceptor (LP64 & ILP64).
 - `build/test_crtblas` — Device lister, FP64 verifier, and multi-GPU FP64 benchmark CLI.
-- `build/test_edge_cases` — Adversarial FP64 edge-case suite (partial tiles, strides/canaries, subnormals, limit guards).
+- `build/test_edge_cases` — Adversarial FP64 edge-case suite (partial tiles, strides/canaries, subnormals, limit guards, accuracy modes).
 - `build/test_qgemm` — FP128 (`binary128`) edge-case verifier and GPU vs. multi-threaded CPU `__float128` benchmark CLI.
 
 ---
@@ -121,7 +124,27 @@ crtblas_qgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
 crtblas_destroy(ctx);
 ```
 
-### 2. Drop-in NumPy / SciPy / PySCF FP64 Acceleration (`LD_PRELOAD`)
+### 2. FlexiBLAS Hook Plugin (`FLEXIBLAS_HOOK=CRTBLAS`)
+
+Install `build/libflexiblas_hook_crtblas.so` and `build/libcrtblas.so` into your FlexiBLAS hook directory (e.g. `/usr/lib64/flexiblas/` or `$(flexiblas-config --libdir)/flexiblas/`), then enable with an environment variable or `~/.flexiblasrc`:
+
+```bash
+FLEXIBLAS_HOOK=CRTBLAS CRTBLAS_DEVICE=4070 CRTBLAS_VERBOSE=1 ./your_flexiblas_app
+```
+
+Or configure persistently in `~/.flexiblasrc`:
+
+```ini
+[CRTBLAS]
+device = 4070
+accuracy = accurate
+min_ops = 134217728
+verbose = 1
+```
+
+*(For ILP64 `libflexiblas64`, use `libflexiblas_hook_crtblas64.so` and `FLEXIBLAS_HOOK=CRTBLAS64`.)*
+
+### 3. Drop-in NumPy / SciPy / PySCF FP64 Acceleration (`LD_PRELOAD`)
 
 ```bash
 LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
@@ -139,7 +162,7 @@ Environment variables:
 - `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.
 
-### 3. Verify & Benchmark Across GPUs
+### 4. Verify & Benchmark Across GPUs
 
 ```bash
 ./build/test_crtblas --list

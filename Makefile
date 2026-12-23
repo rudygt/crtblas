@@ -39,7 +39,7 @@ SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
 .PHONY: all clean
 
-all: build/libcrtblas.so build/libcrtblas_shim.so build/test_crtblas build/test_edge_cases build/test_qgemm
+all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_qgemm
 
 build/spv/%.spv: shaders/%.comp
 	@mkdir -p build/spv
@@ -55,6 +55,12 @@ build/libcrtblas.so: src/crtblas.cpp include/crtblas.h build/spv_embed.hpp
 
 build/libcrtblas_shim.so: src/blas_shim.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -shared -o $@ src/blas_shim.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
+
+build/libflexiblas_hook_crtblas.so: src/flexiblas_hook.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -shared -o $@ src/flexiblas_hook.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
+
+build/libflexiblas_hook_crtblas64.so: src/flexiblas_hook.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -DFLEXIBLAS_INTEGER8 -shared -o $@ src/flexiblas_hook.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
 
 build/test_crtblas: tests/test_crtblas.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_crtblas.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
