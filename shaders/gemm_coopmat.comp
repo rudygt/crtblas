@@ -45,7 +45,9 @@ void store_tile(icoopmatNV<32, gl_ScopeSubgroup, 16, 16> m,
         coopMatStoreNV(m, C, c_ch_base + gm * pc.N + gn, pc.N, false);
     } else if (gm < pc.M && gn < pc.N) {
         coopMatStoreNV(m, As, cs_v4_base, 4u, false);
-        memoryBarrierShared();
+        // Subgroup execution + shared memory barrier (prevents RAW race under Volta+ ITS)
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
         for (uint row_v = lane_id; row_v < 64u; row_v += 32u) {
             uint lr = row_v >> 2u;
             uint lc_base = (row_v & 3u) << 2u;
@@ -57,6 +59,9 @@ void store_tile(icoopmatNV<32, gl_ScopeSubgroup, 16, 16> m,
                 if (gn + lc_base + 3u < pc.N) C[c_ch_base + (gm + lr) * pc.N + (gn + lc_base + 3u)] = int(v.w);
             }
         }
+        // Prevent WAR race before next store_tile() reuses As[cs_v4_base..]
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                       gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
     }
 }
 

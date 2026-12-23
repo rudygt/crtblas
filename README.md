@@ -1,15 +1,15 @@
 # crtblas
 
-**Cross-vendor Ozaki Scheme II FP64 BLAS (`DGEMM`) over Vulkan 1.3 Compute — with a drop-in `LD_PRELOAD` / FlexiBLAS shim.**
+**Cross-vendor Ozaki Scheme II FP64 BLAS (`DGEMM`) over Vulkan 1.3 Compute — with a drop-in `LD_PRELOAD` BLAS shim.**
 
 `crtblas` emulates high-accuracy IEEE-754 double-precision matrix multiplication (`DGEMM`) on consumer and non-datacenter GPUs that have weak or cut-down native FP64 hardware, using the **Chinese Remainder Theorem (CRT)** and **16 pairwise coprime INT8 residue channels** with exact INT32 accumulation.
 
-- **Zero vendor lock-in:** Pure Vulkan 1.3 compute shaders compiled to embedded SPIR-V. Runs across **NVIDIA (Pascal through Ada/Blackwell)**, **AMD (RDNA/RADV)**, and **Intel** GPUs from a single self-contained `.so`.
+- **Cross-vendor Vulkan 1.3 compute:** Pure Vulkan 1.3 shaders compiled to embedded SPIR-V. Runs on any Vulkan 1.3 GPU exposing `shaderFloat64`, `shaderInt64`, and hardware `VK_KHR_shader_integer_dot_product` (tested on **NVIDIA Ada**, **NVIDIA Pascal**, and **AMD RDNA2 / RADV**).
 - **Two automatic compute paths:**
   1. **Tensor Core fast path (`VK_NV_cooperative_matrix`, `16×16×32` `SINT8 → SINT32`):** Vectorized `uvec4` loads + fully unrolled scalar cooperative accumulators (`BM=128, BN=128, BK=64`) launching all 16 channels in a single dispatch.
   2. **Universal DP4A path (Vulkan 1.3 core `OpSDot` / `OpUDot`, `PackedVectorFormat4x8Bit`):** Runs on GPUs without Tensor Cores (e.g., Pascal GTX 1080 `IDP.4A`, AMD RDNA2 `v_dot4_i32_i8`).
-- **Bit-reproducible across vendors:** Exact integer scaling (no FP64 `ldexp` overflow), exact 7×19-bit limb CRT reconstruction, and exact IEEE-754 round-to-nearest-even produce **0 bit differences** across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and Python CPU reference.
-- **Drop-in BLAS / FlexiBLAS / `LD_PRELOAD` shim (`libcrtblas_shim.so`):** Intercepts both LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`) with automatic small-matrix CPU passthrough and a **dynamic-range safety guard** that transparently falls back to CPU BLAS on NaN/Inf or extreme intra-row exponent spreads.
+- **Bit-reproducible across vendors:** Pure integer bit-level scaling (FTZ-safe, no `ldexp` overflow), exact 7×19-bit limb CRT reconstruction, single-step IEEE-754 round-to-nearest-even (including subnormals), and `precise` `alpha/beta` scaling produce **0 bit differences** across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and the Python CPU reference.
+- **Drop-in `LD_PRELOAD` BLAS shim (`libcrtblas_shim.so`):** Intercepts both LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`) with automatic small-matrix CPU passthrough, `fork()` safety (child processes fall back cleanly to CPU BLAS), and a **dynamic-range safety guard** that transparently falls back to CPU BLAS on NaN/Inf, buffer-limit overflow, or extreme intra-row exponent spreads. *(Dedicated FlexiBLAS hook module and `VK_KHR_cooperative_matrix` support are planned for v0.2.)*
 
 ---
 
@@ -57,7 +57,7 @@ make -j
 
 This builds three artifacts in `build/`:
 - `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (SPIR-V shaders embedded).
-- `build/libcrtblas_shim.so` — Drop-in BLAS / `LD_PRELOAD` / FlexiBLAS interceptor.
+- `build/libcrtblas_shim.so` — Drop-in `LD_PRELOAD` BLAS interceptor (LP64 & ILP64).
 - `build/test_crtblas` — Device lister, verifier, and multi-GPU benchmark CLI.
 
 ---
@@ -76,7 +76,7 @@ LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
 Environment variables:
 - `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
 - `CRTBLAS_MIN_OPS` — Minimum $M \cdot N \cdot K$ to offload to GPU (default: `134217728` $\approx 512^3$). Smaller calls pass through to CPU BLAS.
-- `CRTBLAS_MAX_SPREAD` — Dynamic-range safety guard in base-2 exponent bits (default: `48`; `0` disables). If any row/column has NaN/Inf or exponent spread exceeding this limit, `crtblas` leaves host `C` untouched and transparently falls back to CPU BLAS.
+- `CRTBLAS_MAX_SPREAD` — Dynamic-range safety guard in base-2 exponent bits (default: `32`; `0` disables). Because Ozaki-II scales each row/column by its maximum exponent before truncating to `P ∈ [48, 56]` bits, a spread of `S` bits leaves `P - S` bits of precision on the smallest entries in that row/column; when exceeded (or on NaN/Inf), `crtblas` leaves host `C` untouched and transparently falls back to CPU BLAS.
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
 - `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.

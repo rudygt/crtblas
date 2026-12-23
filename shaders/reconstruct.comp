@@ -78,77 +78,88 @@ int msb64(uint64_t x) {
     return findMSB(uint(x));
 }
 
+// Single-step exact right-shift of 128-bit unsigned (w1, w0) by s >= 1 bits with IEEE RNE.
+uint64_t rshift_rne_u128(uint64_t w1, uint64_t w0, int s) {
+    uint64_t q = 0ul;
+    bool round_bit = false;
+    bool sticky = false;
+
+    if (s < 64) {
+        uint us = uint(s);
+        q = (w0 >> us) | (w1 << (64u - us));
+        round_bit = ((w0 >> (us - 1u)) & 1ul) != 0ul;
+        if (us > 1u) {
+            uint64_t mask = (1ul << (us - 1u)) - 1ul;
+            sticky = (w0 & mask) != 0ul;
+        }
+    } else if (s == 64) {
+        q = w1;
+        round_bit = (w0 >> 63u) != 0ul;
+        sticky = (w0 & 0x7FFFFFFFFFFFFFFFul) != 0ul;
+    } else if (s < 128) {
+        uint us = uint(s - 64); // 1..63
+        q = w1 >> us;
+        round_bit = ((w1 >> (us - 1u)) & 1ul) != 0ul;
+        uint64_t mask = (us > 1u) ? ((1ul << (us - 1u)) - 1ul) : 0ul;
+        sticky = (w0 != 0ul) || ((w1 & mask) != 0ul);
+    } else if (s == 128) {
+        q = 0ul;
+        round_bit = (w1 >> 63u) != 0ul;
+        sticky = (w0 != 0ul) || ((w1 & 0x7FFFFFFFFFFFFFFFul) != 0ul);
+    } else {
+        return 0ul;
+    }
+
+    if (round_bit && (sticky || ((q & 1ul) != 0ul))) {
+        q += 1ul;
+    }
+    return q;
+}
+
 double u128_to_double_exact(uint64_t w1, uint64_t w0, bool neg, int exp_shift) {
     if (w1 == 0ul && w0 == 0ul) {
         return 0.0lf;
     }
 
     int hb = (w1 != 0ul) ? (64 + msb64(w1)) : msb64(w0);
-
-    uint64_t sig = 0ul;
-    bool round_bit = false;
-    bool sticky = false;
-
-    if (hb <= 52) {
-        sig = w0 << uint(52 - hb);
-    } else {
-        int s = hb - 52; // 1..72
-        if (s < 64) {
-            uint us = uint(s);
-            sig = (w0 >> us) | (w1 << (64u - us));
-            round_bit = ((w0 >> (us - 1u)) & 1ul) != 0ul;
-            if (us > 1u) {
-                uint64_t mask = (1ul << (us - 1u)) - 1ul;
-                sticky = (w0 & mask) != 0ul;
-            }
-        } else if (s == 64) {
-            sig = w1;
-            round_bit = (w0 >> 63u) != 0ul;
-            sticky = (w0 & 0x7FFFFFFFFFFFFFFFul) != 0ul;
-        } else {
-            uint us = uint(s - 64); // 1..8
-            sig = w1 >> us;
-            round_bit = ((w1 >> (us - 1u)) & 1ul) != 0ul;
-            uint64_t mask = (us > 1u) ? ((1ul << (us - 1u)) - 1ul) : 0ul;
-            sticky = (w0 != 0ul) || ((w1 & mask) != 0ul);
-        }
-
-        // IEEE-754 round-to-nearest-even
-        if (round_bit && (sticky || ((sig & 1ul) != 0ul))) {
-            sig += 1ul;
-            if (sig == (1ul << 53u)) {
-                sig >>= 1u;
-                hb += 1;
-            }
-        }
-    }
-
-    int be = hb + exp_shift + 1023;
+    int be_raw = hb + exp_shift + 1023;
     uint sign_hi = neg ? 0x80000000u : 0u;
 
-    if (be >= 2047) {
-        return packDouble2x32(uvec2(0u, sign_hi | 0x7FF00000u));
-    }
-    if (be <= 0) {
-        // Subnormal or underflow
-        int shift = 1 - be;
-        if (shift > 53) {
-            return packDouble2x32(uvec2(0u, sign_hi));
+    // Subnormal / underflow: single-step exact RNE directly from (w1, w0) (no double rounding!)
+    if (be_raw <= 0) {
+        int s_sub = -1074 - exp_shift;
+        uint64_t sub = 0ul;
+        if (s_sub <= 0) {
+            // Guaranteed hb < 52 when be_raw <= 0 and s_sub <= 0
+            sub = w0 << uint(-s_sub);
+        } else {
+            sub = rshift_rne_u128(w1, w0, s_sub);
         }
-        bool rb = ((sig >> uint(shift - 1)) & 1ul) != 0ul;
-        bool st = (shift > 1) ? ((sig & ((1ul << uint(shift - 1)) - 1ul)) != 0ul) : false;
-        uint64_t sub = sig >> uint(shift);
-        if (rb && (st || ((sub & 1ul) != 0ul))) {
-            sub += 1ul;
-        }
+        // Note: if sub rounded up to 2^52 (0x00100000_00000000), bit 52 cleanly sets be=1, frac=0!
         uint lo = uint(sub);
         uint hi = sign_hi | uint(sub >> 32u);
         return packDouble2x32(uvec2(lo, hi));
     }
 
+    // Normal range: single-step exact RNE to 53-bit significand
+    uint64_t sig = 0ul;
+    if (hb <= 52) {
+        sig = w0 << uint(52 - hb);
+    } else {
+        sig = rshift_rne_u128(w1, w0, hb - 52);
+        if (sig == (1ul << 53u)) {
+            sig >>= 1u;
+            be_raw += 1;
+        }
+    }
+
+    if (be_raw >= 2047) {
+        return packDouble2x32(uvec2(0u, sign_hi | 0x7FF00000u));
+    }
+
     uint64_t frac = sig & 0x000FFFFFFFFFFFFFul;
     uint lo = uint(frac);
-    uint hi = sign_hi | (uint(be) << 20u) | uint(frac >> 32u);
+    uint hi = sign_hi | (uint(be_raw) << 20u) | uint(frac >> 32u);
     return packDouble2x32(uvec2(lo, hi));
 }
 
@@ -180,7 +191,7 @@ void main() {
         if (s >= 0) {
             ur = uint(s) % um;
         } else {
-            uint rem = uint(-s) % um;
+            uint rem = (0u - uint(s)) % um;
             ur = (rem == 0u) ? 0u : (um - rem);
         }
         int q = int((ur * uint(M_INV[c])) % um);
@@ -237,9 +248,12 @@ void main() {
     double val = u128_to_double_exact(w1, w0, neg, exp_shift);
 
     uint c_idx = row * pc.stride_r + col * pc.stride_c;
+    precise double scaled = pc.alpha * val;
     if (pc.beta == 0.0lf) {
-        C[c_idx] = pc.alpha * val;
+        C[c_idx] = scaled;
     } else {
-        C[c_idx] = pc.alpha * val + pc.beta * C[c_idx];
+        precise double prev = pc.beta * C[c_idx];
+        precise double out_v = scaled + prev;
+        C[c_idx] = out_v;
     }
 }

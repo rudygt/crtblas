@@ -53,6 +53,7 @@ def verify_device(dev_spec: str, M: int, N: int, K: int) -> None:
     )
     assert sum_mismatches == 0, f"Raw INT32 sum mismatch on {dev_spec}!"
     assert bit_mismatches == 0, f"FP64 reconstruction mismatch on {dev_spec}!"
+    assert raw_bit_diff == 0, f"Raw FP64 bit difference (e.g. -0.0 vs +0.0) on {dev_spec}: {raw_bit_diff}!"
 
 
 def main() -> None:

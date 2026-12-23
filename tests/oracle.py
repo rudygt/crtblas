@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """Independent CPU reference & exact-rational oracle for crtblas (Ozaki Scheme II).
 
-Implements the exact 16-modulus CRT contract (moduli <= 256, product > 2^124.8)
-with 7 x 19-bit limb reconstruction and compares against exact rational
-(fractions.Fraction) dot products.
+Implements the exact 16-modulus CRT contract (moduli <= 256, product > 2^125.19)
+with pure bit-level scaling (no ldexp overflow) and exact single-step IEEE-754
+round-to-nearest-even (no subnormal double rounding).
 """
 
 from __future__ import annotations
 
 import math
+import struct
 from fractions import Fraction
 import numpy as np
 
 # 16 pairwise coprime moduli <= 256.
-# Product M = 256 * 255 * 253 * 251 * 247 * 241 * 239 * 233 * 229 * 227 * 223 * 211 * 199 * 197 * 193 * 191
-# log2(M) = 124.805...
+# Product M = 48573661604738456689050873890285909760 (log2(M) = 125.1915...)
 MODULI: tuple[int, ...] = (
     256, 255, 253, 251, 247, 241, 239, 233,
     229, 227, 223, 211, 199, 197, 193, 191,
@@ -38,30 +38,37 @@ M_INVERSES = tuple(pow(M_PARTIALS[i] % MODULI[i], -1, MODULI[i]) for i in range(
 
 
 def choose_scale_bits(K: int) -> int:
-    """Choose integer magnitude bits P so K * 2^(2P) < M / 4."""
-    # log2(M/4) ~ 122.805
+    """Choose integer magnitude bits P matching crtblas.cpp exactly."""
     if K <= 1:
         return 56
-    max_bits = int(math.floor((math.log2(M_PROD) - 2.2 - math.log2(K)) / 2.0))
+    max_bits = int(math.floor((123.0 - math.log2(float(K))) * 0.5))
     return min(56, max(48, max_bits))
 
 
 def compute_row_exponents(A: np.ndarray) -> np.ndarray:
-    """For each row of A (M, K), return e such that max(|row|) in [2^(e-1), 2^e), or 0 if all zero."""
-    max_abs = np.max(np.abs(A), axis=1)
-    exps = np.zeros(A.shape[0], dtype=np.int32)
-    nz = max_abs > 0.0
-    _, e = np.frexp(max_abs[nz])
-    exps[nz] = e.astype(np.int32)
+    """For each row of A (M, K), return exact frexp exponent e (handles all normals & subnormals)."""
+    M, K = A.shape
+    exps = np.zeros(M, dtype=np.int32)
+    bits = np.ascontiguousarray(A, dtype=np.float64).view(np.uint64)
+    for r in range(M):
+        best = None
+        for k in range(K):
+            u = int(bits[r, k]) & 0x7FFFFFFFFFFFFFFF
+            if u == 0:
+                continue
+            be = (u >> 52) & 0x7FF
+            if be != 0:
+                e = be - 1022
+            else:
+                e = (u.bit_length() - 1) - 1073
+            if best is None or e > best:
+                best = e
+        exps[r] = 0 if best is None else best
     return exps
 
 
 def encode_signed_centered(mag_u64: np.ndarray, sign_neg: np.ndarray, mod: int) -> np.ndarray:
-    """Compute signed residue in [-ceil(mod/2), floor((mod-1)/2)] fitting in int8.
-
-    For mod=256: maps to [-128, 127] (two's complement int8).
-    For odd mod<=255: maps to [-(mod-1)//2, (mod-1)//2].
-    """
+    """Compute signed residue in [-ceil(mod/2), floor((mod-1)/2)] fitting in int8."""
     if mod == 256:
         val = (mag_u64 & np.uint64(0xFF)).astype(np.int32)
         val = np.where(sign_neg, (-val) & 0xFF, val)
@@ -75,22 +82,80 @@ def encode_signed_centered(mag_u64: np.ndarray, sign_neg: np.ndarray, mod: int) 
 
 
 def split_matrix_rows(A: np.ndarray, P: int) -> tuple[np.ndarray, np.ndarray]:
-    """Scale each row by 2^(P - exp) (truncating toward zero) and encode into 16 int8 residue planes."""
+    """Scale each row by 2^(P - exp) via exact bit-shifts (no ldexp overflow) and encode 16 int8 planes."""
     M, K = A.shape
     exps = compute_row_exponents(A)
-    # Shift by (P - exp) using ldexp; values satisfy |scaled| < 2^P <= 2^56
-    scales = np.ldexp(np.ones(M, dtype=np.float64), P - exps)
-    scaled = A * scales[:, None]
-    sign_neg = scaled < 0.0
-    mag = np.floor(np.abs(scaled)).astype(np.uint64)
+    bits = np.ascontiguousarray(A, dtype=np.float64).view(np.uint64)
+    sign_neg = (bits >> np.uint64(63)) != 0
+    mag = np.zeros((M, K), dtype=np.uint64)
+
+    for r in range(M):
+        row_exp = int(exps[r])
+        for k in range(K):
+            u = int(bits[r, k]) & 0x7FFFFFFFFFFFFFFF
+            if u == 0:
+                continue
+            be = (u >> 52) & 0x7FF
+            if be != 0:
+                m53 = (1 << 52) | (u & ((1 << 52) - 1))
+                shift = be - 1075 + P - row_exp
+            else:
+                m53 = u
+                shift = -1074 + P - row_exp
+            if shift >= 0:
+                mag[r, k] = m53 << shift
+            elif shift > -53:
+                mag[r, k] = m53 >> (-shift)
+
     planes = np.empty((NUM_MODULI, M, K), dtype=np.int8)
     for c, m in enumerate(MODULI):
         planes[c] = encode_signed_centered(mag, sign_neg, m)
     return exps, planes
 
 
+def int_ldexp_exact(val: int, exp_shift: int) -> float:
+    """Convert exact integer val * 2^exp_shift to IEEE-754 float64 with single-step RNE (no double rounding)."""
+    if val == 0:
+        return 0.0
+    neg = val < 0
+    w = -val if neg else val
+    hb = w.bit_length() - 1
+    be_raw = hb + exp_shift + 1023
+    sign_bit = (1 << 63) if neg else 0
+
+    def rshift_rne(x: int, s: int) -> int:
+        q = x >> s
+        rem = x & ((1 << s) - 1)
+        half = 1 << (s - 1)
+        if rem > half or (rem == half and (q & 1)):
+            q += 1
+        return q
+
+    if be_raw <= 0:
+        s_sub = -1074 - exp_shift
+        if s_sub <= 0:
+            sub = w << (-s_sub)
+        else:
+            sub = rshift_rne(w, s_sub)
+        return struct.unpack("<d", struct.pack("<Q", sign_bit | sub))[0]
+
+    if hb <= 52:
+        sig = w << (52 - hb)
+    else:
+        sig = rshift_rne(w, hb - 52)
+        if sig == (1 << 53):
+            sig >>= 1
+            be_raw += 1
+
+    if be_raw >= 2047:
+        return struct.unpack("<d", struct.pack("<Q", sign_bit | (0x7FF << 52)))[0]
+
+    frac = sig & ((1 << 52) - 1)
+    return struct.unpack("<d", struct.pack("<Q", sign_bit | (be_raw << 52) | frac))[0]
+
+
 def crt_reconstruct_scalar(residues: list[int], exp_shift: int) -> float:
-    """Exact arbitrary-precision CRT reconstruction + IEEE round-to-nearest-even."""
+    """Exact arbitrary-precision CRT reconstruction + single-step IEEE RNE."""
     total = 0
     q_over_m = 0.0
     for c, m in enumerate(MODULI):
@@ -100,13 +165,8 @@ def crt_reconstruct_scalar(residues: list[int], exp_shift: int) -> float:
         q_over_m += q / m
     t = round(q_over_m)
     val = total - t * M_PROD
-    # Verify val is in (-M/2, M/2)
     assert -M_PROD // 2 <= val < M_PROD // 2, f"CRT wrap: {val}"
-    if val == 0:
-        return 0.0
-    # Python float(int) does exact IEEE-754 round-to-nearest-even for arbitrary ints
-    # Scale by 2^exp_shift using math.ldexp (exact for normal numbers)
-    return math.ldexp(float(val), exp_shift)
+    return int_ldexp_exact(val, exp_shift)
 
 
 def cpu_ozaki_dgemm(A: np.ndarray, B: np.ndarray, P: int | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -117,7 +177,7 @@ def cpu_ozaki_dgemm(A: np.ndarray, B: np.ndarray, P: int | None = None) -> tuple
     if P is None:
         P = choose_scale_bits(K)
     exp_a, planes_a = split_matrix_rows(A, P)
-    exp_b, planes_b_t = split_matrix_rows(B.T, P)  # B^T has shape (N, K)
+    exp_b, planes_b_t = split_matrix_rows(B.T, P)
 
     raw_sums = np.empty((NUM_MODULI, M, N), dtype=np.int32)
     for c in range(NUM_MODULI):
@@ -154,45 +214,25 @@ def make_test_matrices(M: int, N: int, K: int, seed: int = 42) -> tuple[np.ndarr
     rng = np.random.default_rng(seed)
     A = rng.standard_normal((M, K))
     B = rng.standard_normal((K, N))
-    # Vary row/column scales across ~10 orders of magnitude (while keeping per-row spread reasonable)
     row_exp = rng.integers(-15, 16, size=M)
     col_exp = rng.integers(-15, 16, size=N)
     A *= np.ldexp(np.ones(M), row_exp)[:, None]
     B *= np.ldexp(np.ones(N), col_exp)[None, :]
-    # Inject exact cancellation row/col pairs when dimensions allow
     if M >= 2 and N >= 2 and K >= 4 and K % 2 == 0:
         half = K // 2
         A[0, half:] = -A[0, :half]
-        B[half:, 0] = B[:half, 0]  # Exact dot product A[0,:] . B[:,0] == 0.0
-        # Also test exact zero row/col
+        B[half:, 0] = B[:half, 0]
         A[1, :] = 0.0
     return np.ascontiguousarray(A, dtype=np.float64), np.ascontiguousarray(B, dtype=np.float64)
 
 
-def print_crt_constants_glsl() -> None:
-    """Print exact 7x19-bit limb constants for GLSL reconstruct.comp."""
-    def to_7x19(x: int) -> list[int]:
-        limbs = []
-        for _ in range(7):
-            limbs.append(x & ((1 << 19) - 1))
-            x >>= 19
-        assert x == 0
-        return limbs
-
-    print(f"// M_PROD = {M_PROD} (bits={M_PROD.bit_length()})")
-    print("// M_LIMBS:", to_7x19(M_PROD))
-    print("// M_INVERSES:", list(M_INVERSES))
-    for i in range(NUM_MODULI):
-        print(f"// ch {i:2d} (m={MODULI[i]:3d}, inv={M_INVERSES[i]:3d}): {to_7x19(M_PARTIALS[i])}")
-
-
 if __name__ == "__main__":
-    print_crt_constants_glsl()
-    A, B = make_test_matrices(32, 32, 256)
-    _, C_oz = cpu_ozaki_dgemm(A, B)
-    C_ref = A @ B
-    samples = [(0, 0), (1, 0), (0, 1)] + [(i, j) for i in range(2, 10) for j in range(2, 10)]
-    e_oz = rational_dot_error(A, B, C_oz, samples)
-    e_np = rational_dot_error(A, B, C_ref, samples)
-    print(f"Exact cancel C_oz[0,0]={C_oz[0,0]}, zero row C_oz[1,0]={C_oz[1,0]}")
-    print(f"Rational norm err (2^-53): Ozaki={e_oz['max_norm_err_2m53']:.4f}, NumPy={e_np['max_norm_err_2m53']:.4f}")
+    # Quick self-test of single-step subnormal RNE against Fraction
+    for hb, s_sub in [(55, 4), (64, 13), (120, 69)]:
+        for delta in (-1, 0, 1):
+            w = (1 << hb) + (1 << (s_sub - 1)) + delta
+            exp_shift = -1074 - s_sub
+            got = int_ldexp_exact(w, exp_shift)
+            ref = float(Fraction(w, 1) * (Fraction(2) ** exp_shift))
+            assert struct.pack("<d", got) == struct.pack("<d", ref), f"Subnormal mismatch: {got!r} vs {ref!r}"
+    print("Oracle subnormal exactness self-test PASS!")

@@ -94,9 +94,9 @@ void main() {
             local_max = max(local_max, e);
             local_min = min(local_min, e);
         } else if ((hi_abs | bits.x) != 0u) {
-            // Subnormal nonzero value: multiply by 2^64 to normalize
-            uvec2 nb = unpackDouble2x32(abs(v) * 18446744073709551616.0lf);
-            int e = int((nb.y & 0x7FFFFFFFu) >> 20) - 1022 - 64;
+            // Pure integer subnormal exponent extraction (100% immune to FP64 FTZ)
+            int msb = (hi_abs != 0u) ? (32 + findMSB(hi_abs)) : findMSB(bits.x);
+            int e = msb - 1073;
             local_max = max(local_max, e);
             local_min = min(local_min, e);
         }
@@ -163,10 +163,9 @@ void main() {
                     m53 = (uint64_t((hi_abs & 0xFFFFFu) | 0x100000u) << 32) | uint64_t(bits.x);
                     shift = int(be) - 1075 + pc.P - row_exp;
                 } else if (be == 0u && (hi_abs | bits.x) != 0u) {
-                    uvec2 nb = unpackDouble2x32(abs(v) * 18446744073709551616.0lf);
-                    uint nbe = (nb.y & 0x7FFFFFFFu) >> 20;
-                    m53 = (uint64_t((nb.y & 0xFFFFFu) | 0x100000u) << 32) | uint64_t(nb.x);
-                    shift = int(nbe) - 1075 - 64 + pc.P - row_exp;
+                    // Pure integer subnormal scaling: |v| = m53 * 2^-1074
+                    m53 = (uint64_t(hi_abs) << 32) | uint64_t(bits.x);
+                    shift = -1074 + pc.P - row_exp;
                 }
                 if (shift >= 0) {
                     mag[j] = m53 << uint(shift);

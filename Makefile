@@ -1,13 +1,21 @@
 CXX ?= g++
-CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra -fPIC -Iinclude -Ibuild
+CXXFLAGS ?= -O3
+BASE_CXXFLAGS := -std=c++17 -Wall -Wextra -fPIC -Iinclude -Ibuild
 
 # Auto-detect system Vulkan SDK/headers or fall back to local third_party/vulkan-local
-ifneq ($(wildcard /usr/include/vulkan/vulkan.h),)
-    VK_INC :=
-else ifneq ($(wildcard third_party/vulkan-local/usr/include/vulkan/vulkan.h),)
-    VK_INC := -Ithird_party/vulkan-local/usr/include
+ifneq ($(shell pkg-config --exists vulkan 2>/dev/null && echo yes),)
+    VK_INC := $(shell pkg-config --cflags vulkan)
+    VK_LIB := $(shell pkg-config --libs vulkan)
 else
-    $(error Vulkan headers not found. Install libvulkan-dev or run scripts/fetch_vulkan_local.sh)
+    ifneq ($(wildcard /usr/include/vulkan/vulkan.h),)
+        VK_INC :=
+    else ifneq ($(wildcard third_party/vulkan-local/usr/include/vulkan/vulkan.h),)
+        VK_INC := -Ithird_party/vulkan-local/usr/include
+    else
+        $(error Vulkan headers not found. Install libvulkan-dev / vulkan-headers)
+    endif
+    VK_SO1 := $(shell ldconfig -p 2>/dev/null | awk '/libvulkan\.so\.1/{print $$NF; exit}')
+    VK_LIB := $(if $(VK_SO1),$(VK_SO1),-lvulkan)
 endif
 
 ifneq ($(shell command -v glslangValidator 2>/dev/null),)
@@ -26,15 +34,12 @@ else
     SPIRV_VAL := true
 endif
 
-# Link against libvulkan.so.1 directly if unversioned libvulkan.so symlink isn't installed
-VK_LIB := $(if $(wildcard /usr/lib/x86_64-linux-gnu/libvulkan.so),-lvulkan,/usr/lib/x86_64-linux-gnu/libvulkan.so.1)
-
 SHADERS := split_matrix gemm_dp4a gemm_coopmat reconstruct native_fp64
 SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
 .PHONY: all clean
 
-all: build/libcrtblas.so build/libcrtblas_shim.so build/test_crtblas
+all: build/libcrtblas.so build/libcrtblas_shim.so build/test_crtblas build/test_edge_cases
 
 build/spv/%.spv: shaders/%.comp
 	@mkdir -p build/spv
@@ -46,13 +51,16 @@ build/spv_embed.hpp: $(SPV_FILES) tools/embed_spv.py
 
 build/libcrtblas.so: src/crtblas.cpp include/crtblas.h build/spv_embed.hpp
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(VK_INC) -shared -o $@ src/crtblas.cpp $(VK_LIB) -lpthread
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -o $@ src/crtblas.cpp $(VK_LIB) -lpthread
 
 build/libcrtblas_shim.so: src/blas_shim.cpp build/libcrtblas.so
-	$(CXX) $(CXXFLAGS) -shared -o $@ src/blas_shim.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -shared -o $@ src/blas_shim.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
 
 build/test_crtblas: tests/test_crtblas.cpp build/libcrtblas.so
-	$(CXX) $(CXXFLAGS) -o $@ tests/test_crtblas.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_crtblas.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+
+build/test_edge_cases: tests/test_edge_cases.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_edge_cases.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
 clean:
 	rm -rf build

@@ -58,6 +58,8 @@ int crtblas_list_devices(crtblas_device_info_t *out, int max_count);
 /* Create a Vulkan Ozaki-II context.
  * device_spec: NULL/empty uses CRTBLAS_DEVICE env var or auto-selects best DP4A GPU;
  *              may be an integer index ("0", "1") or case-insensitive name substring ("1080", "4070", "radv").
+ * Thread safety: a crtblas_ctx_t instance is NOT thread-safe; serialize calls externally
+ *                or create one context per thread.
  */
 crtblas_ctx_t *crtblas_create(const char *device_spec);
 void crtblas_destroy(crtblas_ctx_t *ctx);
@@ -66,7 +68,14 @@ const crtblas_device_info_t *crtblas_device_info(const crtblas_ctx_t *ctx);
 /* Configure dynamic-range safety guard (max allowed intra-row/col exponent spread; 0 disables). */
 void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread);
 
-/* Full Ozaki-II FP64 DGEMM: C = alpha * op(A) * op(B) + beta * C */
+/* Full Ozaki-II FP64 DGEMM: C = alpha * op(A) * op(B) + beta * C.
+ * Notes:
+ *  - NaN/Inf in A, B, alpha, or beta always returns CRTBLAS_ERR_FALLBACK with host C untouched
+ *    (even when max_spread == 0).
+ *  - Shapes exceeding Vulkan buffer/dispatch limits or K > 131071 return CRTBLAS_ERR_FALLBACK
+ *    with host C untouched so callers/shims can fall back to CPU BLAS cleanly.
+ *  - When beta == 0.0, input C is never read (matching BLAS DGEMM NaN semantics).
+ */
 crtblas_status_t crtblas_dgemm(
     crtblas_ctx_t *ctx,
     crtblas_layout_t layout,

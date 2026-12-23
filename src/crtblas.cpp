@@ -109,7 +109,57 @@ static VkInstance create_vk_instance() {
     return inst;
 }
 
-static void query_device_info(VkPhysicalDevice pd, uint32_t idx, crtblas_device_info_t *info) {
+static bool check_nv_coopmat_s8_16x16x32(VkInstance inst, VkPhysicalDevice pd, uint32_t subgroup_size) {
+    if (subgroup_size != 32u) return false;
+    uint32_t ext_cnt = 0;
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_cnt, nullptr);
+    std::vector<VkExtensionProperties> exts(ext_cnt);
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_cnt, exts.data());
+    bool has_nv_cm = false;
+    for (const auto &e : exts) {
+        if (std::strcmp(e.extensionName, VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) {
+            has_nv_cm = true;
+            break;
+        }
+    }
+    if (!has_nv_cm) return false;
+
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    VkPhysicalDeviceVulkan12Features f12{};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceCooperativeMatrixFeaturesNV fcm{};
+    fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV;
+    f2.pNext = &f12;
+    f12.pNext = &fcm;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    if (!fcm.cooperativeMatrix || !f12.shaderInt8 || !f12.storageBuffer8BitAccess ||
+        !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope) {
+        return false;
+    }
+
+    auto pfn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV>(
+        vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV"));
+    if (!pfn) return false;
+    uint32_t prop_cnt = 0;
+    pfn(pd, &prop_cnt, nullptr);
+    std::vector<VkCooperativeMatrixPropertiesNV> cm_props(prop_cnt);
+    for (auto &p : cm_props) p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_NV;
+    pfn(pd, &prop_cnt, cm_props.data());
+    for (const auto &p : cm_props) {
+        if (p.MSize == 16 && p.NSize == 16 && p.KSize == 32 &&
+            p.AType == VK_COMPONENT_TYPE_SINT8_NV &&
+            p.BType == VK_COMPONENT_TYPE_SINT8_NV &&
+            p.CType == VK_COMPONENT_TYPE_SINT32_NV &&
+            p.DType == VK_COMPONENT_TYPE_SINT32_NV &&
+            p.scope == VK_SCOPE_SUBGROUP_NV) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void query_device_info(VkInstance inst, VkPhysicalDevice pd, uint32_t idx, crtblas_device_info_t *info) {
     std::memset(info, 0, sizeof(*info));
     info->index = idx;
 
@@ -129,29 +179,24 @@ static void query_device_info(VkPhysicalDevice pd, uint32_t idx, crtblas_device_
     info->device_type = static_cast<uint32_t>(props2.properties.deviceType);
     info->subgroup_size = sub_props.subgroupSize;
     info->max_shared_mem = props2.properties.limits.maxComputeSharedMemorySize;
-    info->has_dp4a_signed = dp_props.integerDotProduct4x8BitPackedSignedAccelerated ? 1 : 0;
-    info->has_dp4a_unsigned = dp_props.integerDotProduct4x8BitPackedUnsignedAccelerated ? 1 : 0;
 
+    bool api_13 = (props2.properties.apiVersion >= VK_API_VERSION_1_3);
     VkPhysicalDeviceFeatures2 feats2{};
     feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    feats2.pNext = &f13;
+    if (api_13) {
+        feats2.pNext = &f13;
+    }
     vkGetPhysicalDeviceFeatures2(pd, &feats2);
 
     info->has_fp64 = feats2.features.shaderFloat64 ? 1 : 0;
     info->has_int64 = feats2.features.shaderInt64 ? 1 : 0;
-
-    uint32_t ext_cnt = 0;
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_cnt, nullptr);
-    std::vector<VkExtensionProperties> exts(ext_cnt);
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_cnt, exts.data());
-    for (const auto &e : exts) {
-        if (std::strcmp(e.extensionName, "VK_KHR_cooperative_matrix") == 0 ||
-            std::strcmp(e.extensionName, "VK_NV_cooperative_matrix") == 0) {
-            info->has_coop_matrix = 1;
-        }
-    }
+    info->has_dp4a_signed = (api_13 && f13.shaderIntegerDotProduct &&
+                             dp_props.integerDotProduct4x8BitPackedSignedAccelerated) ? 1 : 0;
+    info->has_dp4a_unsigned = (api_13 && f13.shaderIntegerDotProduct &&
+                               dp_props.integerDotProduct4x8BitPackedUnsignedAccelerated) ? 1 : 0;
+    info->has_coop_matrix = (api_13 && check_nv_coopmat_s8_16x16x32(inst, pd, info->subgroup_size)) ? 1 : 0;
 }
 
 } // namespace
@@ -163,6 +208,10 @@ struct crtblas_ctx {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     float timestamp_period_ns = 1.0f;
+    uint32_t timestamp_valid_bits = 0;
+    uint64_t max_storage_buffer_range = 0;
+    uint64_t max_mem_alloc_size = 0;
+    uint32_t max_wg_count[3] = {65535u, 65535u, 65535u};
     crtblas_device_info_t info{};
     uint32_t max_spread = 0; // 0 = disabled by default in raw API; shim enables safety guard
 
@@ -367,6 +416,64 @@ struct crtblas_ctx {
         return vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
     }
 
+    bool check_limits(int64_t M, int64_t N, int64_t K, bool need_ozaki) const {
+        if (M <= 0 || N <= 0 || K <= 0) return false;
+        if (need_ozaki && K > 131071) return false;
+        if (M > UINT32_MAX / 2 || N > UINT32_MAX / 2 || K > UINT32_MAX / 2) return false;
+
+        uint64_t uM = static_cast<uint64_t>(M);
+        uint64_t uN = static_cast<uint64_t>(N);
+        uint64_t uK = static_cast<uint64_t>(K);
+        uint64_t lim = std::min(max_storage_buffer_range, max_mem_alloc_size);
+
+        auto buf_ok = [lim](uint64_t elems, uint64_t elem_sz) -> bool {
+            if (elems > UINT32_MAX) return false; // shaders use 32-bit element indexing
+            if (elems > lim / elem_sz) return false;
+            return true;
+        };
+
+        if (!buf_ok(uM * uK, sizeof(double)) ||
+            !buf_ok(uK * uN, sizeof(double)) ||
+            !buf_ok(uM * uN, sizeof(double))) {
+            return false;
+        }
+        if (need_ozaki) {
+            uint64_t tile_mn = use_coopmat ? 128ull : 64ull;
+            uint64_t tile_k  = use_coopmat ? 64ull  : 32ull;
+            uint64_t M_pad = ((uM + tile_mn - 1ull) / tile_mn) * tile_mn;
+            uint64_t N_pad = ((uN + tile_mn - 1ull) / tile_mn) * tile_mn;
+            uint64_t K_pad = ((uK + tile_k  - 1ull) / tile_k)  * tile_k;
+            uint64_t K_words = K_pad / 4ull;
+
+            if (M_pad > max_wg_count[0] || N_pad > max_wg_count[0] ||
+                (N_pad / tile_mn) > max_wg_count[0] ||
+                (M_pad / tile_mn) > max_wg_count[1] ||
+                kNumModuli > max_wg_count[2] ||
+                ((uN + 15ull) / 16ull) > max_wg_count[0] ||
+                ((uM + 15ull) / 16ull) > max_wg_count[1]) {
+                return false;
+            }
+            if (!buf_ok(static_cast<uint64_t>(kNumModuli) * M_pad * K_words, sizeof(uint32_t)) ||
+                !buf_ok(static_cast<uint64_t>(kNumModuli) * N_pad * K_words, sizeof(uint32_t)) ||
+                !buf_ok(static_cast<uint64_t>(kNumModuli) * uM * uN, sizeof(int32_t))) {
+                return false;
+            }
+        } else {
+            if (((uN + 31ull) / 32ull) > max_wg_count[0] ||
+                ((uM + 31ull) / 32ull) > max_wg_count[1]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    uint64_t ts_delta(uint64_t end_v, uint64_t start_v) const {
+        if (timestamp_valid_bits == 0) return 0;
+        if (timestamp_valid_bits >= 64) return end_v - start_v;
+        uint64_t mask = (1ull << timestamp_valid_bits) - 1ull;
+        return (end_v - start_v) & mask;
+    }
+
     bool allocate_workspace(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki) {
         VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(double);
         VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(double);
@@ -425,7 +532,8 @@ struct crtblas_ctx {
         vkCmdFillBuffer(cb, d_flags.buffer, 0, 16, 0u);
         mem_barrier(cb);
 
-        if (with_timestamps) {
+        bool do_ts = with_timestamps && (timestamp_valid_bits > 0);
+        if (do_ts) {
             vkCmdResetQueryPool(cb, query_pool, 0, 4);
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool, 0);
         }
@@ -443,7 +551,7 @@ struct crtblas_ctx {
         vkCmdDispatch(cb, N_pad, 1, 1);
 
         mem_barrier(cb);
-        if (with_timestamps) {
+        if (do_ts) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 1);
         }
 
@@ -456,7 +564,7 @@ struct crtblas_ctx {
         vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, kNumModuli);
 
         mem_barrier(cb);
-        if (with_timestamps) {
+        if (do_ts) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 2);
         }
 
@@ -468,21 +576,21 @@ struct crtblas_ctx {
         vkCmdDispatch(cb, (N + 15u) / 16u, (M + 15u) / 16u, 1);
 
         mem_barrier(cb);
-        if (with_timestamps) {
+        if (do_ts) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, 3);
         }
     }
 
     void read_timestamps(crtblas_timing_t *t) {
-        if (!t) return;
+        if (!t || timestamp_valid_bits == 0) return;
         uint64_t ts[4] = {0, 0, 0, 0};
         if (vkGetQueryPoolResults(device, query_pool, 0, 4, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             double to_ms = static_cast<double>(timestamp_period_ns) * 1e-6;
-            t->split_ms       = static_cast<double>(ts[1] - ts[0]) * to_ms;
-            t->gemm_ms        = static_cast<double>(ts[2] - ts[1]) * to_ms;
-            t->reconstruct_ms = static_cast<double>(ts[3] - ts[2]) * to_ms;
-            t->total_gpu_ms   = static_cast<double>(ts[3] - ts[0]) * to_ms;
+            t->split_ms       = static_cast<double>(ts_delta(ts[1], ts[0])) * to_ms;
+            t->gemm_ms        = static_cast<double>(ts_delta(ts[2], ts[1])) * to_ms;
+            t->reconstruct_ms = static_cast<double>(ts_delta(ts[3], ts[2])) * to_ms;
+            t->total_gpu_ms   = static_cast<double>(ts_delta(ts[3], ts[0])) * to_ms;
         }
     }
 };
@@ -499,7 +607,7 @@ int crtblas_list_devices(crtblas_device_info_t *out, int max_count) {
     if (out && max_count > 0) {
         int n = std::min(static_cast<int>(cnt), max_count);
         for (int i = 0; i < n; ++i) {
-            query_device_info(pds[i], static_cast<uint32_t>(i), &out[i]);
+            query_device_info(inst, pds[i], static_cast<uint32_t>(i), &out[i]);
         }
     }
     vkDestroyInstance(inst, nullptr);
@@ -529,19 +637,25 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
 
     std::vector<crtblas_device_info_t> infos(cnt);
     for (uint32_t i = 0; i < cnt; ++i) {
-        query_device_info(pds[i], i, &infos[i]);
+        query_device_info(ctx->instance, pds[i], i, &infos[i]);
     }
+
+    auto device_capable = [](const crtblas_device_info_t &d) -> bool {
+        return d.has_dp4a_signed && d.has_dp4a_unsigned && d.has_fp64 && d.has_int64;
+    };
 
     int chosen = -1;
     if (device_spec && device_spec[0] != '\0') {
         char *endp = nullptr;
         long idx = std::strtol(device_spec, &endp, 10);
         if (endp && *endp == '\0' && idx >= 0 && idx < static_cast<long>(cnt)) {
-            chosen = static_cast<int>(idx);
+            if (device_capable(infos[static_cast<size_t>(idx)])) {
+                chosen = static_cast<int>(idx);
+            }
         } else {
             std::string needle = to_lower(device_spec);
             for (uint32_t i = 0; i < cnt; ++i) {
-                if (to_lower(infos[i].name).find(needle) != std::string::npos) {
+                if (to_lower(infos[i].name).find(needle) != std::string::npos && device_capable(infos[i])) {
                     chosen = static_cast<int>(i);
                     break;
                 }
@@ -550,15 +664,14 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     } else {
         // Auto-select: prefer discrete GPU with accelerated DP4A, then integrated GPU with DP4A
         for (uint32_t i = 0; i < cnt; ++i) {
-            if (infos[i].device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
-                infos[i].has_dp4a_signed && infos[i].has_fp64 && infos[i].has_int64) {
+            if (infos[i].device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && device_capable(infos[i])) {
                 chosen = static_cast<int>(i);
                 break;
             }
         }
         if (chosen < 0) {
             for (uint32_t i = 0; i < cnt; ++i) {
-                if (infos[i].has_dp4a_signed && infos[i].has_fp64 && infos[i].has_int64) {
+                if (device_capable(infos[i])) {
                     chosen = static_cast<int>(i);
                     break;
                 }
@@ -574,20 +687,40 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     ctx->phys = pds[chosen];
     ctx->info = infos[chosen];
 
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(ctx->phys, &props);
-    ctx->timestamp_period_ns = props.limits.timestampPeriod;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    VkPhysicalDeviceVulkan11Properties p11{};
+    p11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+    props2.pNext = &p11;
+    vkGetPhysicalDeviceProperties2(ctx->phys, &props2);
 
-    // Pick compute queue family
+    ctx->timestamp_period_ns = props2.properties.limits.timestampPeriod;
+    ctx->max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange;
+    ctx->max_mem_alloc_size = p11.maxMemoryAllocationSize ? p11.maxMemoryAllocationSize : ctx->max_storage_buffer_range;
+    ctx->max_wg_count[0] = props2.properties.limits.maxComputeWorkGroupCount[0];
+    ctx->max_wg_count[1] = props2.properties.limits.maxComputeWorkGroupCount[1];
+    ctx->max_wg_count[2] = props2.properties.limits.maxComputeWorkGroupCount[2];
+
+    // Pick compute queue family (prefer dedicated compute with timestamps, then any compute with timestamps)
     uint32_t qf_cnt = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys, &qf_cnt, nullptr);
     std::vector<VkQueueFamilyProperties> qfs(qf_cnt);
     vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys, &qf_cnt, qfs.data());
     uint32_t qf = UINT32_MAX;
     for (uint32_t i = 0; i < qf_cnt; ++i) {
-        if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+        if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) &&
+            !(qfs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+            qfs[i].timestampValidBits > 0) {
             qf = i;
             break;
+        }
+    }
+    if (qf == UINT32_MAX) {
+        for (uint32_t i = 0; i < qf_cnt; ++i) {
+            if ((qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qfs[i].timestampValidBits > 0) {
+                qf = i;
+                break;
+            }
         }
     }
     if (qf == UINT32_MAX) {
@@ -603,6 +736,7 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         return nullptr;
     }
     ctx->queue_family = qf;
+    ctx->timestamp_valid_bits = qfs[qf].timestampValidBits;
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -611,49 +745,17 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
 
-    // Check if VK_NV_cooperative_matrix supports 16x16x32 SINT8 -> SINT32
-    bool enable_coopmat = false;
     const char *no_cm_env = std::getenv("CRTBLAS_NO_COOPMAT");
     bool allow_cm = !(no_cm_env && std::strcmp(no_cm_env, "1") == 0);
-    if (allow_cm && ctx->info.has_coop_matrix) {
-        uint32_t ext_cnt = 0;
-        vkEnumerateDeviceExtensionProperties(ctx->phys, nullptr, &ext_cnt, nullptr);
-        std::vector<VkExtensionProperties> exts(ext_cnt);
-        vkEnumerateDeviceExtensionProperties(ctx->phys, nullptr, &ext_cnt, exts.data());
-        bool has_nv_cm = false;
-        for (const auto &e : exts) {
-            if (std::strcmp(e.extensionName, VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0) {
-                has_nv_cm = true;
-                break;
-            }
-        }
-        if (has_nv_cm) {
-            auto pfn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV>(
-                vkGetInstanceProcAddr(ctx->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV"));
-            if (pfn) {
-                uint32_t prop_cnt = 0;
-                pfn(ctx->phys, &prop_cnt, nullptr);
-                std::vector<VkCooperativeMatrixPropertiesNV> cm_props(prop_cnt);
-                for (auto &p : cm_props) p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_NV;
-                pfn(ctx->phys, &prop_cnt, cm_props.data());
-                for (const auto &p : cm_props) {
-                    if (p.MSize == 16 && p.NSize == 16 && p.KSize == 32 &&
-                        p.AType == VK_COMPONENT_TYPE_SINT8_NV &&
-                        p.BType == VK_COMPONENT_TYPE_SINT8_NV &&
-                        p.CType == VK_COMPONENT_TYPE_SINT32_NV &&
-                        p.DType == VK_COMPONENT_TYPE_SINT32_NV &&
-                        p.scope == VK_SCOPE_SUBGROUP_NV) {
-                        enable_coopmat = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    bool enable_coopmat = allow_cm && (ctx->info.has_coop_matrix != 0);
 
     VkPhysicalDeviceFeatures feats{};
     feats.shaderFloat64 = VK_TRUE;
     feats.shaderInt64 = VK_TRUE;
+
+    VkPhysicalDeviceVulkan13Features f13{};
+    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    f13.shaderIntegerDotProduct = VK_TRUE;
 
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -662,11 +764,6 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     f12.vulkanMemoryModel = VK_TRUE;
     f12.vulkanMemoryModelDeviceScope = VK_TRUE;
 
-    VkPhysicalDeviceVulkan13Features f13{};
-    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    f13.shaderIntegerDotProduct = VK_TRUE;
-    f13.pNext = &f12;
-
     VkPhysicalDeviceCooperativeMatrixFeaturesNV fcm{};
     fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV;
     fcm.cooperativeMatrix = VK_TRUE;
@@ -674,6 +771,7 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     std::vector<const char *> dev_exts;
     if (enable_coopmat) {
         dev_exts.push_back(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        f13.pNext = &f12;
         f12.pNext = &fcm;
     }
 
@@ -855,8 +953,16 @@ crtblas_status_t crtblas_dgemm(
     double *C, int64_t ldc,
     crtblas_timing_t *timing_out)
 {
-    if (!ctx || !A || !B || !C || M <= 0 || N <= 0 || K <= 0 || K > 131071) {
+    if (!ctx || !A || !B || !C || M <= 0 || N <= 0 || K <= 0) {
         return CRTBLAS_ERR_INVALID_ARG;
+    }
+    if ((layout != CRTBLAS_ROW_MAJOR && layout != CRTBLAS_COL_MAJOR) ||
+        (transa != CRTBLAS_NO_TRANS && transa != CRTBLAS_TRANS) ||
+        (transb != CRTBLAS_NO_TRANS && transb != CRTBLAS_TRANS)) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+    if (!std::isfinite(alpha) || !std::isfinite(beta)) {
+        return CRTBLAS_ERR_FALLBACK;
     }
 
     auto t_start = std::chrono::steady_clock::now();
@@ -879,6 +985,27 @@ crtblas_status_t crtblas_dgemm(
 
     if (lda < a_inner || ldb < b_inner || ldc < c_inner) {
         return CRTBLAS_ERR_INVALID_ARG;
+    }
+
+    // BLAS spec: alpha == 0.0 must not multiply A*B (avoids 0.0 * Inf = NaN)
+    if (alpha == 0.0) {
+        for (int64_t i = 0; i < c_outer; ++i) {
+            double *row = C + i * ldc;
+            if (beta == 0.0) {
+                for (int64_t j = 0; j < c_inner; ++j) row[j] = 0.0;
+            } else if (beta != 1.0) {
+                for (int64_t j = 0; j < c_inner; ++j) row[j] *= beta;
+            }
+        }
+        if (timing_out) {
+            auto t_end = std::chrono::steady_clock::now();
+            timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        }
+        return CRTBLAS_OK;
+    }
+
+    if (!ctx->check_limits(M, N, K, true)) {
+        return CRTBLAS_ERR_FALLBACK;
     }
 
     // Strides inside packed contiguous buffers for op(A)[m, k], op(B)[k, n], C[m, n]:
@@ -1019,7 +1146,13 @@ crtblas_status_t crtblas_bench_resident(
     double *median_ms_out,
     crtblas_timing_t *last_timing_out)
 {
-    if (!ctx || !A || !B || M <= 0 || N <= 0 || K <= 0 || bench_iters <= 0) {
+    if (!ctx || !A || !B || M <= 0 || N <= 0 || K <= 0 || warmup_iters < 0 || bench_iters <= 0) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+    if (mode != 0 && mode != 1) {
+        return CRTBLAS_ERR_INVALID_ARG;
+    }
+    if (!ctx->check_limits(M, N, K, mode == 0)) {
         return CRTBLAS_ERR_INVALID_ARG;
     }
     uint32_t uM = static_cast<uint32_t>(M);
@@ -1064,8 +1197,10 @@ crtblas_status_t crtblas_bench_resident(
         if (mode == 0) {
             ctx->record_ozaki_compute(ctx->cmd, uM, uN, uK, uK, 1u, 1u, uN, uN, 1u, 1.0, 0.0, P, true);
         } else {
-            vkCmdResetQueryPool(ctx->cmd, ctx->query_pool, 0, 2);
-            vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->query_pool, 0);
+            if (ctx->timestamp_valid_bits > 0) {
+                vkCmdResetQueryPool(ctx->cmd, ctx->query_pool, 0, 2);
+                vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, ctx->query_pool, 0);
+            }
             vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_native.pipeline);
             NativeFp64PC pcn{uM, uN, uK, 0u};
             vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_native.layout,
@@ -1073,7 +1208,9 @@ crtblas_status_t crtblas_bench_resident(
             vkCmdPushConstants(ctx->cmd, ctx->pipe_native.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcn), &pcn);
             vkCmdDispatch(ctx->cmd, (uN + 31u) / 32u, (uM + 31u) / 32u, 1);
             ctx->mem_barrier(ctx->cmd);
-            vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->query_pool, 1);
+            if (ctx->timestamp_valid_bits > 0) {
+                vkCmdWriteTimestamp(ctx->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx->query_pool, 1);
+            }
         }
         vkEndCommandBuffer(ctx->cmd);
         if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
@@ -1081,11 +1218,12 @@ crtblas_status_t crtblas_bench_resident(
         crtblas_timing_t t{};
         if (mode == 0) {
             ctx->read_timestamps(&t);
-        } else {
+        } else if (ctx->timestamp_valid_bits > 0) {
             uint64_t ts[2] = {};
             vkGetQueryPoolResults(ctx->device, ctx->query_pool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-            t.total_gpu_ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(ctx->timestamp_period_ns) * 1e-6;
+            t.total_gpu_ms = static_cast<double>(ctx->ts_delta(ts[1], ts[0])) *
+                             static_cast<double>(ctx->timestamp_period_ns) * 1e-6;
         }
         if (it >= warmup_iters) {
             samples.push_back(t.total_gpu_ms);
