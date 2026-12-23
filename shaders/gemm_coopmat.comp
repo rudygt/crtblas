@@ -41,7 +41,9 @@ shared uvec4 Bs[128 * 5];
 
 void store_tile(icoopmatNV<32, gl_ScopeSubgroup, 16, 16> m,
                 uint c_ch_base, uint gm, uint gn, uint cs_v4_base, uint lane_id) {
-    if (gm + 16u <= pc.M && gn + 16u <= pc.N) {
+    // Direct stores corrupted odd-width rows on RTX 4070 Ti SUPER (Windows 560.94).
+    // Keep every INT32 row and channel base 16-byte aligned on the direct path.
+    if ((pc.N % 4u) == 0u && gm + 16u <= pc.M && gn + 16u <= pc.N) {
         coopMatStoreNV(m, C, c_ch_base + gm * pc.N + gn, pc.N, false);
     } else if (gm < pc.M && gn < pc.N) {
         coopMatStoreNV(m, As, cs_v4_base, 4u, false);
