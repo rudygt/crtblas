@@ -46,7 +46,7 @@ ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
 endif
 CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim check-fork
 
-.PHONY: all clean check check-device $(CHECKS)
+.PHONY: all clean check check-device check-flexiblas $(CHECKS)
 
 all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_qgemm
 
@@ -113,6 +113,11 @@ check-shim: check-device
 
 check-fork: check-device
 	$(call run_shim,tests/test_fork_shim.py,CRTBLAS_ACCURACY=fast)
+
+# Not part of `check`: needs a FlexiBLAS 3.x installation (LP64 and/or ILP64).
+check-flexiblas: check-device
+	@test -n "$(FLEXIBLAS_LIBDIR)" || { echo "Usage: make check-flexiblas FLEXIBLAS_LIBDIR=/path/to/dir/with/libflexiblas.so"; exit 1; }
+	$(CHECK_ENV) CXX="$(CXX)" python3 tests/check_flexiblas.py "$(FLEXIBLAS_LIBDIR)" "$(CHECK_DEVICE)"
 
 clean:
 	rm -rf build

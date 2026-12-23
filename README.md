@@ -176,7 +176,9 @@ FLEXIBLAS_HOOK=CRTBLAS CRTBLAS_DEVICE=4070 CRTBLAS_VERBOSE=1 ./your_flexiblas_ap
 Or configure persistently in `~/.flexiblasrc`:
 
 ```ini
-[CRTBLAS]
+hooks_enabled = CRTBLAS
+
+[HOOK-CRTBLAS]
 device = 4070
 accuracy = accurate
 min_ops = 134217728
@@ -184,7 +186,9 @@ min_ai = 32
 verbose = 1
 ```
 
-*(For ILP64 `libflexiblas64`, use `libflexiblas_hook_crtblas64.so` and `FLEXIBLAS_HOOK=CRTBLAS64`.)*
+*(For ILP64 `libflexiblas64`, use `libflexiblas_hook_crtblas64.so`, `FLEXIBLAS64_HOOK=CRTBLAS64`, and `~/.flexiblas64rc` with a `[HOOK-CRTBLAS64]` section.)*
+
+To run from the build tree without installing, set `FLEXIBLAS_LIBRARY_PATH=$PWD/build` (`FLEXIBLAS64_LIBRARY_PATH` for ILP64).
 
 ### 3. Drop-in NumPy / SciPy / PySCF FP64 Acceleration (`LD_PRELOAD`)
 
@@ -213,6 +217,7 @@ Environment variables:
 ```bash
 make -j check                      # CPU Vulkan driver
 make -j check CHECK_DEVICE=4070    # real GPU, including the Tensor Core path
+make check-flexiblas FLEXIBLAS_LIBDIR=/usr/lib64   # live hook test; needs FlexiBLAS 3.x
 ```
 
 Per-device verification and benchmarks:
