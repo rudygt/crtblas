@@ -465,7 +465,12 @@ function upload(device::Device, A::AbstractMatrix)
     Base.require_one_based_indexing(A)
     T = worktype(promote_type(eltype(A), Float64))
     dm = DeviceMatrix{T}(undef, device, size(A, 1), size(A, 2))
-    return upload!(dm, A)
+    try
+        return upload!(dm, A)
+    catch
+        close(dm)
+        rethrow()
+    end
 end
 upload(A::AbstractMatrix) = upload(default_device(), A)
 
@@ -487,7 +492,13 @@ download(dt::DeviceTranspose) = Matrix(transpose(download(dt.parent)))
 Base.Array(d::DeviceOperand) = download(d)
 
 function matmul(device::Device, A::DeviceOperand{T}, B::DeviceOperand{T}) where {T}
-    return matmul!(device, DeviceMatrix{T}(undef, device, size(A, 1), size(B, 2)), A, B)
+    C = DeviceMatrix{T}(undef, device, size(A, 1), size(B, 2))
+    try
+        return matmul!(device, C, A, B)
+    catch
+        close(C)
+        rethrow()
+    end
 end
 matmul(A::DeviceOperand{T}, B::DeviceOperand{T}) where {T} = matmul(dev_parent(A).device, A, B)
 
