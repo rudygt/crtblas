@@ -67,7 +67,9 @@ default device.
 - **`upload(gpu, A)` / `DeviceMatrix{T}(undef, gpu, m, n)` / `download(dA)`**: keep `Float64` or
   `Float128` matrices in GPU memory across repeated `matmul` / `matmul!` calls to avoid PCIe transfers.
   `transpose(dA)` and `dA'` are zero-copy views, `upload!(dA, A)` overwrites in place, and `Array(dA)` is
-  an alias for `download(dA)`.
+  an alias for `download(dA)`. For `matmul!` with `DeviceMatrix{Float128}`, `(α, β)` must be `(1, 0)`,
+  `(-1, 0)`, `(0, 0)` or `(0, 1)`. If `matmul!` throws a `CrtblasError`, the contents of a `DeviceMatrix`
+  `C` are undefined.
 - **`eigh(gpu, A)`**: all eigenvalues (ascending) and eigenvectors of a real symmetric matrix, in FP128, as
   a `LinearAlgebra.Eigen`. `A` must be exactly symmetric; `Symmetric(A)` uses only the upper triangle and
   `Symmetric(A, :L)` only the lower one. Errors are about 1e-34 times the largest eigenvalue, so

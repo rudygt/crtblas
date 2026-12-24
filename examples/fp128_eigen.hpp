@@ -159,7 +159,8 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
 
     // Keep As, X, Y, and output scratch resident on the GPU across refinement steps so As is
     // uploaded once, X is uploaded once per step instead of 4x, and Y = As * X never crosses PCIe.
-    // Falls back to host-bounced crtblas_qgemm if VRAM is tight.
+    // If anything fails, because VRAM is tight for example, these buffers are released and the failed
+    // operation and all later ones use host-bounced crtblas_qgemm.
     struct DevBuf {
         crtblas_ctx_t *c = nullptr;
         crtblas_buf_t *b = nullptr;
@@ -172,8 +173,11 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
     };
     const size_t mat_bytes = NN * sizeof(quad);
     DevBuf d_As(ctx, mat_bytes), d_X(ctx, mat_bytes), d_Y(ctx, mat_bytes), d_tmp(ctx, mat_bytes);
-    auto release_resident = [&]() { d_As.reset(); d_X.reset(); d_Y.reset(); d_tmp.reset(); };
     bool resident = (d_As.b && d_X.b && d_Y.b && d_tmp.b);
+    auto release_resident = [&]() {
+        d_As.reset(); d_X.reset(); d_Y.reset(); d_tmp.reset();
+        resident = false;
+    };
     if (resident) {
         const double t = now_s();
         if (crtblas_buf_upload(ctx, d_As.b, 0, As.data(), mat_bytes) != CRTBLAS_OK) resident = false;
@@ -222,15 +226,7 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
                       dev_gemm(true, d_X.b, d_X.b, d_tmp.b) && dev_download(d_tmp.b, G.data()) && // G = X'X
                       dev_gemm(false, d_As.b, d_X.b, d_Y.b) &&                                    // Y = As*X (stays on GPU)
                       dev_gemm(true, d_X.b, d_Y.b, d_tmp.b) && dev_download(d_tmp.b, S.data());   // S = X'AX
-            if (!ok) {
-                if (st.steps == 1) {
-                    // Scratch OOM with 4 resident matrices: release them and retry via host path once.
-                    release_resident();
-                    resident = false;
-                } else {
-                    return Status::GemmError;
-                }
-            }
+            if (!ok) release_resident();
         }
         if (!resident) {
             if (!gemm(true, n, n, n, X.data(), n, X.data(), n, G.data(), n) ||  // G = X'X
@@ -310,11 +306,11 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
         }
 
         if (resident) {
-            if (!dev_upload(d_Y.b, Y.data()) ||
-                !dev_gemm(false, d_X.b, d_Y.b, d_tmp.b) || !dev_download(d_tmp.b, S.data())) {
-                return Status::GemmError;
-            }
-        } else {
+            bool ok = dev_upload(d_Y.b, Y.data()) &&
+                      dev_gemm(false, d_X.b, d_Y.b, d_tmp.b) && dev_download(d_tmp.b, S.data());
+            if (!ok) release_resident();
+        }
+        if (!resident) {
             if (!gemm(false, n, n, n, X.data(), n, Y.data(), n, S.data(), n)) return Status::GemmError;
         }
 #pragma omp parallel for schedule(static)
@@ -335,7 +331,12 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
                 for (int p = 0; p < m; ++p) XJ[static_cast<size_t>(m) * i + p] = X[N * i + g[p]];
             }
             if (m >= kMinGpuGroup) {
-                if (!gemm(false, n, m, m, XJ.data(), m, V.data(), m, out.data(), m)) return Status::GemmError;
+                bool ok = gemm(false, n, m, m, XJ.data(), m, V.data(), m, out.data(), m);
+                if (!ok && resident) {
+                    release_resident();
+                    ok = gemm(false, n, m, m, XJ.data(), m, V.data(), m, out.data(), m);
+                }
+                if (!ok) return Status::GemmError;
             } else {
 #pragma omp parallel for schedule(static)
                 for (int i = 0; i < n; ++i) {

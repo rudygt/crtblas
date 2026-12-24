@@ -6,6 +6,9 @@ Run through `make check-python`, or with pytest once the package is installed.
 """
 
 import concurrent.futures
+import contextlib
+import faulthandler
+import gc
 import multiprocessing
 import subprocess
 import sys
@@ -233,13 +236,124 @@ def test_device_arrays():
 
             # Error guards: mixed host/device, aliasing out, closed buffer
             raises(TypeError, "DeviceArray", gpu.matmul, da, b)
-            raises(ValueError, "alias", lambda: gpu.matmul(da, da.T, out=da))
+            raises(ValueError, "alias", lambda: gpu.matmul(gram, gram, out=gram))
+            raises(ValueError, "alias", lambda: gpu.matmul(gpu.empty((41, 41), dtype=dtype), gram.T, out=gram))
             da.close()
             raises(CrtblasError, "closed", da.to_numpy)
 
         # Device.close() automatically frees any still-open DeviceArrays
         leaked = gpu.upload(np.eye(4))
     raises(CrtblasError, "closed", leaked.to_numpy)
+
+
+@contextlib.contextmanager
+def time_limit(seconds):
+    """End the whole process if the block hangs: the garbage collector tests could wait for a lock forever."""
+    faulthandler.dump_traceback_later(seconds, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+class Cycle:
+    """Keeps objects alive until the garbage collector finds the reference cycle."""
+
+    def __init__(self, *objects):
+        self.objects, self.me = objects, self
+
+
+@contextlib.contextmanager
+def recorded_frees():
+    """List the native free calls: a buffer handle for each buffer, "device" for a context."""
+    original, calls = crtblas._lib, []
+
+    class Recorder:
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def crtblas_buf_free(self, ctx, buf):
+            calls.append(buf)
+            original.crtblas_buf_free(ctx, buf)
+
+        def crtblas_destroy(self, ctx):
+            calls.append("device")
+            original.crtblas_destroy(ctx)
+
+    crtblas._lib = Recorder()
+    try:
+        yield calls
+    finally:
+        crtblas._lib = original
+
+
+def test_garbage_collection_during_a_call():
+    original = np.linalg.eigh
+
+    def collecting(block):
+        gc.collect()
+        return original(block)
+
+    with time_limit(60), Device() as gpu:
+        with recorded_frees() as calls:
+            array = gpu.upload(np.eye(4))
+            buf = array._buf
+            Cycle(array)
+            del array
+            np.linalg.eigh = collecting
+            try:
+                assert (gpu.eigh(np.eye(5)).eigenvalues == 1).all()
+            finally:
+                np.linalg.eigh = original
+            assert calls == [buf]  # freed as soon as the call ended
+        threshold = gc.get_threshold()
+        gc.set_threshold(50)  # the collector starts by itself, at any point of these calls
+        try:
+            for _ in range(300):
+                array = gpu.upload(np.eye(2))
+                Cycle(array)
+                gpu.matmul(array, array)
+        finally:
+            gc.set_threshold(*threshold)
+        gpu2 = Device()
+        with gpu2._context():
+            gpu2.__del__()  # must neither wait nor destroy the context that is in use
+            assert gpu2._ctx
+        assert not gpu2._ctx
+
+
+def test_garbage_collection_of_a_device():
+    gc.collect()  # leftovers of other tests
+    with time_limit(60), recorded_frees() as calls:
+        gpu = Device()
+        arrays = [gpu.upload(np.eye(4)) for _ in range(4)]
+        arrays[0].close()
+        bufs = [array._buf for array in arrays[1:]]
+        Cycle(gpu, arrays)
+        del gpu, arrays
+        gc.collect()
+        assert sorted(calls[1:-1]) == sorted(bufs) and calls[-1] == "device"
+
+
+def test_close_just_before_a_call():
+    # As if another thread closed the array while this one waits for the lock.
+    with Device() as gpu:
+        original = gpu._context
+        for use in (
+            lambda array: array.to_numpy(),
+            lambda array: array.upload(np.eye(4)),
+            lambda array: gpu.matmul(array, other),
+            lambda array: gpu.matmul(other, array.T),
+            lambda array: gpu.matmul(other, other, out=array),
+        ):
+            array, other = gpu.upload(np.eye(4)), gpu.upload(np.eye(4))
+            out = gpu.empty((4, 4))
+            gpu._context = lambda: (array.close(), original())[1]
+            try:
+                raises(CrtblasError, "this DeviceArray is closed", use, array)
+            finally:
+                gpu._context = original
+            assert (gpu.matmul(other, other, out=out).to_numpy() == np.eye(4)).all()  # the device still works
 
 
 def test_close():

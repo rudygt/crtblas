@@ -348,7 +348,24 @@ end
         @test_throws ArgumentError matmul!(gpu, dA, dA, dA')
         close(dA)
         @test !isopen(dA)
-        @test_throws CrtblasError download(dA)
+        for f in (() -> download(dA), () -> upload!(dA, A), () -> matmul(gpu, dA, dB),
+                  () -> matmul!(gpu, dC, dA, dB))
+            @test_throws "DeviceMatrix is closed" f()
+            @test isopen(gpu) && Array(dB) == -B # the device still works
+        end
+
+        # α and β
+        X = random(T, 29, 29)
+        dX = upload(gpu, X)
+        for (α, β) in ((1, 0), (-1, 0), (0, 0), (0, 1), (2, 0), (1, 1), (0, 2), (1, -0.5))
+            upload!(dX, X)
+            if T === Float64 || (α, β) in ((1, 0), (-1, 0), (0, 0), (0, 1))
+                @test error_of(Array(matmul!(dX, dB', dB, α, β)), α .* exact(B', B) .+ β .* big.(X)) < tolerance(T)
+            else
+                @test_throws ArgumentError matmul!(dX, dB', dB, α, β)
+                @test Array(dX) == X
+            end
+        end
         close(dB); close(dC); close(dG); close(dChain)
     end
 end

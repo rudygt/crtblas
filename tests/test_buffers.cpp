@@ -2,7 +2,7 @@
 // Verifies lifecycle, bounds/error guards, bit-exact parity with host crtblas_dgemm/qgemm
 // across all 8 (layout x transA x transB) combinations with non-contiguous strides & canaries,
 // A == B aliasing, multi-step GPU-resident chains, alpha/beta edge cases, accuracy modes,
-// and interleaving host and device GEMM calls.
+// interleaving host and device GEMM calls, and the eigensolver's way out when GPU memory is tight.
 
 #include "crtblas.h"
 
@@ -14,6 +14,50 @@
 #include <limits>
 #include <random>
 #include <vector>
+
+// Fault injection for the eigensolver: device operation number `fail_at` fails, and a host GEMM does
+// not fit in GPU memory next to resident buffers if `tight` is set.
+namespace fault {
+int fail_at = -1, device_ops = 0, live = 0;
+bool tight = false;
+bool now() { return device_ops++ == fail_at; }
+
+crtblas_buf_t *alloc(crtblas_ctx_t *ctx, size_t bytes) {
+    crtblas_buf_t *buf = crtblas_buf_alloc(ctx, bytes);
+    live += buf != nullptr;
+    return buf;
+}
+void free(crtblas_ctx_t *ctx, crtblas_buf_t *buf) {
+    --live;
+    crtblas_buf_free(ctx, buf);
+}
+template <class... T> crtblas_status_t upload(T... args) {
+    return now() ? CRTBLAS_ERR_VULKAN : crtblas_buf_upload(args...);
+}
+template <class... T> crtblas_status_t download(T... args) {
+    return now() ? CRTBLAS_ERR_VULKAN : crtblas_buf_download(args...);
+}
+template <class... T> crtblas_status_t qgemm_dev(T... args) {
+    return now() ? CRTBLAS_ERR_VULKAN : crtblas_qgemm_dev(args...);
+}
+template <class... T> crtblas_status_t qgemm(T... args) {
+    return tight && live ? CRTBLAS_ERR_VULKAN : crtblas_qgemm(args...);
+}
+} // namespace fault
+
+#define crtblas_buf_alloc fault::alloc
+#define crtblas_buf_free fault::free
+#define crtblas_buf_upload fault::upload
+#define crtblas_buf_download fault::download
+#define crtblas_qgemm_dev fault::qgemm_dev
+#define crtblas_qgemm fault::qgemm
+#include "../examples/fp128_eigen.hpp"
+#undef crtblas_buf_alloc
+#undef crtblas_buf_free
+#undef crtblas_buf_upload
+#undef crtblas_buf_download
+#undef crtblas_qgemm_dev
+#undef crtblas_qgemm
 
 static void die(const char *msg, int line) {
     std::fprintf(stderr, "FAIL (line %d): %s\n", line, msg);
@@ -360,6 +404,78 @@ static void test_edge_and_accuracy_guards(crtblas_ctx_t *ctx) {
     std::printf("  PASS aliasing, alpha/beta, NaN & accuracy-mode guards\n");
 }
 
+// Cyclic Jacobi method with the contract of fp128_eigen::eigh_fp64, so that this test needs no LAPACK.
+static bool jacobi(int n, std::vector<double> &a, std::vector<double> &w) {
+    std::vector<double> v(a.size(), 0.0);
+    for (int i = 0; i < n; ++i) v[n * i + i] = 1.0;
+    for (int sweep = 0; sweep < 30; ++sweep) {
+        for (int p = 0; p < n; ++p) {
+            for (int q = p + 1; q < n; ++q) {
+                if (a[n * p + q] == 0.0) continue;
+                const double theta = (a[n * q + q] - a[n * p + p]) / (2.0 * a[n * p + q]);
+                const double t = std::copysign(1.0, theta) / (std::fabs(theta) + std::hypot(theta, 1.0));
+                const double c = 1.0 / std::hypot(t, 1.0), s = t * c;
+                auto rotate = [&](double &x, double &y) {
+                    const double x0 = x;
+                    x = c * x0 - s * y;
+                    y = s * x0 + c * y;
+                };
+                for (int k = 0; k < n; ++k) rotate(a[n * k + p], a[n * k + q]);
+                for (int k = 0; k < n; ++k) rotate(a[n * p + k], a[n * q + k]);
+                for (int k = 0; k < n; ++k) rotate(v[n * p + k], v[n * q + k]);
+            }
+        }
+    }
+    std::vector<int> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int i, int j) { return a[n * i + i] < a[n * j + j]; });
+    std::vector<double> sorted;
+    w.clear();
+    for (int i : order) {
+        w.push_back(a[n * i + i]);
+        sorted.insert(sorted.end(), v.begin() + n * i, v.begin() + n * (i + 1));
+    }
+    a = sorted;
+    return true;
+}
+
+static void test_eigensolver_falls_back_to_host(crtblas_ctx_t *ctx) {
+    // Eigenvalues 1 + k * 1e-20 form one group, large enough for its product to run on the GPU.
+    // A = H D H with a Householder reflection H.
+    const int n = 40;
+    std::vector<__float128> d(n), u(n), Hd(n * n), A(n * n, 0), w(n), Z(n * n);
+    __float128 uu = 0;
+    for (int i = 0; i < n; ++i) {
+        d[i] = 1 + i * 1e-20Q;
+        u[i] = 1 + i % 7;
+        uu += u[i] * u[i];
+    }
+    auto H = [&](int i, int j) { return (i == j) - 2 * u[i] * u[j] / uu; };
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            for (int k = 0; k < n; ++k) A[n * i + j] += H(i, k) * d[k] * H(k, j);
+            A[n * j + i] = A[n * i + j];
+        }
+    }
+    crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_FAST);
+    auto solve = [&](int fail_at, bool tight) {
+        fault::fail_at = fail_at;
+        fault::tight = tight;
+        fault::device_ops = 0;
+        CHECK(fp128_eigen::eigh(ctx, n, A.data(), w.data(), Z.data(), nullptr, false, jacobi) ==
+              fp128_eigen::Status::Ok);
+        CHECK(fault::live == 0);
+        for (int i = 0; i < n; ++i) CHECK(fp128_eigen::magnitude(w[i] - d[i]) < 1e-31Q);
+    };
+    solve(-1, false);
+    const int ops = fault::device_ops;
+    CHECK(ops > 20); // the resident path was used, for several steps
+    solve(-1, true);
+    CHECK(fault::device_ops > 1 && fault::device_ops < ops);
+    for (int i = 0; i < ops; ++i) solve(i, false);
+    std::printf("  PASS eigensolver falls back to the host path after each of %d device operations\n", ops);
+}
+
 int main(int argc, char **argv) {
     const char *dev = (argc > 1) ? argv[1] : nullptr;
     crtblas_ctx_t *ctx = crtblas_create(dev);
@@ -375,6 +491,7 @@ int main(int argc, char **argv) {
     test_dgemm_dev_layouts_and_strides(ctx);
     test_qgemm_dev_layouts_and_chain(ctx);
     test_edge_and_accuracy_guards(ctx);
+    test_eigensolver_falls_back_to_host(ctx);
 
     crtblas_destroy(ctx);
     std::printf("ALL GPU-RESIDENT BUFFER TESTS PASS!\n");

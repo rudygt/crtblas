@@ -87,8 +87,8 @@ use one shared default device.
 
 - **`matmul(a, b, *, out=None)`**: product of two 2-D arrays. When both inputs are `DeviceArray` instances on
   this device, the product runs entirely on the GPU without copying over PCIe (writing into `out` if
-  given) and returns a `DeviceArray`. Otherwise the result is a NumPy array (`FP128` if either input is,
-  otherwise `FP64`).
+  given) and returns a `DeviceArray`. If that raises `CrtblasError`, the contents of `out` are undefined.
+  Otherwise the result is a NumPy array (`FP128` if either input is, otherwise `FP64`).
 - **`upload(a)` / `empty(shape, dtype=np.float64)`**: allocate a 2-D matrix in GPU memory as a
   `DeviceArray`. Use `.T` for a zero-copy transpose view, `.upload(a)` to overwrite in place,
   `.to_numpy()` to copy back to the CPU, and `.close()` (or `with`) to free it early.
