@@ -8,7 +8,7 @@ Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are
 - **`FP64` faster than the GPU's own `FP64`:** up to 13× on an RTX 4070 Ti SUPER.
 - **Any vendor:** plain Vulkan 1.3, tested on NVIDIA and AMD. It uses NVIDIA's Tensor Cores when they are available.
 - **Reproducible:** the results are bit-identical on every GPU tested.
-- **Use it from Python or C/C++**, or let it speed up NumPy, SciPy and PySCF without changing them.
+- **Use it from Python, Julia or C/C++**, or let it speed up NumPy, SciPy and PySCF without changing them.
 
 ## Quick start (Python)
 
@@ -35,6 +35,23 @@ print(np.linalg.eigvalsh(a.astype(np.float64))[0])   # about -8.7e-18: even the 
 ```
 
 See the [Python guide](docs/python.md) for `FP128` arrays, accuracy modes and limits.
+
+## Julia
+
+```julia
+using Pkg
+Pkg.add(url = "https://github.com/rudygt/crtblas", subdir = "julia")
+Pkg.add("Quadmath")     # the Float128 type
+
+using CrtBLAS, Quadmath
+A = Float128[1 // (i + j - 1) for i in 1:16, j in 1:16]
+Device() do gpu
+    C = matmul(gpu, A, A)
+    values, vectors = eigh(gpu, A)
+end
+```
+
+It has the same prebuilt library and needs Julia 1.10 or later. See the [Julia guide](julia/README.md).
 
 ## Results
 
@@ -112,6 +129,7 @@ The GPU must support `shaderFloat64`, `shaderInt64` and hardware integer dot pro
 ## Documentation
 
 - [Python guide](docs/python.md)
+- [Julia guide](julia/README.md)
 - [Accelerating existing programs](docs/blas.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Accuracy and numerical contract](docs/accuracy.md)

@@ -1,0 +1,36 @@
+name = "CrtBLAS"
+uuid = "8a9a912b-01f9-4423-85b1-922c9a462dc7"
+version = "0.1.0"
+authors = ["crtblas contributors"]
+
+[deps]
+Artifacts = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Quadmath = "be4d8f0f-7fa4-5f49-b795-2f01399ab2dd"
+
+[weakdeps]
+MultiFloats = "bdf0d083-296b-4888-a5b6-7498122e68a5"
+
+[extensions]
+CrtBLASMultiFloatsExt = "MultiFloats"
+
+[compat]
+Aqua = "0.8"
+Artifacts = "1"
+Libdl = "1"
+LinearAlgebra = "1"
+MultiFloats = "3"
+Quadmath = "1"
+Random = "1"
+Test = "1"
+julia = "1.10"
+
+[extras]
+Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+MultiFloats = "bdf0d083-296b-4888-a5b6-7498122e68a5"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Aqua", "MultiFloats", "Random", "Test"]
