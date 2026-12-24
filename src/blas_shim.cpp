@@ -1,7 +1,8 @@
 // Drop-in BLAS / LD_PRELOAD interceptor for crtblas.
-// Intercepts both LP64 (dgemm_, cblas_dgemm) and ILP64 (dgemm_64_, cblas_dgemm64_)
-// calls, routing large dense DGEMMs to Vulkan Ozaki-II and transparently falling back
-// to the underlying CPU BLAS for small shapes, non-finite inputs, or safety-guard triggers.
+// Intercepts LP64 (dgemm_, cblas_dgemm) and ILP64 (dgemm_64_, cblas_dgemm64_) calls, with or
+// without the "scipy_" prefix used by the OpenBLAS builds inside NumPy and SciPy wheels.
+// Large dense DGEMMs go to Vulkan Ozaki-II; small shapes, non-finite inputs and safety-guard
+// triggers transparently fall back to the underlying CPU BLAS.
 
 #include "crtblas.h"
 
@@ -12,40 +13,35 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <errno.h>
 #include <link.h>
 #include <mutex>
 #include <pthread.h>
+#include <string>
+#include <vector>
 
 namespace {
 
+// Int is int for LP64 and int64_t for ILP64.
 // Fortran BLAS ABI (gfortran / OpenBLAS / Netlib) includes trailing hidden char lengths.
-using dgemm_lp64_fn = void (*)(const char *, const char *,
-                               const int *, const int *, const int *,
-                               const double *, const double *, const int *,
-                               const double *, const int *,
-                               const double *, double *, const int *,
-                               size_t, size_t);
+template <typename Int>
+using fortran_dgemm_fn = void (*)(const char *, const char *,
+                                  const Int *, const Int *, const Int *,
+                                  const double *, const double *, const Int *,
+                                  const double *, const Int *,
+                                  const double *, double *, const Int *,
+                                  size_t, size_t);
 
-using dgemm_ilp64_fn = void (*)(const char *, const char *,
-                                const int64_t *, const int64_t *, const int64_t *,
-                                const double *, const double *, const int64_t *,
-                                const double *, const int64_t *,
-                                const double *, double *, const int64_t *,
-                                size_t, size_t);
-
-using cblas_dgemm_lp64_fn = void (*)(int, int, int,
-                                     int, int, int,
-                                     double, const double *, int,
-                                     const double *, int,
-                                     double, double *, int);
-
-using cblas_dgemm_ilp64_fn = void (*)(int, int, int,
-                                      int64_t, int64_t, int64_t,
-                                      double, const double *, int64_t,
-                                      const double *, int64_t,
-                                      double, double *, int64_t);
+template <typename Int>
+using cblas_dgemm_fn = void (*)(int, int, int,
+                                Int, Int, Int,
+                                double, const double *, Int,
+                                const double *, Int,
+                                double, double *, Int);
 
 thread_local bool tl_in_fallback = false;
+
+std::atomic<bool> any_call_intercepted{false};
 
 struct FallbackScope {
     bool prev;
@@ -74,10 +70,6 @@ struct ShimState {
     void ensure_init_locked() {
         if (initialized) return;
         initialized = true;
-        if (forked_child) {
-            enabled = false;
-            return;
-        }
         if (const char *e = std::getenv("CRTBLAS_DISABLE")) {
             if (std::strcmp(e, "1") == 0) {
                 enabled = false;
@@ -108,7 +100,12 @@ struct ShimState {
             has_explicit_spread = true;
             max_spread = static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
         }
+    }
 
+    // Called only for a product that is large enough to offload: starting Vulkan takes time, and a
+    // process that has done it cannot offload in its forked children.
+    void ensure_ctx_locked() {
+        if (ctx || !enabled) return;
         ctx = crtblas_create(nullptr);
         if (!ctx) {
             enabled = false;
@@ -164,10 +161,10 @@ static void atfork_parent() {
 
 static void atfork_child() {
     auto &st = state();
-    // Never touch inherited parent Vulkan handles across fork(); disable offload in child.
     st.mu = PTHREAD_MUTEX_INITIALIZER;
+    if (!st.ctx) return;
+    // Never touch inherited parent Vulkan handles across fork(); disable offload in child.
     st.ctx = nullptr;
-    st.initialized = true;
     st.enabled = false;
     st.forked_child = true;
 }
@@ -177,6 +174,19 @@ static void register_atfork_once() {
     std::call_once(once, []() {
         pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
     });
+}
+
+static std::vector<std::string> loaded_libraries() {
+    std::vector<std::string> paths;
+    dl_iterate_phdr(
+        [](struct dl_phdr_info *info, size_t, void *data) -> int {
+            if (info->dlpi_name && info->dlpi_name[0] && !std::strstr(info->dlpi_name, "libcrtblas")) {
+                static_cast<std::vector<std::string> *>(data)->push_back(info->dlpi_name);
+            }
+            return 0;
+        },
+        &paths);
+    return paths;
 }
 
 static void *find_real_sym(const char *name, const void *self_addr) {
@@ -190,31 +200,18 @@ static void *find_real_sym(const char *name, const void *self_addr) {
                                  ? self_info.dli_fname
                                  : nullptr;
 
-    struct Search {
-        const char *sym;
-        const void *self_addr;
-        const char *self_fname;
-        void *found;
-    } ctx{name, self_addr, self_fname, nullptr};
-
-    dl_iterate_phdr(
-        [](struct dl_phdr_info *info, size_t, void *data) -> int {
-            auto *s = static_cast<Search *>(data);
-            if (!info->dlpi_name || info->dlpi_name[0] == '\0') return 0;
-            if (s->self_fname && std::strcmp(info->dlpi_name, s->self_fname) == 0) return 0;
-            if (std::strstr(info->dlpi_name, "libcrtblas") != nullptr) return 0;
-            void *h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD);
-            if (!h) return 0;
-            void *fn = dlsym(h, s->sym);
-            dlclose(h);
-            if (fn && fn != s->self_addr) {
-                s->found = fn;
-                return 1;
-            }
-            return 0;
-        },
-        &ctx);
-    return ctx.found;
+    // Collect the paths first: calling dlopen inside the callback can deadlock with another thread
+    // that is loading a library.
+    for (const std::string &path : loaded_libraries()) {
+        if (self_fname && path == self_fname) continue;
+        void *h = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+        if (!h) continue;
+        void *fn = dlsym(h, name);
+        // Keep the handle open, so that the library cannot be unloaded while its function is cached.
+        if (fn && fn != self_addr) return fn;
+        dlclose(h);
+    }
+    return nullptr;
 }
 
 template <typename Fn>
@@ -244,6 +241,7 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
                         const double *B, int64_t ldb,
                         double beta, double *C, int64_t ldc) {
     if (tl_in_fallback) return false;
+    any_call_intercepted.store(true, std::memory_order_relaxed);
     register_atfork_once();
 
     auto &st = state();
@@ -255,7 +253,7 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
 
     pthread_mutex_lock(&st.mu);
     st.ensure_init_locked();
-    if (!st.enabled || !st.ctx) {
+    if (!st.enabled) {
         pthread_mutex_unlock(&st.mu);
         return false;
     }
@@ -267,6 +265,12 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     double ai = (bytes > 0.0) ? (2.0 * ops / bytes) : 0.0;
     if (ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
         st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    st.ensure_ctx_locked();
+    if (!st.ctx) {
         pthread_mutex_unlock(&st.mu);
         return false;
     }
@@ -298,95 +302,102 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     return false;
 }
 
+template <typename Int>
+static void fortran_dgemm(std::atomic<void *> &cache, const char *name, const void *self_addr,
+                          const char *transa, const char *transb,
+                          const Int *m, const Int *n, const Int *k,
+                          const double *alpha, const double *a, const Int *lda,
+                          const double *b, const Int *ldb,
+                          const double *beta, double *c, const Int *ldc,
+                          size_t len_a, size_t len_b) {
+    crtblas_trans_t ta{}, tb{};
+    if (transa && transb && parse_trans_char(*transa, &ta) && parse_trans_char(*transb, &tb)) {
+        if (try_offload(CRTBLAS_COL_MAJOR, ta, tb, *m, *n, *k,
+                        *alpha, a, *lda, b, *ldb, *beta, c, *ldc)) {
+            return;
+        }
+    }
+    auto real_fn = resolve_cached_blas<fortran_dgemm_fn<Int>>(cache, name, self_addr);
+    FallbackScope guard;
+    real_fn(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);
+}
+
+template <typename Int>
+static void c_dgemm(std::atomic<void *> &cache, const char *name, const void *self_addr,
+                    int Order, int TransA, int TransB,
+                    Int M, Int N, Int K,
+                    double alpha, const double *A, Int lda,
+                    const double *B, Int ldb,
+                    double beta, double *C, Int ldc) {
+    if ((Order == 101 || Order == 102) &&
+        (TransA == 111 || TransA == 112 || TransA == 113) &&
+        (TransB == 111 || TransB == 112 || TransB == 113)) {
+        crtblas_layout_t lay = (Order == 101) ? CRTBLAS_ROW_MAJOR : CRTBLAS_COL_MAJOR;
+        crtblas_trans_t ta = (TransA == 111) ? CRTBLAS_NO_TRANS : CRTBLAS_TRANS;
+        crtblas_trans_t tb = (TransB == 111) ? CRTBLAS_NO_TRANS : CRTBLAS_TRANS;
+        if (try_offload(lay, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc)) {
+            return;
+        }
+    }
+    auto real_fn = resolve_cached_blas<cblas_dgemm_fn<Int>>(cache, name, self_addr);
+    FallbackScope guard;
+    real_fn(Order, TransA, TransB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+
+// Without this notice, a program whose BLAS uses other names would run entirely on the CPU with no
+// sign that the shim did nothing. Programs that load no BLAS, such as subprocesses, stay silent.
+struct UnusedNotice {
+    bool verbose;
+    UnusedNotice() {
+        const char *e = std::getenv("CRTBLAS_VERBOSE");
+        verbose = e && std::strcmp(e, "1") == 0;
+    }
+    ~UnusedNotice() {
+        if (!verbose || any_call_intercepted.load()) return;
+        for (const std::string &path : loaded_libraries()) {
+            const char *file = std::strrchr(path.c_str(), '/');
+            file = file ? file + 1 : path.c_str();
+            if (std::strstr(file, "blas") || std::strstr(file, "mkl")) {
+                std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM call was intercepted\n",
+                             program_invocation_short_name, file);
+                return;
+            }
+        }
+    }
+} unused_notice;
+
 } // namespace
+
+#define DEFINE_FORTRAN_DGEMM(name, Int)                                                            \
+    void name(const char *transa, const char *transb, const Int *m, const Int *n, const Int *k,    \
+              const double *alpha, const double *a, const Int *lda, const double *b,               \
+              const Int *ldb, const double *beta, double *c, const Int *ldc,                       \
+              size_t len_a, size_t len_b) {                                                        \
+        static std::atomic<void *> cache{nullptr};                                                 \
+        fortran_dgemm<Int>(cache, #name, reinterpret_cast<const void *>(&name), transa, transb,    \
+                           m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);            \
+    }
+
+#define DEFINE_CBLAS_DGEMM(name, Int)                                                              \
+    void name(int Order, int TransA, int TransB, Int M, Int N, Int K, double alpha,                \
+              const double *A, Int lda, const double *B, Int ldb, double beta, double *C, Int ldc) { \
+        static std::atomic<void *> cache{nullptr};                                                 \
+        c_dgemm<Int>(cache, #name, reinterpret_cast<const void *>(&name), Order, TransA, TransB,   \
+                     M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);                                \
+    }
 
 extern "C" {
 
-// --- Standard LP64 Fortran BLAS ---
-void dgemm_(const char *transa, const char *transb,
-            const int *m, const int *n, const int *k,
-            const double *alpha, const double *a, const int *lda,
-            const double *b, const int *ldb,
-            const double *beta, double *c, const int *ldc,
-            size_t len_a, size_t len_b) {
-    crtblas_trans_t ta{}, tb{};
-    if (transa && transb && parse_trans_char(*transa, &ta) && parse_trans_char(*transb, &tb)) {
-        if (try_offload(CRTBLAS_COL_MAJOR, ta, tb, *m, *n, *k,
-                        *alpha, a, *lda, b, *ldb, *beta, c, *ldc)) {
-            return;
-        }
-    }
-    static std::atomic<void *> cache{nullptr};
-    auto real_fn = resolve_cached_blas<dgemm_lp64_fn>(cache, "dgemm_", reinterpret_cast<const void *>(&dgemm_));
-    FallbackScope guard;
-    real_fn(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);
-}
+// Standard BLAS, and ILP64 OpenBLAS with the 64_ suffix (older NumPy wheels).
+DEFINE_FORTRAN_DGEMM(dgemm_, int)
+DEFINE_CBLAS_DGEMM(cblas_dgemm, int)
+DEFINE_FORTRAN_DGEMM(dgemm_64_, int64_t)
+DEFINE_CBLAS_DGEMM(cblas_dgemm64_, int64_t)
 
-// --- Standard LP64 CBLAS ---
-void cblas_dgemm(int Order, int TransA, int TransB,
-                 int M, int N, int K,
-                 double alpha, const double *A, int lda,
-                 const double *B, int ldb,
-                 double beta, double *C, int ldc) {
-    if ((Order == 101 || Order == 102) &&
-        (TransA == 111 || TransA == 112 || TransA == 113) &&
-        (TransB == 111 || TransB == 112 || TransB == 113)) {
-        crtblas_layout_t lay = (Order == 101) ? CRTBLAS_ROW_MAJOR : CRTBLAS_COL_MAJOR;
-        crtblas_trans_t ta = (TransA == 111) ? CRTBLAS_NO_TRANS : CRTBLAS_TRANS;
-        crtblas_trans_t tb = (TransB == 111) ? CRTBLAS_NO_TRANS : CRTBLAS_TRANS;
-        if (try_offload(lay, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc)) {
-            return;
-        }
-    }
-    static std::atomic<void *> cache{nullptr};
-    auto real_fn = resolve_cached_blas<cblas_dgemm_lp64_fn>(
-        cache, "cblas_dgemm", reinterpret_cast<const void *>(&cblas_dgemm));
-    FallbackScope guard;
-    real_fn(Order, TransA, TransB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-}
-
-// --- ILP64 Fortran BLAS (NumPy / OpenBLAS64) ---
-void dgemm_64_(const char *transa, const char *transb,
-               const int64_t *m, const int64_t *n, const int64_t *k,
-               const double *alpha, const double *a, const int64_t *lda,
-               const double *b, const int64_t *ldb,
-               const double *beta, double *c, const int64_t *ldc,
-               size_t len_a, size_t len_b) {
-    crtblas_trans_t ta{}, tb{};
-    if (transa && transb && parse_trans_char(*transa, &ta) && parse_trans_char(*transb, &tb)) {
-        if (try_offload(CRTBLAS_COL_MAJOR, ta, tb, *m, *n, *k,
-                        *alpha, a, *lda, b, *ldb, *beta, c, *ldc)) {
-            return;
-        }
-    }
-    static std::atomic<void *> cache{nullptr};
-    auto real_fn = resolve_cached_blas<dgemm_ilp64_fn>(
-        cache, "dgemm_64_", reinterpret_cast<const void *>(&dgemm_64_));
-    FallbackScope guard;
-    real_fn(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);
-}
-
-// --- ILP64 CBLAS (NumPy / OpenBLAS64) ---
-void cblas_dgemm64_(int Order, int TransA, int TransB,
-                    int64_t M, int64_t N, int64_t K,
-                    double alpha, const double *A, int64_t lda,
-                    const double *B, int64_t ldb,
-                    double beta, double *C, int64_t ldc) {
-    if ((Order == 101 || Order == 102) &&
-        (TransA == 111 || TransA == 112 || TransA == 113) &&
-        (TransB == 111 || TransB == 112 || TransB == 113)) {
-        crtblas_layout_t lay = (Order == 101) ? CRTBLAS_ROW_MAJOR : CRTBLAS_COL_MAJOR;
-        crtblas_trans_t ta = (TransA == 111) ? CRTBLAS_NO_TRANS : CRTBLAS_TRANS;
-        crtblas_trans_t tb = (TransB == 111) ? CRTBLAS_NO_TRANS : CRTBLAS_TRANS;
-        if (try_offload(lay, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc)) {
-            return;
-        }
-    }
-    static std::atomic<void *> cache{nullptr};
-    auto real_fn = resolve_cached_blas<cblas_dgemm_ilp64_fn>(
-        cache, "cblas_dgemm64_", reinterpret_cast<const void *>(&cblas_dgemm64_));
-    FallbackScope guard;
-    real_fn(Order, TransA, TransB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-}
+// The OpenBLAS builds bundled with newer NumPy and SciPy wheels.
+DEFINE_FORTRAN_DGEMM(scipy_dgemm_, int)
+DEFINE_CBLAS_DGEMM(scipy_cblas_dgemm, int)
+DEFINE_FORTRAN_DGEMM(scipy_dgemm_64_, int64_t)
+DEFINE_CBLAS_DGEMM(scipy_cblas_dgemm64_, int64_t)
 
 } // extern "C"

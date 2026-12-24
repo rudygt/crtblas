@@ -44,7 +44,7 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim check-fork check-eigen
+CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen
 
 # Only the FP128 eigensolver example needs LAPACK. Without it, `make check` skips check-eigen.
 LAPACK_LIBS ?= -llapack
@@ -85,6 +85,14 @@ build/test_edge_cases: tests/test_edge_cases.cpp build/libcrtblas.so
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
 
+# Not part of `all`: only used by check-shim-symbols.
+build/libfake_blas.so: tests/test_shim_symbols.cpp
+	@mkdir -p build
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -DFAKE_BLAS -shared -o $@ $<
+
+build/test_shim_symbols: tests/test_shim_symbols.cpp build/libfake_blas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ $< -Lbuild -Wl,-rpath,'$$ORIGIN' -lfake_blas
+
 # Not part of `all`: needs LAPACK.
 build/fp128_eigen: examples/fp128_eigen.cpp examples/fp128_eigen.hpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ examples/fp128_eigen.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas $(LAPACK_LIBS) -lquadmath
@@ -108,6 +116,12 @@ check-fp128: check-device
 
 check-accuracy: check-device
 	$(CHECK_ENV) python3 tests/accuracy_report.py "$(CHECK_DEVICE)"
+
+check-shim-symbols: check-device build/test_shim_symbols
+	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so ./build/test_shim_symbols
+	@notice() { CRTBLAS_VERBOSE=1 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so "$$@" 2>&1; }; \
+	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM call was intercepted" && \
+	test -z "$$(notice /bin/true)" || { echo "FAIL: wrong notice about unused shim"; exit 1; }
 
 # The shim falls back to CPU BLAS silently, so also require that calls were really offloaded.
 define run_shim
