@@ -285,18 +285,13 @@ static int test_subnormals_extremes_and_specials(crtblas_ctx_t *ctx) {
               M_alias[2] == 15.0 && M_alias[3] == 22.0, "aliasing A==B==C failed");
     }
 
-    // 4. Limit guards: K=131072 and M=N=8192 (4 GiB d_sums) must cleanly return CRTBLAS_ERR_FALLBACK
+    // 4. Limit guard: K=131072 must cleanly return CRTBLAS_ERR_FALLBACK
     {
         double dummy = 1.0;
         crtblas_status_t rc_k = crtblas_dgemm(
             ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
             1, 1, 131072, 1.0, &dummy, 131072, &dummy, 1, 0.0, &dummy, 1, nullptr);
         CHECK(rc_k == CRTBLAS_ERR_FALLBACK, "K=131072 should return FALLBACK, got %d", (int)rc_k);
-
-        crtblas_status_t rc_big = crtblas_dgemm(
-            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
-            8192, 8192, 64, 1.0, &dummy, 64, &dummy, 8192, 0.0, &dummy, 8192, nullptr);
-        CHECK(rc_big == CRTBLAS_ERR_FALLBACK, "8192x8192 (4GiB d_sums) should return FALLBACK, got %d", (int)rc_big);
     }
 
     // 5. Large-K boundary accuracy (K=2048 P=56, K=2049 P=55, K=8193 P=54)
@@ -439,7 +434,7 @@ static int test_subnormals_extremes_and_specials(crtblas_ctx_t *ctx) {
         }
     }
 
-    std::printf("  PASS subnormals (incl. single-step RNE), extremes, alpha/beta/NaN, aliasing, limit guards, large-K, accuracy modes, ACCURATE error check\n");
+    std::printf("  PASS subnormals (incl. single-step RNE), extremes, alpha/beta/NaN, aliasing, limit guard, large-K, accuracy modes, ACCURATE error check\n");
     return 0;
 }
 

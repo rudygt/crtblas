@@ -108,8 +108,11 @@ void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread);
  * Notes:
  *  - NaN/Inf in A, B, alpha, or beta always returns CRTBLAS_ERR_FALLBACK with host C untouched
  *    (even when max_spread == 0).
- *  - Shapes exceeding Vulkan buffer/dispatch limits or K > 131071 return CRTBLAS_ERR_FALLBACK
- *    with host C untouched so callers/shims can fall back to CPU BLAS cleanly.
+ *  - K > 131071 returns CRTBLAS_ERR_FALLBACK with host C untouched so callers/shims can fall back to
+ *    CPU BLAS cleanly.
+ *  - Products that exceed the GPU's buffer limits or memory are computed in blocks of rows and columns,
+ *    with the same bits as in one piece. If such a product returns an error, C is untouched if
+ *    beta != 0. With beta == 0, blocks that were already done may have been written to C.
  *  - When beta == 0.0, input C is never read (matching BLAS DGEMM NaN semantics).
  */
 crtblas_status_t crtblas_dgemm(
@@ -167,7 +170,8 @@ typedef struct {
  * (numerically stable regardless of real/imaginary scale ratio).
  * CRTBLAS_ACCURACY_STRICT instead uses 2 real products with inner dimension 2K, to round each part
  * only once. It therefore needs K <= 65535, and real and imaginary parts of similar size.
- * On CRTBLAS_ERR_FALLBACK, host C is untouched.
+ * Large products are computed in blocks, see crtblas_dgemm. Otherwise host C is untouched on
+ * CRTBLAS_ERR_FALLBACK.
  */
 crtblas_status_t crtblas_zgemm(
     crtblas_ctx_t *ctx,
@@ -198,7 +202,7 @@ typedef struct {
  *  - Delivers full 113-bit mantissa precision (~34 decimal digits) across the 15-bit exponent range
  *    (normals and subnormals down to 2^-16494) on GPUs with zero native FP128 hardware.
  *  - NaN/Inf in A, B, alpha, or beta returns CRTBLAS_ERR_FALLBACK with host C untouched.
- *  - Shapes exceeding Vulkan buffer/dispatch limits or K > 131071 return CRTBLAS_ERR_FALLBACK.
+ *  - K > 131071 returns CRTBLAS_ERR_FALLBACK. Large products are computed in blocks, see crtblas_dgemm.
  */
 crtblas_status_t crtblas_qgemm(
     crtblas_ctx_t *ctx,

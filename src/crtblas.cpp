@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fenv.h>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -324,6 +326,14 @@ struct crtblas_ctx {
     VkDescriptorSet ds_recon_f128 = VK_NULL_HANDLE;
     VkDescriptorSet ds_native = VK_NULL_HANDLE;
 
+    // Set by split_gemm while it computes one block of a large product
+    bool splitting = false;
+    uint32_t split_channels = 0;       // FP64 channels of every block, or 0
+    bool reuse_a = false, reuse_b = false; // the residues of A or B are still there from the previous block
+    uint32_t split_flags = 0;          // flags of the previous blocks
+    bool out_of_memory = false;        // the last call failed because it could not allocate its buffers
+    uint64_t device_heap_bytes = 0;    // largest device-local memory heap
+
     // Reusable buffers
     VkBuf d_A, d_B, d_C;
     VkBuf z_Ar, z_Ai, z_Br, z_Bi, z_Pr, z_Pi;
@@ -566,9 +576,20 @@ struct crtblas_ctx {
     // ACCURATE accepts a wide exponent spread if the result is still accurate. That check needs one
     // more channel. Without room for it, or with an explicit limit, only the spread counts.
     uint32_t fp64_channels(int64_t M, int64_t N, int64_t K) const {
+        if (split_channels != 0) return split_channels;
         bool check = accuracy == CRTBLAS_ACCURACY_ACCURATE && !has_explicit_spread &&
                      check_limits_n(M, N, K, true, kNumChecked, sizeof(double));
         return check ? kNumChecked : kNumModuli;
+    }
+
+    // Whether a host product fits in the GPU's buffer limits and, leaving some room, in its memory.
+    // `io_factor` is the size of all input and output buffers relative to one A, B and C of `elem_bytes`.
+    bool fits(int64_t M, int64_t N, int64_t K, uint32_t num_ch, uint64_t elem_bytes, double io_factor = 1.0) const {
+        if (!check_limits_n(M, N, K, true, num_ch, elem_bytes)) return false;
+        double m = static_cast<double>(M), n = static_cast<double>(N), k = static_cast<double>(K);
+        double bytes = io_factor * static_cast<double>(elem_bytes) * (m * k + n * k + m * n) +
+                       num_ch * (m * k + n * k + 4.0 * m * n);
+        return bytes <= 0.85 * static_cast<double>(device_heap_bytes);
     }
 
     uint64_t ts_delta(uint64_t end_v, uint64_t start_v) const {
@@ -606,10 +627,12 @@ struct crtblas_ctx {
     // Run `alloc`, and once more without the buffers cached by earlier calls if it fails: the memory
     // may be held by the planes of another routine, or by buffers sized for another shape.
     template <typename F> bool alloc_or_reclaim(F alloc) {
+        out_of_memory = false;
         if (alloc()) return true;
         release_cached_buffers();
         if (alloc()) return true;
         release_cached_buffers();
+        out_of_memory = true;
         return false;
     }
 
@@ -794,12 +817,12 @@ struct crtblas_ctx {
         SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, eff_spread, check};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.layout, 0, 1, &ds_split_a, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pca), &pca);
-        vkCmdDispatch(cb, M_pad, 1, 1);
+        if (!reuse_a) vkCmdDispatch(cb, M_pad, 1, 1);
 
         SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread, check};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.layout, 0, 1, &ds_split_b, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcb), &pcb);
-        vkCmdDispatch(cb, N_pad, 1, 1);
+        if (!reuse_b) vkCmdDispatch(cb, N_pad, 1, 1);
 
         mem_barrier(cb);
         if (do_ts) {
@@ -958,7 +981,19 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     vkGetPhysicalDeviceProperties2(ctx->phys, &props2);
 
     ctx->timestamp_period_ns = props2.properties.limits.timestampPeriod;
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    vkGetPhysicalDeviceMemoryProperties(ctx->phys, &mem_props);
+    for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
+        const VkMemoryHeap &heap = mem_props.memoryHeaps[i];
+        if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            ctx->device_heap_bytes = std::max<uint64_t>(ctx->device_heap_bytes, heap.size);
+        }
+    }
     ctx->max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange;
+    if (const char *mb = std::getenv("CRTBLAS_MAX_BUFFER_MB")) { // to test splitting with small products
+        const uint64_t bytes = std::strtoull(mb, nullptr, 10) << 20;
+        if (bytes != 0) ctx->max_storage_buffer_range = std::min(ctx->max_storage_buffer_range, bytes);
+    }
     ctx->max_mem_alloc_size = p11.maxMemoryAllocationSize ? p11.maxMemoryAllocationSize : ctx->max_storage_buffer_range;
     ctx->max_wg_count[0] = props2.properties.limits.maxComputeWorkGroupCount[0];
     ctx->max_wg_count[1] = props2.properties.limits.maxComputeWorkGroupCount[1];
@@ -1238,6 +1273,150 @@ static void unpack_contig_to_2d(const double *src, int64_t outer, int64_t inner,
     }
 }
 
+} // extern "C"
+
+// A host product as its caller passed it.
+template <typename T> struct HostGemm {
+    crtblas_layout_t layout;
+    bool ta, tb;
+    int64_t M, N, K;
+    const T *A;
+    int64_t lda;
+    const T *B;
+    int64_t ldb;
+    T *C;
+    int64_t ldc;
+    bool beta_zero;
+    crtblas_timing_t *timing;
+};
+
+// Whether the memory spans of two matrices, stored as `outer` rows of `inner` elements, overlap.
+template <typename T>
+static bool overlap(const T *x, int64_t x_outer, int64_t x_inner, int64_t ldx,
+                    const T *y, int64_t y_outer, int64_t y_inner, int64_t ldy) {
+    auto x0 = reinterpret_cast<uintptr_t>(x), y0 = reinterpret_cast<uintptr_t>(y);
+    auto x1 = reinterpret_cast<uintptr_t>(x + (x_outer - 1) * ldx + x_inner);
+    auto y1 = reinterpret_cast<uintptr_t>(y + (y_outer - 1) * ldy + y_inner);
+    return x0 < y1 && y0 < x1;
+}
+
+// Compute a product that does not fit on the GPU in blocks of its rows and columns. An element depends
+// only on its own row of op(A) and column of op(B), so it has the same bits as without splitting.
+// Splitting K would add rounding errors, so a product with too large K still falls back.
+//   fits(m, n)                    whether a block of this size can run
+//   block(A, B, C, ldc, m, n, t)  computes one block
+//   can_reuse                     the block function keeps the residues of A and B in between
+template <typename T, typename Fits, typename Block>
+static crtblas_status_t split_gemm(crtblas_ctx_t *ctx, const HostGemm<T> &g, bool can_reuse, Fits fits, Block block) {
+    constexpr int64_t kTile = 128; // the larger one of the two tile sizes, to not waste work on padding
+    const auto t_start = std::chrono::steady_clock::now();
+    const bool out_of_memory = ctx->out_of_memory; // the whole product did not
+    ctx->out_of_memory = false;
+    if (!fits(std::min(g.M, kTile), std::min(g.N, kTile))) return CRTBLAS_ERR_FALLBACK;
+
+    const bool row_major = g.layout == CRTBLAS_ROW_MAJOR;
+    const int64_t c_outer = row_major ? g.M : g.N, c_inner = row_major ? g.N : g.M;
+    // Blocks are written to C right away, unless a later block still needs the old values: as an input,
+    // or to leave C as it was if that block is refused. With beta = 0 there is nothing to preserve.
+    std::unique_ptr<T[]> result;
+    if (!g.beta_zero ||
+        overlap(g.C, c_outer, c_inner, g.ldc, g.A, row_major != g.ta ? g.M : g.K, row_major != g.ta ? g.K : g.M, g.lda) ||
+        overlap(g.C, c_outer, c_inner, g.ldc, g.B, row_major != g.tb ? g.K : g.N, row_major != g.tb ? g.N : g.K, g.ldb)) {
+        result.reset(new (std::nothrow) T[static_cast<size_t>(g.M) * static_cast<size_t>(g.N)]);
+        if (!result) return CRTBLAS_ERR_FALLBACK;
+    }
+    T *out = result ? result.get() : g.C;
+    const int64_t ldo = result ? c_inner : g.ldc;
+
+    int64_t rows = 1, cols = 1, m = g.M, n = g.N; // number of blocks, and size of the largest one
+    auto part = [](int64_t total, int64_t parts) {
+        return std::min(total, ((total + parts - 1) / parts + kTile - 1) / kTile * kTile);
+    };
+    auto shrink = [&]() -> bool {
+        if (m <= kTile && n <= kTile) return false;
+        const bool only_rows = n <= kTile || !fits(m, std::min(n, kTile));
+        const bool only_cols = m <= kTile || !fits(std::min(m, kTile), n);
+        int64_t &parts = (only_rows && m > kTile) || (!only_cols && m >= n) ? rows : cols;
+        const int64_t old_m = m, old_n = n;
+        while (m == old_m && n == old_n) {
+            ++parts;
+            m = part(g.M, rows);
+            n = part(g.N, cols);
+        }
+        return true;
+    };
+    auto halve = [&]() -> bool {
+        const int64_t old_size = m * n;
+        bool ok = shrink();
+        while (ok && 2 * m * n > old_size) ok = shrink();
+        return ok;
+    };
+    auto run_blocks = [&](crtblas_timing_t &sum) -> crtblas_status_t {
+        sum = {};
+        ctx->split_flags = 0;
+        rows = (g.M + m - 1) / m;
+        cols = (g.N + n - 1) / n;
+        // Keep the operand in GPU memory for which that saves more
+        const bool keep_a = g.M * g.K + rows * g.N * g.K <= cols * g.M * g.K + g.N * g.K;
+        for (int64_t i = 0; i < rows * cols; ++i) {
+            const int64_t row = keep_a ? i / cols : i % rows, col = keep_a ? i % cols : i / rows;
+            const int64_t m0 = row * m, n0 = col * n;
+            const int64_t bm = std::min(m, g.M - m0), bn = std::min(n, g.N - n0);
+            const T *a = g.A + (row_major != g.ta ? m0 * g.lda : m0);
+            const T *b = g.B + (row_major != g.tb ? n0 : n0 * g.ldb);
+            const int64_t offset_outer = row_major ? m0 : n0, offset_inner = row_major ? n0 : m0;
+            T *c = out + offset_outer * ldo + offset_inner;
+            if (result && !g.beta_zero) {
+                for (int64_t o = 0; o < (row_major ? bm : bn); ++o) {
+                    std::memcpy(c + o * ldo, g.C + (offset_outer + o) * g.ldc + offset_inner,
+                                static_cast<size_t>(row_major ? bn : bm) * sizeof(T));
+                }
+            }
+            ctx->reuse_a = can_reuse && keep_a && col > 0;
+            ctx->reuse_b = can_reuse && !keep_a && row > 0;
+            crtblas_timing_t t{};
+            const crtblas_status_t rc = block(a, b, c, ldo, bm, bn, &t);
+            sum.split_ms += t.split_ms;
+            sum.gemm_ms += t.gemm_ms;
+            sum.reconstruct_ms += t.reconstruct_ms;
+            sum.total_gpu_ms += t.total_gpu_ms;
+            sum.flags |= t.flags;
+            sum.max_spread = std::max(sum.max_spread, t.max_spread);
+            ctx->split_flags = sum.flags;
+            if (rc != CRTBLAS_OK) return rc;
+        }
+        return CRTBLAS_OK;
+    };
+
+    crtblas_timing_t sum{};
+    crtblas_status_t rc = CRTBLAS_ERR_VULKAN;
+    ctx->splitting = true;
+    bool can_run = !out_of_memory || halve();
+    while (can_run && !fits(m, n)) can_run = shrink();
+    while (can_run) {
+        rc = run_blocks(sum);
+        // Other programs and GPU buffers also use memory, so a block may still be too large
+        if (rc != CRTBLAS_ERR_VULKAN || !ctx->out_of_memory) break;
+        can_run = halve();
+    }
+    ctx->splitting = ctx->reuse_a = ctx->reuse_b = false;
+    ctx->split_channels = ctx->split_flags = 0;
+
+    if (rc == CRTBLAS_OK && result) {
+        for (int64_t o = 0; o < c_outer; ++o) {
+            std::memcpy(g.C + o * g.ldc, out + o * ldo, static_cast<size_t>(c_inner) * sizeof(T));
+        }
+    }
+    if (g.timing) {
+        *g.timing = sum;
+        g.timing->total_wall_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    }
+    return rc;
+}
+
+extern "C" {
+
 crtblas_status_t crtblas_dgemm(
     crtblas_ctx_t *ctx,
     crtblas_layout_t layout,
@@ -1302,8 +1481,27 @@ crtblas_status_t crtblas_dgemm(
         return CRTBLAS_OK;
     }
 
-    if (!ctx->check_limits(M, N, K, true)) {
-        return CRTBLAS_ERR_FALLBACK;
+    auto split = [&]() -> crtblas_status_t {
+        // Prefer blocks with room for the check of the ACCURATE mode
+        const bool check = ctx->accuracy == CRTBLAS_ACCURACY_ACCURATE && !ctx->has_explicit_spread &&
+                           ctx->fits(std::min<int64_t>(M, 128), std::min<int64_t>(N, 128), K, kNumChecked, sizeof(double));
+        const uint32_t channels = check ? kNumChecked : kNumModuli;
+        ctx->split_channels = channels;
+        const HostGemm<double> g{layout, ta, tb, M, N, K, A, lda, B, ldb, C, ldc, beta == 0.0, timing_out};
+        const crtblas_status_t rc = split_gemm(
+            ctx, g, true, [&](int64_t m, int64_t n) { return ctx->fits(m, n, K, channels, sizeof(double)); },
+            [&](const double *a, const double *b, double *c, int64_t c_ld, int64_t m, int64_t n, crtblas_timing_t *t) {
+                return crtblas_dgemm(ctx, layout, transa, transb, m, n, K, alpha, a, lda, b, ldb, beta, c, c_ld, t);
+            });
+        ctx->split_channels = 0;
+        return rc;
+    };
+    if (ctx->splitting) {
+        if (!ctx->check_limits(M, N, K, true)) return CRTBLAS_ERR_FALLBACK;
+    } else {
+        ctx->out_of_memory = false;
+        const bool want_check = ctx->accuracy == CRTBLAS_ACCURACY_ACCURATE && !ctx->has_explicit_spread;
+        if (!ctx->fits(M, N, K, want_check ? kNumChecked : kNumModuli, sizeof(double))) return split();
     }
 
     // Strides inside packed contiguous buffers for op(A)[m, k], op(B)[k, n], C[m, n]:
@@ -1330,13 +1528,13 @@ crtblas_status_t crtblas_dgemm(
             return ctx->allocate_workspace(uM, uN, uK, true) &&
                    ctx->ensure_staging(up_total, down_total);
         })) {
-        return CRTBLAS_ERR_VULKAN;
+        return ctx->splitting ? CRTBLAS_ERR_VULKAN : split();
     }
 
     // Copy A, B (and C if beta != 0) into staging upload buffer
     auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
-    pack_2d_to_contig(A, a_outer, a_inner, lda, reinterpret_cast<double *>(up_ptr));
-    pack_2d_to_contig(B, b_outer, b_inner, ldb, reinterpret_cast<double *>(up_ptr + szA));
+    if (!ctx->reuse_a) pack_2d_to_contig(A, a_outer, a_inner, lda, reinterpret_cast<double *>(up_ptr));
+    if (!ctx->reuse_b) pack_2d_to_contig(B, b_outer, b_inner, ldb, reinterpret_cast<double *>(up_ptr + szA));
     if (beta != 0.0) {
         pack_2d_to_contig(C, c_outer, c_inner, ldc, reinterpret_cast<double *>(up_ptr + szA + szB));
     }
@@ -1349,8 +1547,8 @@ crtblas_status_t crtblas_dgemm(
 
     VkBufferCopy cA{0, 0, szA};
     VkBufferCopy cB{szA, 0, szB};
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_A.buffer, 1, &cA);
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
+    if (!ctx->reuse_a) vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_A.buffer, 1, &cA);
+    if (!ctx->reuse_b) vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
     if (beta != 0.0) {
         VkBufferCopy cC{szA + szB, 0, szC};
         vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_C.buffer, 1, &cC);
@@ -1371,6 +1569,7 @@ crtblas_status_t crtblas_dgemm(
     auto *down_ptr = static_cast<uint8_t *>(ctx->h_stage_down.mapped);
     uint32_t flags[4] = {};
     std::memcpy(flags, down_ptr + szC, 16);
+    flags[0] |= ctx->split_flags; // A or B may have been split with an earlier block
 
     if (timing_out) {
         ctx->read_timestamps(timing_out);
@@ -1405,9 +1604,12 @@ crtblas_status_t crtblas_dgemm_debug_sums(
     double *C_out,
     crtblas_timing_t *timing_out)
 {
+    if (!ctx) return CRTBLAS_ERR_INVALID_ARG;
+    ctx->splitting = true; // never split: the sums of all elements must be in one buffer
     crtblas_status_t st = crtblas_dgemm(
         ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
         M, N, K, 1.0, A, K, B, N, 0.0, C_out, N, timing_out);
+    ctx->splitting = false;
     if (st != CRTBLAS_OK || !raw_sums_out) return st;
 
     VkDeviceSize szSums = static_cast<VkDeviceSize>(kNumModuli) * M * sums_row_stride(static_cast<uint32_t>(N)) * sizeof(int32_t);
@@ -1634,8 +1836,21 @@ crtblas_status_t crtblas_qgemm(
         return CRTBLAS_OK;
     }
 
-    if (!ctx->check_limits_n(M, N, K, true, kNumModuliF128, sizeof(crtblas_f128_t))) {
-        return CRTBLAS_ERR_FALLBACK;
+    auto split = [&]() -> crtblas_status_t {
+        const HostGemm<crtblas_f128_t> g{layout, ta, tb, M, N, K, A, lda, B, ldb, C, ldc, f128_is_zero(beta), timing_out};
+        return split_gemm(
+            ctx, g, false,
+            [&](int64_t m, int64_t n) { return ctx->fits(m, n, K, kNumModuliF128, sizeof(crtblas_f128_t)); },
+            [&](const crtblas_f128_t *a, const crtblas_f128_t *b, crtblas_f128_t *c, int64_t c_ld, int64_t m, int64_t n,
+                crtblas_timing_t *t) {
+                return crtblas_qgemm(ctx, layout, transa, transb, m, n, K, alpha, a, lda, b, ldb, beta, c, c_ld, t);
+            });
+    };
+    if (ctx->splitting) {
+        if (!ctx->check_limits_n(M, N, K, true, kNumModuliF128, sizeof(crtblas_f128_t))) return CRTBLAS_ERR_FALLBACK;
+    } else {
+        ctx->out_of_memory = false;
+        if (!ctx->fits(M, N, K, kNumModuliF128, sizeof(crtblas_f128_t))) return split();
     }
 
     uint32_t a_sr = (row_major != ta) ? static_cast<uint32_t>(K) : 1u;
@@ -1658,7 +1873,7 @@ crtblas_status_t crtblas_qgemm(
             return ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t)) &&
                    ctx->ensure_staging(szA + szB, szC + 16);
         })) {
-        return CRTBLAS_ERR_VULKAN;
+        return ctx->splitting ? CRTBLAS_ERR_VULKAN : split();
     }
 
     auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
@@ -1745,9 +1960,12 @@ crtblas_status_t crtblas_qgemm_debug_sums(
 {
     crtblas_f128_t one{0ull, 0x3FFF000000000000ull};
     crtblas_f128_t zero{0ull, 0ull};
+    if (!ctx) return CRTBLAS_ERR_INVALID_ARG;
+    ctx->splitting = true; // see crtblas_dgemm_debug_sums
     crtblas_status_t st = crtblas_qgemm(
         ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
         M, N, K, one, A, K, B, N, zero, C_out, N, timing_out);
+    ctx->splitting = false;
     if (st != CRTBLAS_OK || !raw_sums_out) return st;
 
     VkDeviceSize szSums = static_cast<VkDeviceSize>(kNumModuliF128) * M * sums_row_stride(static_cast<uint32_t>(N)) * sizeof(int32_t);
@@ -2389,13 +2607,35 @@ crtblas_status_t crtblas_zgemm(
     // STRICT rounds each part of the result once, so it takes each part from one real product with
     // twice the inner dimension instead of adding two rounded products.
     bool strict = (ctx->accuracy == CRTBLAS_ACCURACY_STRICT);
-    if (!ctx->check_limits(M, N, K, true) || (strict && !ctx->check_limits(M, N, 2 * K, true))) {
-        return CRTBLAS_ERR_FALLBACK;
+    const int64_t real_K = strict ? 2 * K : K; // inner dimension of the real products
+    const bool want_check = ctx->accuracy == CRTBLAS_ACCURACY_ACCURATE && !ctx->has_explicit_spread;
+    auto split = [&]() -> crtblas_status_t {
+        const bool check = want_check && ctx->fits(std::min<int64_t>(M, 128), std::min<int64_t>(N, 128), K, kNumChecked,
+                                                   sizeof(double), 2.0);
+        const uint32_t channels = check ? kNumChecked : kNumModuli;
+        ctx->split_channels = channels;
+        const HostGemm<crtblas_c128_t> g{layout, ta, tb, M, N, K, A, lda, B, ldb, C, ldc,
+                                         beta.re == 0.0 && beta.im == 0.0, timing_out};
+        const crtblas_status_t rc = split_gemm(
+            ctx, g, false,
+            [&](int64_t m, int64_t n) { return ctx->fits(m, n, real_K, channels, sizeof(double), 2.0); },
+            [&](const crtblas_c128_t *a, const crtblas_c128_t *b, crtblas_c128_t *c, int64_t c_ld, int64_t m, int64_t n,
+                crtblas_timing_t *t) {
+                return crtblas_zgemm(ctx, layout, transa, transb, m, n, K, alpha, a, lda, b, ldb, beta, c, c_ld, t);
+            });
+        ctx->split_channels = 0;
+        return rc;
+    };
+    if (ctx->splitting) {
+        if (!ctx->check_limits(M, N, real_K, true)) return CRTBLAS_ERR_FALLBACK;
+    } else {
+        ctx->out_of_memory = false;
+        if (!ctx->fits(M, N, real_K, want_check ? kNumChecked : kNumModuli, sizeof(double), 2.0)) return split();
     }
 
     uint32_t uM = static_cast<uint32_t>(M);
     uint32_t uN = static_cast<uint32_t>(N);
-    uint32_t uK = static_cast<uint32_t>(strict ? 2 * K : K); // inner dimension of the real products
+    uint32_t uK = static_cast<uint32_t>(real_K);
     int32_t P = choose_scale_bits(uK);
 
     // Sizes of one real or imaginary plane. In STRICT mode z_Ar and z_Br hold two planes each.
@@ -2419,7 +2659,7 @@ crtblas_status_t crtblas_zgemm(
     VkDeviceSize up_total = 2 * szA + 2 * szB;
     VkDeviceSize down_total = 2 * szC + 16;
     if (!ctx->alloc_or_reclaim([&] { return alloc_z() && ctx->ensure_staging(up_total, down_total); })) {
-        return CRTBLAS_ERR_VULKAN;
+        return ctx->splitting ? CRTBLAS_ERR_VULKAN : split();
     }
 
     auto *up_A = static_cast<double *>(ctx->h_stage_up.mapped);
