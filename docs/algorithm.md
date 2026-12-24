@@ -1,0 +1,21 @@
+# How it works
+
+Consumer GPUs are slow at FP64 and have no FP128 hardware, but they are very fast at multiplying small integers. `crtblas` uses Ozaki Scheme II: it scales the inputs to large integers, splits those into remainders modulo many small coprime numbers ("channels", 16 for FP64 and 34 for FP128), multiplies the INT8 matrices of each channel exactly with INT32 accumulation, and puts the results back together with the Chinese Remainder Theorem (CRT).
+
+- **Two automatic compute paths (shared by both FP64 and FP128):**
+  1. **Tensor Core fast path (`VK_NV_cooperative_matrix`, `16×16×32` `SINT8 → SINT32`):** Vectorized `uvec4` loads + fully unrolled scalar cooperative accumulators (`BM=128, BN=128, BK=64`) launching all 16 or 34 channels in a single dispatch.
+  2. **Universal DP4A path (Vulkan 1.3 core `OpSDot` / `OpUDot`, `PackedVectorFormat4x8Bit`):** Runs on GPUs without Tensor Cores (e.g., Pascal GTX 1080 `IDP.4A`, AMD RDNA2 `v_dot4_i32_i8`).
+- **Bit-reproducible CRT pipeline across vendors:** Pure integer bit-level scaling (FTZ-safe, no `ldexp` overflow), exact multi-limb CRT reconstruction (`7×19-bit` for FP64, `6×44-bit` for FP128), and single-step IEEE-754 round-to-nearest-even produce **0 bit differences** relative to the quantized CRT model across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and the Python CPU reference.
+
+## Moduli and reconstruction
+
+- **FP64 (16 channels):** 16 pairwise coprime moduli $\le 256$ (`256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191`, $M > 2^{125.19}$), 2× `OpUDot` per element for 56-bit splitting, `7×19-bit` signed limb CRT reconstruction.
+- **FP128 (34 channels):** 34 pairwise coprime moduli $\le 256$ (`256, 253, 251, 249, 247, 241, 239, 235, 233, 229, 227, 223, 217, 211, 199, 197, 193, 191, 181, 179, 173, 167, 163, 157, 151, 149, 139, 137, 131, 127, 113, 109, 107, 103`, $M \approx 2^{254.95} < 2^{255}$), 4× `OpUDot` per element for 120-bit (15-byte) splitting, `6×44-bit` signed `int64` limb CRT reconstruction into 256-bit unsigned magnitude, and single-step exact IEEE-754 `binary128` RNE.
+- Both precisions share the exact same `gemm_coopmat.comp` / `gemm_dp4a.comp` INT8 matrix multiplication kernels (`Z = 16` or `Z = 34`).
+
+## References
+
+- K. Ozaki, Y. Uchino, and T. Imamura, *"Ozaki Scheme II: A GEMM-oriented emulation of floating-point matrix multiplication using an integer modular technique"*, [arXiv:2504.08009](https://arxiv.org/abs/2504.08009).
+- P. Mazumder, A. Calotoiu, and T. Hoefler, *"FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have"*, arXiv:2609.37693.
+- T. Ogita and K. Aishima, *"Iterative refinement for symmetric eigenvalue decomposition"*, Japan J. Indust. Appl. Math. 35 (2018), [doi:10.1007/s13160-018-0310-3](https://doi.org/10.1007/s13160-018-0310-3), and *"II: clustered eigenvalues"*, 36 (2019), [doi:10.1007/s13160-019-00348-4](https://doi.org/10.1007/s13160-019-00348-4).
+- J. Zinn-Justin and U. D. Jentschura, *"Multi-instantons and exact results II"*, [arXiv:quant-ph/0501137](https://arxiv.org/abs/quant-ph/0501137) (tunnel splitting, eq. 8.13a).

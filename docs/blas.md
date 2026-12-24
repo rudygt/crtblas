@@ -1,0 +1,57 @@
+# Accelerating existing programs
+
+`crtblas` can take over the FP64 matrix products (`DGEMM`) of programs such as NumPy, SciPy and PySCF without changing them. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS. There are two ways to do this, and both need the libraries from [building the project](development.md).
+
+## `LD_PRELOAD` shim
+
+```bash
+LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
+  CRTBLAS_DEVICE=4070 \
+  CRTBLAS_VERBOSE=1 \
+  python3 tests/test_numpy_shim.py
+```
+
+Tested with NumPy 1.19 to 2.5 and SciPy 1.5 to 1.18. NumPy computes `A @ A.T` and `A.T @ A` with `DSYRK` instead of `DGEMM`, so those products stay on the CPU. The names without a `64_` suffix are assumed to take 32-bit integers, so a BLAS that uses them with 64-bit integers (such as MKL's ILP64 interface) is not supported.
+
+The shim intercepts `dgemm_` and `cblas_dgemm` (32-bit integers), `dgemm_64_` and `cblas_dgemm64_` (64-bit integers), and the `scipy_`-prefixed versions of all four, which newer NumPy and SciPy wheels use. It is safe to use in programs that call `fork()`.
+
+## FlexiBLAS hook plugin
+
+Install `build/libflexiblas_hook_crtblas.so` and `build/libcrtblas.so` into your FlexiBLAS hook directory (e.g. `/usr/lib64/flexiblas/` or `$(flexiblas-config --libdir)/flexiblas/`), then enable with an environment variable or `~/.flexiblasrc`:
+
+```bash
+FLEXIBLAS_HOOK=CRTBLAS CRTBLAS_DEVICE=4070 CRTBLAS_VERBOSE=1 ./your_flexiblas_app
+```
+
+Or configure persistently in `~/.flexiblasrc`:
+
+```ini
+hooks_enabled = CRTBLAS
+
+[HOOK-CRTBLAS]
+device = 4070
+accuracy = accurate
+min_ops = 134217728
+min_ai = 32
+verbose = 1
+```
+
+*(For ILP64 `libflexiblas64`, use `libflexiblas_hook_crtblas64.so`, `FLEXIBLAS64_HOOK=CRTBLAS64`, and `~/.flexiblas64rc` with a `[HOOK-CRTBLAS64]` section.)*
+
+To run from the build tree without installing, set `FLEXIBLAS_LIBRARY_PATH=$PWD/build` (`FLEXIBLAS64_LIBRARY_PATH` for ILP64).
+
+The plugins use the FlexiBLAS 3.x hook interface and pass declined calls on to the next hook or backend. They are tested against FlexiBLAS 3.6.0 with Fortran `dgemm_`, CBLAS `cblas_dgemm` and hook chaining, and need no FlexiBLAS headers to build.
+
+## Environment variables
+
+These apply to both the shim and the hook plugin. `CRTBLAS_DEVICE`, `CRTBLAS_NO_COOPMAT` and `CRTBLAS_ALLOW_SOFT_DP4A` also apply to programs that use the C or Python API.
+
+- `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
+- `CRTBLAS_MIN_OPS` — Minimum $M \cdot N \cdot K$ to offload to GPU (default: `134217728` $\approx 512^3$). Smaller calls pass through to CPU BLAS.
+- `CRTBLAS_MIN_AI` — Minimum arithmetic intensity $\frac{2MNK}{8(MK + KN + MN)}$ in FLOPs/byte to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
+- `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; adaptive spread guard derived from $P(K)$)*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
+- `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
+- `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
+- `CRTBLAS_ALLOW_SOFT_DP4A=1` — Testing only: accept devices without hardware-accelerated DP4A, such as `llvmpipe`.
+- `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`, or a notice if the program loaded a BLAS library but no `DGEMM` call was intercepted.
+- `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.
