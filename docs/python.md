@@ -100,7 +100,7 @@ use one shared default device.
   Leaving the `with` block does this.
 
 `accuracy="fast"` is accurate relative to the largest entries of each row of `a` and column of `b`.
-`"accurate"` raises an error if those entries differ so much in size that small ones would lose many
+`"accurate"` raises an error if those entries differ so much in size that a result could lose many
 digits. `"strict"` raises one if any input digit would be lost.
 
 ## Errors and limits

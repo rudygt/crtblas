@@ -9,6 +9,7 @@
 //  - neither leaves floating-point exception flags set, which NumPy would report as a warning
 // It also checks that a process that made only small calls can still offload after a fork, and with
 // floating-point traps enabled. With --no-calls it does nothing, to test the shim's notice at exit.
+// With --refused it makes 20 large calls that "accurate" must refuse, to test how the shim reacts.
 //
 // With --hook <plugin>, or --hook64 for 64-bit integers, it makes the same checks for hook_dgemm and
 // hook_zgemm of a FlexiBLAS plugin. The library then stands in for the FlexiBLAS backend.
@@ -282,11 +283,24 @@ static void test_fork() {
     failures += !ok;
 }
 
+// c[0][0] adds only products of a large and a tiny entry, so these must run on the CPU.
+static void make_refused_calls() {
+    const int n = 64;
+    std::vector<double> a(n * n, 1.0), b(n * n, 1.0), c(n * n);
+    for (int k = 0; k < n; ++k) (k % 2 ? a[k * n] : b[k]) = 1.1e-20;
+    for (int i = 0; i < 20; ++i) {
+        cblas_dgemm(102, 111, 111, n, n, n, 1.0, a.data(), n, b.data(), n, 0.0, c.data(), n);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && std::strcmp(argv[1], "--hook") == 0) {
         test_plugin<int>(argv[2]);
     } else if (argc == 3 && std::strcmp(argv[1], "--hook64") == 0) {
         test_plugin<int64_t>(argv[2]);
+    } else if (argc == 2 && std::strcmp(argv[1], "--refused") == 0) {
+        make_refused_calls();
+        return 0;
     } else if (argc > 1) {
         return 0;
     } else {

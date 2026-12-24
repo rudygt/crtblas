@@ -110,6 +110,8 @@ Relative Frobenius error against a double-double (~32-digit) reference product:
 On **Ovalene** (12.78 TFLOPs of DF-MP2 contractions) on the RTX 4070 Ti SUPER, projected GPU-resident compute time drops from **22.40 s** (cuBLAS 13.11 native FP64) / **23.52 s** (16-thread AVX-512 CPU) to **2.34 s** (**9.56× faster than cuBLAS native**; cuBLAS's 55-bit emulation projects to 2.73 s), with **4× lower Frobenius error than native FP64** (`1.83e-16` vs. `7.63e-16`) because Ozaki-II accumulates all $K=2652$ products with exact integer arithmetic before a single final IEEE-754 rounding.
 
 > **Practical accuracy note for Quantum Chemistry:** Symmetry-forbidden and long-range orbital elements in real quantum chemistry tensors are typically numerical noise at $10^{-18}\text{–}10^{-29}$ alongside $O(1)$ amplitudes (`spread = 62–95`). In `CRTBLAS_ACCURACY=accurate`, the adaptive exponent-spread guard detects those tiny entries and falls back (`1,644 / 1,644` calls on `naphthalene_qz`). Because PySCF itself screens integrals at $10^{-12}$ and physical amplitudes are well-conditioned, `CRTBLAS_ACCURACY=fast` (which retains NaN/Inf guards while letting sub-$2^{-56}$ noise quantize to zero) reproduces all DF-RHF, DF-MP2, CCSD, and CCSD(T) energies to **$2 \times 10^{-13}\text{–}2 \times 10^{-12}\text{ Ha}$** (~$10^9\times$ tighter than chemical accuracy).
+>
+> These refusals were counted with crtblas 0.1.0. Since then, `accurate` checks the result instead of only the inputs (see [Accuracy](accuracy.md)). It still refuses DF-MP2 products of naphthalene, but accepts the ones of a crystal RPA calculation.
 
 ## 5. `FP128` Symmetric Eigensolver (Example)
 

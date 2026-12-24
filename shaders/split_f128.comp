@@ -147,7 +147,7 @@ void main() {
             uint spread = uint(s_max_exp[0] - s_min_exp[0]);
             atomicMax(flags[1], spread);
             if (pc.max_spread != 0u && spread > pc.max_spread) {
-                atomicOr(flags[0], 2u);
+                atomicOr(flags[0], 10u); // the result is not checked in FP128
             }
         }
     }

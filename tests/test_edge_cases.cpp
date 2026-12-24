@@ -1,5 +1,6 @@
 #include "crtblas.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -377,7 +378,68 @@ static int test_subnormals_extremes_and_specials(crtblas_ctx_t *ctx) {
         crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_FAST);
     }
 
-    std::printf("  PASS subnormals (incl. single-step RNE), extremes, alpha/beta/NaN, aliasing, limit guards, large-K, accuracy modes\n");
+    // 7. ACCURATE accepts tiny entries that do not matter, and refuses them if they do
+    {
+        std::mt19937_64 rng(7);
+        std::uniform_real_distribution<double> mantissa(1.0, 2.0);
+        const int64_t M = 5, N = 6;
+        for (int64_t K : {40LL, 3000LL, 70000LL}) { // P = 56, 55, 53
+            std::vector<double> A(static_cast<size_t>(M * K)), B(static_cast<size_t>(K * N));
+            for (size_t i = 0; i < A.size(); ++i) {
+                A[i] = (rng() % 2 ? 1 : -1) * mantissa(rng) * (i % 3 ? 1.0 : 0x1p-45);
+            }
+            for (double &x : B) x = (rng() % 2 ? 1 : -1) * mantissa(rng);
+            auto run = [&](double *C, crtblas_timing_t *t) {
+                std::fill(C, C + M * N, 42.0);
+                return crtblas_dgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS, M, N, K,
+                                     1.0, A.data(), K, B.data(), N, 0.0, C, N, t);
+            };
+            // The largest error of an element, relative to its sum |a||b|
+            auto worst_error = [&](const double *C) {
+                long double worst = 0.0L;
+                for (int64_t i = 0; i < M; ++i) {
+                    for (int64_t j = 0; j < N; ++j) {
+                        long double sum = 0.0L, terms = 0.0L;
+                        for (int64_t k = 0; k < K; ++k) {
+                            long double x = static_cast<long double>(A[static_cast<size_t>(i * K + k)]) *
+                                            B[static_cast<size_t>(k * N + j)];
+                            sum += x;
+                            terms += std::fabs(x);
+                        }
+                        worst = std::max(worst, std::fabs(C[i * N + j] - sum) / terms);
+                    }
+                }
+                return worst;
+            };
+            double C[M * N];
+            crtblas_timing_t t{};
+            crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_ACCURATE);
+            crtblas_status_t rc = run(C, &t);
+            CHECK(rc == CRTBLAS_OK && (t.flags & CRTBLAS_FLAG_SPREAD) && !(t.flags & CRTBLAS_FLAG_INACCURATE),
+                  "K=%lld: harmless spread refused (rc=%d flags=0x%x)", (long long)K, (int)rc, t.flags);
+            CHECK(worst_error(C) <= 0x1p-38L, "K=%lld: error above the ACCURATE limit", (long long)K);
+
+            // An explicit limit still refuses by spread alone
+            crtblas_set_max_spread(ctx, 16);
+            rc = run(C, &t);
+            CHECK(rc == CRTBLAS_ERR_FALLBACK && C[0] == 42.0, "explicit max_spread ignored (rc=%d)", (int)rc);
+
+            // Now c[0][0] adds only products of a large and a tiny entry
+            for (int64_t k = 0; k < K; ++k) {
+                A[static_cast<size_t>(k)] = mantissa(rng) * (k % 2 ? 1.0 : 0x1p-45);
+                B[static_cast<size_t>(k * N)] = mantissa(rng) * (k % 2 ? 0x1p-45 : 1.0);
+            }
+            crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_ACCURATE);
+            rc = run(C, &t);
+            CHECK(rc == CRTBLAS_ERR_FALLBACK && (t.flags & CRTBLAS_FLAG_INACCURATE) && C[0] == 42.0,
+                  "K=%lld: harmful spread accepted (rc=%d flags=0x%x)", (long long)K, (int)rc, t.flags);
+            crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_FAST);
+            rc = run(C, &t);
+            CHECK(rc == CRTBLAS_OK && worst_error(C) > 0x1p-38L, "K=%lld: the refused case is harmless", (long long)K);
+        }
+    }
+
+    std::printf("  PASS subnormals (incl. single-step RNE), extremes, alpha/beta/NaN, aliasing, limit guards, large-K, accuracy modes, ACCURATE error check\n");
     return 0;
 }
 

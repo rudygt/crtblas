@@ -9,8 +9,24 @@ It is important to distinguish four separate layers of correctness in Ozaki Sche
 | Mode | Guard | Mathematical Contract |
 | --- | --- | --- |
 | **`strict`** | Exact per-element dropped-bit check (`CRTBLAS_FLAG_TRUNCATED`) | Zero input-bit truncation allowed. When `CRTBLAS_OK` is returned, the result is the **exact correctly-rounded mathematical product** ($\le 0.5$ ULP of the infinite-precision dot product, immune to cancellation). Falls back whenever any non-zero input bit would be truncated. |
-| **`accurate`** *(shim default)* | Adaptive spread guard derived from $P(K)$: `P(K) - 40` (FP64, `16` at $K \le 2048$) / `P(K) - 88` (FP128, `32` at $K \le 2048$) | Protects against extreme anti-aligned scaling while accelerating well-scaled dense matrices; shrinks automatically as $K$ increases. |
+| **`accurate`** *(shim default)* | Error bound of each result (FP64); exponent spread up to `P(K) - 88`, which is `32` at $K \le 2048$ (FP128) | FP64: $|C_{ij} - (AB)_{ij}| \le 2^{-38} \sum_k |A_{ik}| |B_{kj}|$, or a fallback. Tiny inputs are fine as long as no result depends on them. |
 | **`fast`** *(raw C-API default)* | NaN/Inf & hardware/K limits only | Standard Ozaki-II normwise-accurate mode ($|C_{ij} - (AB)_{ij}| \lesssim K \cdot 2^{-P(K)} \|A_i\|_\infty \|B_j\|_\infty$). Still sets `CRTBLAS_FLAG_TRUNCATED` in `timing.flags` for caller diagnostics. |
+
+### How `accurate` checks FP64 results
+
+A row of $A$ or column of $B$ whose exponents differ by at most $P(K) - 40$ (`16` at $K \le 2048$) keeps at least 39 bits of every entry, which already gives the bound in the table. Most real data has a wider spread, because a single tiny entry is enough. Then the result itself decides:
+
+- Splitting changes $C_{ij}$ by at most $2^{-P}$ times the scaled sum $\sum_k |B_{kj}|$ if row $i$ of $A$ lost bits, plus the same for $\sum_k |A_{ik}|$ if column $j$ of $B$ did.
+- One extra INT8 product of the top 7 bits of $|A|$ and $|B|$, next to the 16 residue products, gives a lower limit for $\sum_k |A_{ik}| |B_{kj}|$.
+- If the first exceeds $2^{-38}$ times the second for any element, the whole product falls back.
+
+Both limits are on the safe side, so a product can be refused although its result would have been accurate, but not the other way around. The extra product costs about 2–7% on an RTX 4070 Ti SUPER, including transfers. `ZGEMM` checks each of its four real products.
+
+Accepted: random and orthogonal matrices, $X^T X$ with columns in different units, and the products of a crystal RPA calculation in PySCF. Refused: products where large entries of $A$ only meet tiny entries of $B$, such as features in mixed units times their coefficients, and tensors with many results that are zero except for noise, such as molecular DF-MP2. For the last kind, `fast` is usually the right choice.
+
+If the shim or the FlexiBLAS plugin sees several refusals in a row, it sends the next large products straight to the CPU, tries again now and then, and prints one message.
+
+### Other guarantees
 
 The `strict` guarantee covers the product $op(A) \, op(B)$. Applying `alpha` and `beta` afterwards is ordinary FP64 arithmetic, so the final result is correctly rounded only for `alpha = 1`, `beta = 0`.
 

@@ -79,7 +79,7 @@ default device.
   Leaving the `do` block does this.
 
 `accuracy = :fast` is accurate relative to the largest entries of each row of `A` and column of `B`.
-`:accurate` throws an error if those entries differ so much in size that small ones would lose many
+`:accurate` throws an error if those entries differ so much in size that a result could lose many
 digits. `:strict` throws one if any input digit would be lost.
 
 `A * B`, `mul!` and `eigen` are unchanged and still run on the CPU.

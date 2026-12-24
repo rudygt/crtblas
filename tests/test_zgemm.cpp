@@ -208,6 +208,12 @@ static void test_scale_mismatch_and_guards(crtblas_ctx_t *ctx) {
     std::vector<crtblas_c128_t> Awide(N * N, {0.0, 0.0}), Eye(N * N, {0.0, 0.0});
     for (int64_t i = 0; i < N; ++i) { Awide[i * N + i] = {1.0, 1.0}; Eye[i * N + i] = {1.0, 0.0}; }
     Awide[1].im = std::ldexp(1.0, -30) + std::ldexp(1.0, -56);
+    std::vector<crtblas_c128_t> Ones(N * N, {1.0, 1.0}), Csum(N * N); // here the small entry does not matter
+    crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_ACCURATE);
+    CHECK(crtblas_zgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+                        N, N, N, one, Awide.data(), N, Ones.data(), N, zero, Csum.data(), N, &t) == CRTBLAS_OK);
+    CHECK((t.flags & CRTBLAS_FLAG_SPREAD) != 0 && (t.flags & CRTBLAS_FLAG_INACCURATE) == 0);
+    CHECK(std::fabs(Csum[0].im - (2.0 + Awide[1].im)) <= 4e-16 && std::fabs(Csum[0].re + Awide[1].im) <= 4e-16);
     crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_ACCURATE);
     CHECK(crtblas_zgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
                         N, N, N, one, Awide.data(), N, Eye.data(), N, zero, Ckeep.data(), N, &t) == CRTBLAS_ERR_FALLBACK);

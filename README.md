@@ -112,7 +112,7 @@ The integer arithmetic is exact, so apart from the final rounding the only error
 | Mode | Behavior |
 | --- | --- |
 | `fast` | Accurate relative to the largest entries of each row and column |
-| `accurate` | Refuses products in which small entries would lose many digits |
+| `accurate` | Refuses products in which a result could lose many digits |
 | `strict` | Returns only correctly rounded results, and refuses everything else |
 
 A refused product returns an error in Python and C, and runs on the CPU in existing programs. See [Accuracy](docs/accuracy.md) for the exact guarantees and tests.
