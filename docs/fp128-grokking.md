@@ -66,18 +66,22 @@ This does not bound the error of the `FP128` trajectory itself. `crtblas` adds u
 ### 2. Comparing Two Runs Shows Where Rounding Error Enters
 The difference between two high-precision runs grows about 100× in the first 100 steps, then ever more slowly. During grokking, the growth rises a second time. An earlier version of this document read that rise as a Lyapunov exponent peak at the grokking transition. **That was wrong: it is new rounding error from the softmax gradient.**
 
-The target-class gradient is `p_y - 1`. As the loss shrinks, `p_y` approaches 1 and the subtraction cancels, so its relative error grows, and Adam scales the small gradients up. Computing the same value as minus the sum of the other classes' probabilities avoids the cancellation. In separate `FP64` runs, this removes the rise:
+The target-class gradient is `p_y - 1`. As the loss shrinks, `p_y` approaches 1 and the subtraction cancels, so its relative error grows, and Adam scales the small gradients up. Computing the same value as minus the sum of the other classes' probabilities (`--accurate-grad`) avoids the cancellation. This removes the rise in both precisions:
 
-| Window | `FP128` vs shuffled | `FP64` vs shuffled | `FP64` vs shuffled, accurate target gradient |
-|---|---:|---:|---:|
-| `100 → 200` | `×2.42` | `×2.09` | `×2.25` |
-| `1000 → 1100` | `×1.22` | `×1.11` | `×1.07` |
-| `1300 → 1400` | `×1.73` | `×1.22` | `×1.04` |
-| `1400 → 1500` | `×1.61` | `×1.30` | `×1.03` |
+| Growth of the difference | `FP128`, standard | `FP128`, accurate | `FP64`, standard | `FP64`, accurate |
+|---|---:|---:|---:|---:|
+| `100 → 200` | `×2.42` | `×2.42` | `×2.26` | `×2.47` |
+| `1000 → 1100` | `×1.22` | `×1.11` | `×1.21` | `×1.08` |
+| `1300 → 1400` | `×1.73` | `×1.06` | `×1.76` | `×1.04` |
+| `1400 → 1500` | `×1.61` | `×1.04` | `×1.55` | `×1.03` |
+| `1000 → 1700` | `×15.9` | `×1.53` | `×15.2` | `×1.33` |
+| Difference at step 1700 | `4.61e-31` | `6.37e-32` | `5.00e-13` | `7.08e-14` |
 
-A second implementation (PyTorch, `FP64`) agrees. When only the steps from 1000 on are shuffled, the difference at step 1900 is `6.6e-13` with the standard gradient and `5.4e-16` with the accurate one, about 1,200× smaller. Without weight decay the model never groks, yet the standard gradient produces the same rise.
+*Each pair is a run and the same run with shuffled training samples, and `dW` is their relative L2 distance. The first column is from the 3,000-step runs above; the others are in [`docs/data/fp128_grokking_pairs.csv`](data/fp128_grokking_pairs.csv). One initialization and one shuffle.*
 
-The accurate gradient has not yet been tested in `FP128`. The scripts for these separate runs are not in this repository.
+The model groks at the same steps with either gradient. So the rise says nothing about the training dynamics at the transition: it only shows that the standard gradient loses digits once the loss is small, in `FP128` just as in `FP64`.
+
+A second implementation (PyTorch, `FP64`) agrees. When only the steps from 1000 on are shuffled, the difference at step 1900 is `6.6e-13` with the standard gradient and `5.4e-16` with the accurate one, about 1,200× smaller. Without weight decay the model never groks, yet the standard gradient produces the same rise. The scripts for these PyTorch runs are not in this repository.
 
 ### 3. The First `FP32` Error Is One ReLU Decision, but It Does Not Explain the Later Divergence
 `FP32` step-0 logits match `FP128` to `4.64e-7`, but after **step 1** the weights differ by **`7.88e-5`**. The [ReLU intervention](../experiments/precision/README.md#first-step-relu-intervention) traces nearly all of this to one preactivation: `-6.0e-9` in `FP128`, `+1.3e-8` in `FP32`. The wrong gate flips the sign of four tiny gradients. Adam normalizes each by `g / (|g| + eps)`, which turns it into a nearly full step in the wrong direction. With the `FP128` gate, there are no sign flips and the difference drops to `3.07e-7`.
@@ -119,4 +123,8 @@ g++ -O3 -std=gnu++20 -fopenmp -Iinclude examples/fp128_grokking.cpp \
 # 2. Run the full 5-precision experiment
 ./build/fp128_grokking --device 4070 --steps 3000 --log-every 100 --frac 0.40 --wd 1.0 \
     --csv build/grok_results.csv
+
+# 3. Compare a run with its shuffled copy, with the accurate target gradient (finding 2)
+./build/fp128_grokking --device 4070 --steps 1700 --log-every 100 --pair fp128 --accurate-grad \
+    --csv build/pair.csv
 ```

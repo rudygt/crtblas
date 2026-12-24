@@ -12,6 +12,7 @@
 // Usage:
 //   ./build/fp128_grokking --device 4070 --gradcheck
 //   ./build/fp128_grokking --device 4070 --steps 3000 --log-every 25 --csv grok.csv
+//   ./build/fp128_grokking --device 4070 --steps 1700 --pair fp128 --accurate-grad --csv pair.csv
 
 #include "crtblas.h"
 
@@ -85,6 +86,7 @@ struct Config {
     double beta2 = 63.0 / 64.0;           // 0.984375
     double eps   = 1.0 / 134217728.0;     // 2^-27 = 7.450580596923828e-9
     double wd    = 1.0;                   // decoupled weight decay on 2D weights
+    bool accurate_grad = false;           // compute p_y - 1 as minus the sum of the other probabilities
 };
 
 struct Dataset {
@@ -569,6 +571,11 @@ struct GrokModel {
                     T prob = m_exp(lrow[c] - lmax) / zsum;
                     dl[c] = quant((prob - (c == y[b] ? T(1) : T(0))) * invB);
                 }
+                if (cfg.accurate_grad) { // p_y - 1 cancels once p_y is close to 1
+                    T others = T(0);
+                    for (int c = 0; c < P; ++c) if (c != y[b]) others += m_exp(lrow[c] - lmax);
+                    dl[y[b]] = quant(-(others / zsum) * invB);
+                }
             }
         }
 
@@ -859,8 +866,9 @@ std::vector<float> make_bf16_init(const Config &cfg) {
     return w;
 }
 
-int run_gradcheck(crtblas_ctx_t *ctx) {
+int run_gradcheck(crtblas_ctx_t *ctx, bool accurate_grad) {
     Config cfg;
+    cfg.accurate_grad = accurate_grad;
     cfg.P = 11; cfg.V = 12; cfg.D = 32; cfg.H = 4; cfg.D_MLP = 64;
     cfg.train_frac = 0.25;
     Dataset ds = make_dataset(cfg);
@@ -930,13 +938,43 @@ int pred_disagreements(const std::vector<int> &a, const std::vector<int> &b) {
     return cnt;
 }
 
+// Train on the normal and on the shuffled training set, and print how the difference between them grows.
+template <typename T>
+void run_pair(const Config &cfg, crtblas_ctx_t *ctx, const Dataset &ds, const Dataset &ds_shuf,
+              const std::vector<float> &init_w, const char *name, std::ofstream &csv) {
+    GpuScratch gpu; gpu.ctx = ctx;
+    std::vector<StepMetrics> h[2];
+    for (int i = 0; i < 2; ++i) {
+        GrokModel<T> m(cfg, false, &gpu);
+        m.init_from_bf16_vec(init_w);
+        h[i] = m.train(i ? ds_shuf : ds, (std::string(name) + (i ? "-S" : "  ")).c_str());
+    }
+    const char *grad = cfg.accurate_grad ? "accurate" : "standard";
+    std::printf("\n%s, %s target gradient\n%5s | %9s | %7s | %10s %7s | %s\n", name, grad,
+                "Step", "dW", "growth", "tr_loss", "va_acc", "disagreements");
+    double prev = 0.0;
+    for (size_t i = 0; i < h[0].size(); ++i) {
+        const double dw = rel_weight_dist(h[1][i].weights_f128, h[0][i].weights_f128);
+        const double dl = max_logit_diff(h[1][i].val_logits_sample, h[0][i].val_logits_sample);
+        const int dis = pred_disagreements(h[1][i].val_preds, h[0][i].val_preds);
+        std::printf("%5d | %9.2e | x%6.2f | %10.3e %6.1f%% | %d\n", h[0][i].step, dw, prev > 0.0 ? dw / prev : 0.0,
+                    h[0][i].train_loss, 100.0 * h[0][i].val_acc, dis);
+        if (csv.is_open()) {
+            csv << name << "," << grad << "," << h[0][i].step << "," << h[0][i].train_loss << "," << h[0][i].val_loss
+                << "," << h[0][i].val_acc << "," << dw << "," << dl << "," << dis << "\n";
+        }
+        prev = dw;
+    }
+    std::fflush(stdout);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     const char *dev = nullptr;
     bool do_gradcheck = false;
     Config cfg;
-    std::string csv_path;
+    std::string csv_path, pair;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) dev = argv[++i];
@@ -946,7 +984,14 @@ int main(int argc, char **argv) {
         else if (std::strcmp(argv[i], "--frac") == 0 && i + 1 < argc) cfg.train_frac = std::atof(argv[++i]);
         else if (std::strcmp(argv[i], "--wd") == 0 && i + 1 < argc) cfg.wd = std::atof(argv[++i]);
         else if (std::strcmp(argv[i], "--lr") == 0 && i + 1 < argc) cfg.lr = std::atof(argv[++i]);
+        else if (std::strcmp(argv[i], "--accurate-grad") == 0) cfg.accurate_grad = true;
+        else if (std::strcmp(argv[i], "--pair") == 0 && i + 1 < argc) pair = argv[++i];
         else if (std::strcmp(argv[i], "--csv") == 0 && i + 1 < argc) csv_path = argv[++i];
+    }
+
+    if (!pair.empty() && pair != "fp128" && pair != "fp64") {
+        std::fprintf(stderr, "--pair needs fp128 or fp64\n");
+        return 1;
     }
 
     crtblas_ctx_t *ctx = crtblas_create(dev);
@@ -959,7 +1004,7 @@ int main(int argc, char **argv) {
                 crtblas_device_info(ctx)->name, crtblas_device_info(ctx)->has_coop_matrix);
 
     if (do_gradcheck) {
-        int rc = run_gradcheck(ctx);
+        int rc = run_gradcheck(ctx, cfg.accurate_grad);
         crtblas_destroy(ctx);
         return rc;
     }
@@ -969,6 +1014,18 @@ int main(int argc, char **argv) {
     auto init_w = make_bf16_init(cfg);
     std::printf("Modular addition (a+b) mod %d: B_train=%d, B_val=%d, params=%zu, steps=%d, wd=%.2f, lr=%.6f\n",
                 cfg.P, ds.B_tr, ds.B_va, init_w.size(), cfg.steps, cfg.wd, cfg.lr);
+
+    if (!pair.empty()) {
+        std::ofstream csv;
+        if (!csv_path.empty()) {
+            csv.open(csv_path);
+            csv << "precision,target_gradient,step,tr_loss,va_loss,va_acc,dw_shuffled,dl_shuffled,dis_shuffled\n";
+        }
+        if (pair == "fp128") run_pair<f128>(cfg, ctx, ds, ds_shuf, init_w, "FP128", csv);
+        else run_pair<double>(cfg, ctx, ds, ds_shuf, init_w, "FP64", csv);
+        crtblas_destroy(ctx);
+        return 0;
+    }
 
     {
     GpuScratch gpu; gpu.ctx = ctx;
