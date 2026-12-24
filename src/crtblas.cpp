@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fenv.h>
 #include <string>
 #include <vector>
 
@@ -786,6 +787,18 @@ int crtblas_list_devices(crtblas_device_info_t *out, int max_count) {
 }
 
 crtblas_ctx_t *crtblas_create(const char *device_spec) {
+    // Vulkan drivers leave floating-point exception flags set while starting up. NumPy checks the
+    // flags after each product and would report "invalid value encountered in matmul". They also
+    // crash if the caller has enabled traps for these exceptions.
+    struct FenvScope {
+        fenv_t saved;
+        FenvScope() {
+            feholdexcept(&saved);
+            fesetround(FE_TONEAREST);
+        }
+        ~FenvScope() { fesetenv(&saved); }
+    } fenv_scope;
+
     if (!device_spec || device_spec[0] == '\0') {
         device_spec = std::getenv("CRTBLAS_DEVICE");
     }

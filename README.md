@@ -13,7 +13,7 @@
 - **Explicit numerical accuracy modes (`fast` / `accurate` / `strict`):** Distinguish storage format (`binary64`/`binary128`), bit-exact CRT reconstruction of scaled operands, and accuracy relative to the original mathematical product. Includes hardware per-element truncation detection (`CRTBLAS_FLAG_TRUNCATED`) and adaptive exponent-spread guards derived from the actual scaling precision $P(K)$.
 - **Real FlexiBLAS 3.x Hook Plugin (`libflexiblas_hook_crtblas.so` / `libflexiblas_hook_crtblas64.so`) + `LD_PRELOAD` BLAS Shim (`libcrtblas_shim.so`):**
   - Native FlexiBLAS hook implementing `flexiblas_register`, `flexiblas_options`, `__flexiblas_hook_initialize`, `__flexiblas_hook_finalize`, and `hook_dgemm` with clean `flexiblas_chain_dgemm_` fallback chaining (verified live against upstream FlexiBLAS 3.6.0 across Fortran `dgemm_`, CBLAS `cblas_dgemm`, and hook chaining!).
-  - Standalone `LD_PRELOAD` shim intercepting LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_` for NumPy's `openblas64_`), with automatic small-matrix CPU passthrough, `fork()` safety, and configurable accuracy fallback (`CRTBLAS_ACCURACY=fast|accurate|strict`).
+  - Standalone `LD_PRELOAD` shim intercepting LP64 (`dgemm_`, `cblas_dgemm`) and ILP64 (`dgemm_64_`, `cblas_dgemm64_`), plus the `scipy_`-prefixed versions of all four used by newer NumPy and SciPy wheels, with automatic small-matrix CPU passthrough, `fork()` safety, and configurable accuracy fallback (`CRTBLAS_ACCURACY=fast|accurate|strict`).
 
 ---
 
@@ -256,8 +256,10 @@ Environment variables:
 - `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
 - `CRTBLAS_ALLOW_SOFT_DP4A=1` — Testing only: accept devices without hardware-accelerated DP4A, such as `llvmpipe`.
-- `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`.
+- `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`, or a notice if the program loaded a BLAS library but no `DGEMM` call was intercepted.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.
+
+Tested with NumPy 1.19 to 2.5 and SciPy 1.5 to 1.18. NumPy computes `A @ A.T` and `A.T @ A` with `DSYRK` instead of `DGEMM`, so those products stay on the CPU. The names without a `64_` suffix are assumed to take 32-bit integers, so a BLAS that uses them with 64-bit integers (such as MKL's ILP64 interface) is not supported.
 
 ### 4. Verify & Benchmark Across GPUs
 
