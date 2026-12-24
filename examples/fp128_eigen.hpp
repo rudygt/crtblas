@@ -9,20 +9,19 @@
 // projected onto the group, shifted, and that small problem is solved in FP64. This resolves gaps
 // far below FP64 precision.
 //
-// Needs libquadmath, and LAPACK (dsyevd) unless another FP64 eigensolver is passed to eigh().
-// The crtblas library itself needs neither.
+// Needs LAPACK (dsyevd) unless another FP64 eigensolver is passed to eigh().
 
 #ifndef CRTBLAS_EXAMPLE_FP128_EIGEN_HPP
 #define CRTBLAS_EXAMPLE_FP128_EIGEN_HPP
 
 #include "crtblas.h"
 
-#include <quadmath.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <numeric>
 #include <utility>
@@ -36,6 +35,30 @@ namespace fp128_eigen {
 
 typedef __float128 quad;
 static_assert(sizeof(quad) == sizeof(crtblas_f128_t), "binary128 layout mismatch");
+
+// The few functions needed from libquadmath, so that binary packages do not have to include it.
+inline quad magnitude(quad x) { return x < 0 ? -x : x; }
+
+inline int biased_exponent(quad x) {
+    uint64_t words[2];
+    std::memcpy(words, &x, sizeof x);
+    return static_cast<int>(words[1] >> 48) & 0x7fff;
+}
+
+inline bool is_finite(quad x) { return biased_exponent(x) != 0x7fff; }
+
+// x * 2^e
+inline quad scale(quad x, int e) {
+    for (; e > 1000; e -= 1000) x *= std::ldexp(1.0, 1000);
+    for (; e < -1000; e += 1000) x *= std::ldexp(1.0, -1000);
+    return x * std::ldexp(1.0, e);
+}
+
+// The e for which 0.5 <= |x| / 2^e < 1. x must be finite and not zero.
+inline int exponent_of(quad x) {
+    const int e = biased_exponent(x);
+    return e ? e - 16382 : biased_exponent(scale(x, 200)) - 16382 - 200; // subnormal numbers have e = 0
+}
 
 enum class Status {
     Ok,
@@ -108,8 +131,8 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
     // Scale by a power of two so that the FP64 start cannot overflow or underflow.
     quad amax = 0;
     for (size_t i = 0; i < NN; ++i) {
-        if (!finiteq(A[i])) return Status::InvalidInput;
-        amax = fmaxq(amax, fabsq(A[i]));
+        if (!is_finite(A[i])) return Status::InvalidInput;
+        amax = std::max(amax, magnitude(A[i]));
     }
     if (amax == 0) {
         std::fill(w, w + n, quad(0));
@@ -117,15 +140,14 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
         if (stats) *stats = st;
         return Status::Ok;
     }
-    int exponent = 0;
-    frexpq(amax, &exponent);
+    const int exponent = exponent_of(amax);
 
     std::vector<quad> As(NN), X(NN), G(NN), Y(NN), S(NN), lam(N);
     std::vector<double> a64(NN), w64;
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; ++i) {
         for (size_t p = N * i; p < N * (i + 1); ++p) {
-            As[p] = scalbnq(A[p], -exponent);
+            As[p] = scale(A[p], -exponent);
             a64[p] = static_cast<double>(As[p]);
         }
     }
@@ -135,7 +157,7 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
         for (int j = 0; j < n; ++j) X[N * i + j] = a64[N * j + i];
     }
     // Couplings below this are FP128 rounding noise.
-    const double noise = 2.0 * static_cast<double>(FLT128_EPSILON) *
+    const double noise = 2.0 * std::ldexp(1.0, -112) *
                          std::max(std::fabs(w64.front()), std::fabs(w64.back()));
 
     std::vector<int> parent(N);
@@ -213,7 +235,7 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
                 for (size_t q = 0; q < m; ++q) {
                     const size_t ij = N * g[p] + g[q], ji = N * g[q] + g[p];
                     T[m * p + q] = (S[ij] + S[ji]) / 2 - shift * G[ij];
-                    tmax = fmaxq(tmax, fabsq(T[m * p + q]));
+                    tmax = std::max(tmax, magnitude(T[m * p + q]));
                     if (p != q) Y[ij] = -G[ij] / 2; // orthogonality only inside a group
                 }
             }
@@ -272,7 +294,7 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
     std::sort(order.begin(), order.end(), [&](int i, int j) { return lam[i] < lam[j]; });
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; ++i) {
-        w[i] = scalbnq(lam[order[i]], exponent);
+        w[i] = scale(lam[order[i]], exponent);
         for (int j = 0; j < n; ++j) Z[N * i + j] = X[N * i + order[j]];
     }
     st.total_s = now_s() - t_start;

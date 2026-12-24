@@ -8,6 +8,8 @@
 
 #include "fp128_eigen.hpp"
 
+#include <quadmath.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <functional>

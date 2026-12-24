@@ -202,9 +202,7 @@ Build outputs in `build/`:
 ### 1. Python: `FP128` Matrix Products and Eigenvalues
 
 ```bash
-sudo apt install build-essential glslang-tools libvulkan-dev   # needed to compile the library
-uv add "crtblas @ git+https://github.com/rudygt/crtblas"
-# or: pip install "git+https://github.com/rudygt/crtblas"
+uv add crtblas     # or: pip install crtblas
 ```
 
 ```python
@@ -213,7 +211,7 @@ with crtblas.Device() as gpu:
     w, v = gpu.eigh(a)       # all eigenvalues and eigenvectors in FP128
 ```
 
-From a checkout, `uv run examples/quickstart.py` builds everything and runs a first example; `uv run examples/tunnel.py` is the tunnelling example above. See the [Python API](docs/python.md) for installation, `FP128` arrays and limits. Linux x86-64, Python 3.12+.
+Prebuilt for Linux and Windows x86-64, Python 3.12+. [examples/quickstart.py](examples/quickstart.py) is a first example and [examples/tunnel.py](examples/tunnel.py) is the tunnelling example above. See the [Python API](docs/python.md) for installation, `FP128` arrays and limits.
 
 ### 2. C/C++ API for IEEE-754 `FP128` (`QGEMM`)
 
