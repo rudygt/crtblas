@@ -326,6 +326,29 @@ static void test_tight_memory(const char *dev) {
         CHECK(allocated == 0);
     }
     std::printf("  PASS DGEMM and ZGEMM take turns when GPU memory is tight\n");
+
+    // Larger products run in blocks if there is not enough memory for all of them at once.
+    const int64_t M = 700, K = 64;
+    std::vector<double> x(M * K), y(M * M);
+    std::vector<crtblas_c128_t> u(M * K), v(M * M);
+    for (int64_t i = 0; i < M * K; ++i) { x[i] = 1.0; u[i] = {1.0, 1.0}; }
+    const VkDeviceSize whole = 16 * M * M * sizeof(int32_t); // only the sums of the real product
+    for (crtblas_accuracy_t accuracy : {CRTBLAS_ACCURACY_FAST, CRTBLAS_ACCURACY_ACCURATE, CRTBLAS_ACCURACY_STRICT}) {
+        crtblas_ctx_t *ctx = crtblas_create(dev);
+        CHECK(ctx != nullptr);
+        crtblas_set_accuracy(ctx, accuracy);
+        allocation_limit = allocated + whole / 2;
+        CHECK(crtblas_dgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_TRANS, M, M, K, 1.0,
+                            x.data(), K, x.data(), K, 0.0, y.data(), M, nullptr) == CRTBLAS_OK);
+        for (double r : y) CHECK(r == K);
+        CHECK(crtblas_zgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_TRANS, M, M, K, {1.0, 0.0},
+                            u.data(), K, u.data(), K, {0.0, 0.0}, v.data(), M, nullptr) == CRTBLAS_OK);
+        for (const auto &r : v) CHECK(r.re == 0.0 && r.im == 2.0 * K);
+        allocation_limit = ~VkDeviceSize(0);
+        crtblas_destroy(ctx);
+        CHECK(allocated == 0);
+    }
+    std::printf("  PASS DGEMM and ZGEMM run in blocks when GPU memory is tight\n");
 }
 
 static void run_bench(crtblas_ctx_t *ctx, int iters, const std::vector<int64_t> &sizes) {

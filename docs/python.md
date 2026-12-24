@@ -108,9 +108,9 @@ digits. `"strict"` raises one if any input digit would be lost.
 `CrtblasError` means the GPU could not do the computation: NaN or infinity in the input, a matrix too
 large for the device, or inputs refused by the accuracy mode. There is no silent fallback to the CPU.
 
-- Matrix size is limited by GPU memory and by the driver's buffer limits, and the inner dimension of a
-  product by 131071 (65535 for complex products with `"strict"`). The largest size tested is
-  4096 x 4096, on a 16 GB card.
+- Products of NumPy arrays that are too large for the GPU are computed in blocks, with the same result.
+  Products of `DeviceArray`s and `eigh` are not: GPU memory and the driver's buffer limits apply to them.
+- The inner dimension of a product is limited to 131071 (65535 for complex products with `"strict"`).
 - Calls from several threads are safe and run one after another.
 - crtblas cannot be used in a process forked from one that already used it. Use the "spawn" start
   method of `multiprocessing`.

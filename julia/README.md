@@ -121,8 +121,9 @@ Times include copying the matrices to the GPU and back:
 `CrtblasError` means the GPU could not do the computation: NaN or infinity in the input, a matrix too
 large for the device, or inputs refused by the accuracy mode. There is no silent fallback to the CPU.
 
-- Matrix size is limited by GPU memory and by the driver's buffer limits, and the inner dimension of a
-  product by 131071. The largest size tested with the library is 4096 x 4096, on a 16 GB card.
+- Products of Julia arrays that are too large for the GPU are computed in blocks, with the same result.
+  Products of `DeviceMatrix` values and `eigh` are not: GPU memory and the driver's buffer limits apply
+  to them. The inner dimension of a product is limited to 131071.
 - Calls from several threads are safe and run one after another. A call blocks its thread; use
   `Threads.@spawn` to do other work in the meantime.
 - Ctrl-C takes effect when the running product ends. In `eigh`, which starts with an FP64
