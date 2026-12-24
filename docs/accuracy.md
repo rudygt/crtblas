@@ -12,6 +12,10 @@ It is important to distinguish four separate layers of correctness in Ozaki Sche
 | **`accurate`** *(shim default)* | Adaptive spread guard derived from $P(K)$: `P(K) - 40` (FP64, `16` at $K \le 2048$) / `P(K) - 88` (FP128, `32` at $K \le 2048$) | Protects against extreme anti-aligned scaling while accelerating well-scaled dense matrices; shrinks automatically as $K$ increases. |
 | **`fast`** *(raw C-API default)* | NaN/Inf & hardware/K limits only | Standard Ozaki-II normwise-accurate mode ($|C_{ij} - (AB)_{ij}| \lesssim K \cdot 2^{-P(K)} \|A_i\|_\infty \|B_j\|_\infty$). Still sets `CRTBLAS_FLAG_TRUNCATED` in `timing.flags` for caller diagnostics. |
 
+The `strict` guarantee covers the product $op(A) \, op(B)$. Applying `alpha` and `beta` afterwards is ordinary FP64 arithmetic, so the final result is correctly rounded only for `alpha = 1`, `beta = 0`.
+
+For `ZGEMM`, `strict` rounds the real and imaginary parts of the product correctly, each on its own. It computes each part as one real product with inner dimension $2K$, for example $[A_r, -A_i] \, [B_r; B_i]$, so it falls back above $K = 65535$ and checks for lost bits over the real and imaginary parts together. The other modes add two separately rounded real products per part, so a part that nearly cancels has an error relative to those products, not to itself.
+
 Independent exact-rational validation (`python3 tests/accuracy_report.py 1080`, comparing GPU output against `fractions.Fraction` dot products of the **original unquantized inputs**):
 
 | Input Regime (`FP64`, `K <= 32`) | Recon Diff | Max ULP | Max Rel Err | Comp. Backward Err | Normwise Err | Cancel Fail | Trunc Flag | `accurate` / `strict` |

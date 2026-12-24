@@ -578,14 +578,39 @@ struct crtblas_ctx {
         destroy_buf(z_Pi);
     }
 
-    bool has_host_io_buffers() const {
-        return d_A.buffer || d_B.buffer || d_C.buffer ||
-               z_Ar.buffer || z_Ai.buffer || z_Br.buffer ||
-               z_Bi.buffer || z_Pr.buffer || z_Pi.buffer;
+    // Free every cached buffer. Each call allocates what it needs and binds it before use, so no
+    // descriptor set is used with a destroyed buffer.
+    void release_cached_buffers() {
+        release_host_io_buffers();
+        destroy_buf(d_expA);
+        destroy_buf(d_expB);
+        destroy_buf(d_packA);
+        destroy_buf(d_packB);
+        destroy_buf(d_sums);
+        destroy_buf(h_stage_up);
+        destroy_buf(h_stage_down);
+    }
+
+    // Run `alloc`, and once more without the buffers cached by earlier calls if it fails: the memory
+    // may be held by the planes of another routine, or by buffers sized for another shape.
+    template <typename F> bool alloc_or_reclaim(F alloc) {
+        if (alloc()) return true;
+        release_cached_buffers();
+        if (alloc()) return true;
+        release_cached_buffers();
+        return false;
+    }
+
+    bool ensure_staging(VkDeviceSize up_bytes, VkDeviceSize down_bytes) {
+        return ensure_buf(h_stage_up, up_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true) &&
+               ensure_buf(h_stage_down, down_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
     }
 
     bool allocate_ozaki_scratch(uint32_t M, uint32_t N, uint32_t K, uint32_t num_ch,
-                                bool can_release_host_io = false) {
+                                bool can_release_cached = false) {
         VkBufferUsageFlags dev_usage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -611,8 +636,8 @@ struct crtblas_ctx {
                    ensure_buf(d_flags, 64, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         };
         if (try_alloc()) return true;
-        if (can_release_host_io && has_host_io_buffers()) {
-            release_host_io_buffers();
+        if (can_release_cached) {
+            release_cached_buffers();
             return try_alloc();
         }
         return false;
@@ -1280,21 +1305,16 @@ crtblas_status_t crtblas_dgemm(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits(K);
 
-    if (!ctx->allocate_workspace(uM, uN, uK, true)) {
-        return CRTBLAS_ERR_VULKAN;
-    }
-
     VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(double);
     VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(double);
     VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(double);
     VkDeviceSize up_total = szA + szB + (beta != 0.0 ? szC : 0);
     VkDeviceSize down_total = szC + 16;
 
-    if (!ctx->ensure_buf(ctx->h_stage_up, up_total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true) ||
-        !ctx->ensure_buf(ctx->h_stage_down, down_total, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
+    if (!ctx->alloc_or_reclaim([&] {
+            return ctx->allocate_workspace(uM, uN, uK, true) &&
+                   ctx->ensure_staging(up_total, down_total);
+        })) {
         return CRTBLAS_ERR_VULKAN;
     }
 
@@ -1419,7 +1439,9 @@ crtblas_status_t crtblas_bench_resident(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits(K);
 
-    if (!ctx->allocate_workspace(uM, uN, uK, mode == 0)) return CRTBLAS_ERR_VULKAN;
+    if (!ctx->alloc_or_reclaim([&] { return ctx->allocate_workspace(uM, uN, uK, mode == 0); })) {
+        return CRTBLAS_ERR_VULKAN;
+    }
 
     VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(double);
     VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(double);
@@ -1613,19 +1635,14 @@ crtblas_status_t crtblas_qgemm(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits_f128(K);
 
-    if (!ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t))) {
-        return CRTBLAS_ERR_VULKAN;
-    }
-
     VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(crtblas_f128_t);
     VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(crtblas_f128_t);
     VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(crtblas_f128_t);
 
-    if (!ctx->ensure_buf(ctx->h_stage_up, szA + szB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true) ||
-        !ctx->ensure_buf(ctx->h_stage_down, szC + 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
+    if (!ctx->alloc_or_reclaim([&] {
+            return ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t)) &&
+                   ctx->ensure_staging(szA + szB, szC + 16);
+        })) {
         return CRTBLAS_ERR_VULKAN;
     }
 
@@ -1759,7 +1776,9 @@ crtblas_status_t crtblas_bench_qgemm_resident(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits_f128(K);
 
-    if (!ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t))) {
+    if (!ctx->alloc_or_reclaim([&] {
+            return ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t));
+        })) {
         return CRTBLAS_ERR_VULKAN;
     }
 
@@ -1865,11 +1884,9 @@ crtblas_buf_t *crtblas_buf_alloc(crtblas_ctx_t *ctx, size_t bytes) {
     buf->owner = ctx;
     buf->requested_bytes = bytes;
     if (!ctx->ensure_buf(buf->vk, static_cast<VkDeviceSize>(bytes), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-        if (ctx->has_host_io_buffers()) {
-            ctx->release_host_io_buffers();
-            if (ctx->ensure_buf(buf->vk, static_cast<VkDeviceSize>(bytes), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-                return buf;
-            }
+        ctx->release_cached_buffers();
+        if (ctx->ensure_buf(buf->vk, static_cast<VkDeviceSize>(bytes), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            return buf;
         }
         delete buf;
         return nullptr;
@@ -2259,12 +2276,12 @@ crtblas_status_t crtblas_qgemm_dev(
 }
 
 static void deinterleave_2d_c128(const crtblas_c128_t *src, int64_t outer, int64_t inner, int64_t ld,
-                                 bool conj, double *dst_re, double *dst_im) {
+                                 bool conj, double *dst_re, double *dst_im, int64_t dst_ld) {
     if (conj) {
         for (int64_t i = 0; i < outer; ++i) {
             const crtblas_c128_t *row = src + i * ld;
-            double *orow = dst_re + i * inner;
-            double *irow = dst_im + i * inner;
+            double *orow = dst_re + i * dst_ld;
+            double *irow = dst_im + i * dst_ld;
             for (int64_t j = 0; j < inner; ++j) {
                 orow[j] = row[j].re;
                 irow[j] = -row[j].im;
@@ -2273,8 +2290,8 @@ static void deinterleave_2d_c128(const crtblas_c128_t *src, int64_t outer, int64
     } else {
         for (int64_t i = 0; i < outer; ++i) {
             const crtblas_c128_t *row = src + i * ld;
-            double *orow = dst_re + i * inner;
-            double *irow = dst_im + i * inner;
+            double *orow = dst_re + i * dst_ld;
+            double *irow = dst_im + i * dst_ld;
             for (int64_t j = 0; j < inner; ++j) {
                 orow[j] = row[j].re;
                 irow[j] = row[j].im;
@@ -2354,82 +2371,72 @@ crtblas_status_t crtblas_zgemm(
         return CRTBLAS_OK;
     }
 
-    if (!ctx->check_limits(M, N, K, true)) {
+    // STRICT rounds each part of the result once, so it takes each part from one real product with
+    // twice the inner dimension instead of adding two rounded products.
+    bool strict = (ctx->accuracy == CRTBLAS_ACCURACY_STRICT);
+    if (!ctx->check_limits(M, N, K, true) || (strict && !ctx->check_limits(M, N, 2 * K, true))) {
         return CRTBLAS_ERR_FALLBACK;
     }
 
     uint32_t uM = static_cast<uint32_t>(M);
     uint32_t uN = static_cast<uint32_t>(N);
-    uint32_t uK = static_cast<uint32_t>(K);
-    int32_t P = choose_scale_bits(K);
+    uint32_t uK = static_cast<uint32_t>(strict ? 2 * K : K); // inner dimension of the real products
+    int32_t P = choose_scale_bits(uK);
 
+    // Sizes of one real or imaginary plane. In STRICT mode z_Ar and z_Br hold two planes each.
     VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(double);
     VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(double);
     VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(double);
     VkBufferUsageFlags dev_usage =
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-    // Allocate/reuse 6 device planes + Ozaki scratch; reclaim unused real d_A/d_B/d_C on tight VRAM.
+    // Allocate/reuse the device planes + Ozaki scratch.
     auto alloc_z = [&]() -> bool {
-        return ctx->ensure_buf(ctx->z_Ar, szA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-               ctx->ensure_buf(ctx->z_Ai, szA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-               ctx->ensure_buf(ctx->z_Br, szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-               ctx->ensure_buf(ctx->z_Bi, szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+        return ctx->ensure_buf(ctx->z_Ar, strict ? 2 * szA : szA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+               ctx->ensure_buf(ctx->z_Br, strict ? 2 * szB : szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+               (strict ||
+                (ctx->ensure_buf(ctx->z_Ai, szA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                 ctx->ensure_buf(ctx->z_Bi, szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) &&
                ctx->ensure_buf(ctx->z_Pr, szC, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
                ctx->ensure_buf(ctx->z_Pi, szC, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
                ctx->allocate_ozaki_scratch(uM, uN, uK, kNumModuli, false);
     };
-    if (!alloc_z()) {
-        if (ctx->d_A.buffer || ctx->d_B.buffer || ctx->d_C.buffer) {
-            ctx->destroy_buf(ctx->d_A);
-            ctx->destroy_buf(ctx->d_B);
-            ctx->destroy_buf(ctx->d_C);
-            if (!alloc_z()) return CRTBLAS_ERR_VULKAN;
-        } else {
-            return CRTBLAS_ERR_VULKAN;
-        }
-    }
-
     VkDeviceSize up_total = 2 * szA + 2 * szB;
     VkDeviceSize down_total = 2 * szC + 16;
-    if (!ctx->ensure_buf(ctx->h_stage_up, up_total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true) ||
-        !ctx->ensure_buf(ctx->h_stage_down, down_total, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true)) {
+    if (!ctx->alloc_or_reclaim([&] { return alloc_z() && ctx->ensure_staging(up_total, down_total); })) {
         return CRTBLAS_ERR_VULKAN;
     }
 
-    // De-interleave A, B directly into staging buffer (negating imaginary parts if CONJ_TRANS)
-    auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
-    deinterleave_2d_c128(A, a_outer, a_inner, lda, conj_a,
-                         reinterpret_cast<double *>(up_ptr),
-                         reinterpret_cast<double *>(up_ptr + szA));
-    deinterleave_2d_c128(B, b_outer, b_inner, ldb, conj_b,
-                         reinterpret_cast<double *>(up_ptr + 2 * szA),
-                         reinterpret_cast<double *>(up_ptr + 2 * szA + szB));
-
-    // Upload all 4 real/imag planes in one command buffer
-    vkResetCommandBuffer(ctx->cmd, 0);
+    auto *up_A = static_cast<double *>(ctx->h_stage_up.mapped);
+    auto *up_B = up_A + 2 * M * K;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(ctx->cmd, &bi);
-    VkBufferCopy cAr{0, 0, szA};
-    VkBufferCopy cAi{szA, 0, szA};
-    VkBufferCopy cBr{2 * szA, 0, szB};
-    VkBufferCopy cBi{2 * szA + szB, 0, szB};
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Ar.buffer, 1, &cAr);
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Ai.buffer, 1, &cAi);
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Br.buffer, 1, &cBr);
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Bi.buffer, 1, &cBi);
-    vkEndCommandBuffer(ctx->cmd);
-    if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
+
+    if (!strict) {
+        // De-interleave A, B directly into staging buffer (negating imaginary parts if CONJ_TRANS)
+        deinterleave_2d_c128(A, a_outer, a_inner, lda, conj_a, up_A, up_A + M * K, a_inner);
+        deinterleave_2d_c128(B, b_outer, b_inner, ldb, conj_b, up_B, up_B + K * N, b_inner);
+
+        // Upload all 4 real/imag planes in one command buffer
+        vkResetCommandBuffer(ctx->cmd, 0);
+        vkBeginCommandBuffer(ctx->cmd, &bi);
+        VkBufferCopy cAr{0, 0, szA};
+        VkBufferCopy cAi{szA, 0, szA};
+        VkBufferCopy cBr{2 * szA, 0, szB};
+        VkBufferCopy cBi{2 * szA + szB, 0, szB};
+        vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Ar.buffer, 1, &cAr);
+        vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Ai.buffer, 1, &cAi);
+        vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Br.buffer, 1, &cBr);
+        vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Bi.buffer, 1, &cBi);
+        vkEndCommandBuffer(ctx->cmd);
+        if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
+    }
 
     // Strides inside contiguous packed planes
-    uint32_t a_sr = (row_major != ta) ? static_cast<uint32_t>(K) : 1u;
+    uint32_t a_sr = (row_major != ta) ? uK : 1u;
     uint32_t a_sk = (row_major != ta) ? 1u : static_cast<uint32_t>(M);
-    uint32_t b_sr = (row_major != tb) ? 1u : static_cast<uint32_t>(K);
+    uint32_t b_sr = (row_major != tb) ? 1u : uK;
     uint32_t b_sk = (row_major != tb) ? static_cast<uint32_t>(N) : 1u;
     uint32_t c_sr = row_major ? static_cast<uint32_t>(N) : 1u;
     uint32_t c_sc = row_major ? 1u : static_cast<uint32_t>(M);
@@ -2439,6 +2446,9 @@ crtblas_status_t crtblas_zgemm(
     //   Pr = -1.0 * Ai * Bi + 1.0 * Pr
     //   Pi =  1.0 * Ar * Bi + 0.0 * Pi
     //   Pi =  1.0 * Ai * Br + 1.0 * Pi
+    // or 2 passes of twice the inner dimension in STRICT mode, which reuse the same two input buffers:
+    //   Pr = [Ar, -Ai] * [Br; Bi]
+    //   Pi = [Ar,  Ai] * [Bi; Br]
     struct Pass { VkBuffer a, b, c; double alpha, beta; };
     const Pass passes[4] = {
         {ctx->z_Ar.buffer, ctx->z_Br.buffer, ctx->z_Pr.buffer,  1.0, 0.0},
@@ -2446,15 +2456,36 @@ crtblas_status_t crtblas_zgemm(
         {ctx->z_Ar.buffer, ctx->z_Bi.buffer, ctx->z_Pi.buffer,  1.0, 0.0},
         {ctx->z_Ai.buffer, ctx->z_Br.buffer, ctx->z_Pi.buffer,  1.0, 1.0},
     };
+    const Pass strict_passes[2] = {
+        {ctx->z_Ar.buffer, ctx->z_Br.buffer, ctx->z_Pr.buffer, 1.0, 0.0},
+        {ctx->z_Ar.buffer, ctx->z_Br.buffer, ctx->z_Pi.buffer, 1.0, 0.0},
+    };
 
     uint32_t eff_spread = ctx->effective_max_spread(P, false);
     uint32_t agg_flags = 0u, agg_spread = 0u;
-    for (int p = 0; p < 4; ++p) {
-        ctx->bind_ozaki_buffers(kNumModuli, passes[p].a, passes[p].b, passes[p].c);
+    for (int p = 0; p < (strict ? 2 : 4); ++p) {
+        const Pass &pass = strict ? strict_passes[p] : passes[p];
+        ctx->bind_ozaki_buffers(kNumModuli, pass.a, pass.b, pass.c);
         vkResetCommandBuffer(ctx->cmd, 0);
         vkBeginCommandBuffer(ctx->cmd, &bi);
+        if (strict) {
+            // The second half of the inner dimension follows the first one in each row if the rows of
+            // the packed matrix run along it, and in the rows after the first half otherwise.
+            bool a_k_inner = (row_major != ta), b_k_inner = (row_major == tb);
+            double *a_2nd = up_A + (a_k_inner ? K : M * K);
+            double *b_2nd = up_B + (b_k_inner ? K : K * N);
+            deinterleave_2d_c128(A, a_outer, a_inner, lda, conj_a != (p == 0), up_A, a_2nd,
+                                 a_k_inner ? 2 * K : a_inner);
+            deinterleave_2d_c128(B, b_outer, b_inner, ldb, conj_b, p == 0 ? up_B : b_2nd,
+                                 p == 0 ? b_2nd : up_B, b_k_inner ? 2 * K : b_inner);
+            VkBufferCopy cA{0, 0, 2 * szA};
+            VkBufferCopy cB{2 * szA, 0, 2 * szB};
+            vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Ar.buffer, 1, &cA);
+            vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->z_Br.buffer, 1, &cB);
+            ctx->mem_barrier(ctx->cmd);
+        }
         ctx->record_ozaki_compute(ctx->cmd, uM, uN, uK, a_sr, a_sk, b_sr, b_sk, c_sr, c_sc,
-                                  passes[p].alpha, passes[p].beta, P, true);
+                                  pass.alpha, pass.beta, P, true);
         VkBufferCopy rF{0, 2 * szC, 16};
         vkCmdCopyBuffer(ctx->cmd, ctx->d_flags.buffer, ctx->h_stage_down.buffer, 1, &rF);
         vkEndCommandBuffer(ctx->cmd);
@@ -2499,6 +2530,7 @@ crtblas_status_t crtblas_zgemm(
 
     bool a_one  = (alpha.re == 1.0 && alpha.im == 0.0);
     bool b_zero = (beta.re  == 0.0 && beta.im  == 0.0);
+    bool b_one  = (beta.re  == 1.0 && beta.im  == 0.0); // adds C as it is: 0 * Inf would give NaN
 
     for (int64_t i = 0; i < c_outer; ++i) {
         const double *pr_row = pr_buf + i * c_inner;
@@ -2518,8 +2550,8 @@ crtblas_status_t crtblas_zgemm(
                 double pr = pr_row[j], pi = pi_row[j];
                 double cr = crow[j].re, ci = crow[j].im;
                 crow[j] = {
-                    (alpha.re * pr - alpha.im * pi) + (beta.re * cr - beta.im * ci),
-                    (alpha.re * pi + alpha.im * pr) + (beta.re * ci + beta.im * cr),
+                    (alpha.re * pr - alpha.im * pi) + (b_one ? cr : beta.re * cr - beta.im * ci),
+                    (alpha.re * pi + alpha.im * pr) + (b_one ? ci : beta.re * ci + beta.im * cr),
                 };
             }
         }
