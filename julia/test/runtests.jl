@@ -320,6 +320,39 @@ end
     @test all(values[i] == eigh(Symmetric(jobs[i][1])).values for i in eachindex(jobs))
 end
 
+@testset "DeviceMatrix $T" for T in (Float64, Float128)
+    Device() do gpu
+        A, B = random(T, 37, 41), random(T, 41, 29)
+        dA = upload(gpu, A)
+        dB = upload(gpu, B)
+        @test dA isa DeviceMatrix{T} && size(dA) == (37, 41) && isopen(dA)
+        dC = matmul(gpu, dA, dB)
+        @test dC isa DeviceMatrix{T} && size(dC) == (37, 29)
+        @test error_of(Array(dC), exact(A, B)) < tolerance(T)
+        @test Array(transpose(dA)) == Matrix(transpose(A))
+
+        # Reusable output buffer + zero-copy adjoint + A == B aliasing (dA' * dA)
+        dG = DeviceMatrix{T}(undef, gpu, 41, 41)
+        @test matmul!(gpu, dG, dA', dA) === dG
+        @test error_of(download(dG), exact(A', A)) < tolerance(T)
+
+        # Chained GPU-resident matmul
+        dChain = matmul(gpu, dC, dC')
+        @test error_of(download(dChain), exact(A * B, (A * B)')) < tolerance(T) * 100
+
+        # In-place upload!
+        upload!(dB, -B)
+        @test error_of(download(matmul(gpu, dA, dB)), exact(A, -B)) < tolerance(T)
+
+        # Aliasing & closed guards
+        @test_throws ArgumentError matmul!(gpu, dA, dA, dA')
+        close(dA)
+        @test !isopen(dA)
+        @test_throws CrtblasError download(dA)
+        close(dB); close(dC); close(dG); close(dChain)
+    end
+end
+
 @testset "close" begin
     gpu = Device()
     @test isopen(gpu) && matmul(gpu, [1.0;;], [1.0;;]) == [1;;]

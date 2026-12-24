@@ -64,11 +64,16 @@ default device.
   `Float64`. Transposes, adjoints, views, `Symmetric` and any other `AbstractMatrix` work.
 - **`matmul!(gpu, C, A, B, α = true, β = false)`**: stores `α * A * B + β * C` in `C`, like
   `LinearAlgebra.mul!`.
+- **`upload(gpu, A)` / `DeviceMatrix{T}(undef, gpu, m, n)` / `download(dA)`**: keep `Float64` or
+  `Float128` matrices in GPU memory across repeated `matmul` / `matmul!` calls to avoid PCIe transfers.
+  `transpose(dA)` and `dA'` are zero-copy views, `upload!(dA, A)` overwrites in place, and `Array(dA)` is
+  an alias for `download(dA)`.
 - **`eigh(gpu, A)`**: all eigenvalues (ascending) and eigenvectors of a real symmetric matrix, in FP128, as
   a `LinearAlgebra.Eigen`. `A` must be exactly symmetric; `Symmetric(A)` uses only the upper triangle and
   `Symmetric(A, :L)` only the lower one. Errors are about 1e-34 times the largest eigenvalue, so
   eigenvalues much smaller than that have fewer correct digits.
-- **`close(gpu)`**: frees the GPU memory. Leaving the `do` block does this.
+- **`close(gpu)`**: frees the GPU memory (including any open `DeviceMatrix` buffers belonging to it).
+  Leaving the `do` block does this.
 
 `accuracy = :fast` is accurate relative to the largest entries of each row of `A` and column of `B`.
 `:accurate` throws an error if those entries differ so much in size that small ones would lose many

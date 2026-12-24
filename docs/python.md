@@ -85,11 +85,18 @@ default the `CRTBLAS_DEVICE` environment variable or the best available GPU is u
 `crtblas.list_devices()` shows what is available. `crtblas.matmul` and `crtblas.eigh` are shortcuts that
 use one shared default device.
 
-- **`matmul(a, b)`**: product of two 2-D arrays. The result is FP128 if either input is, otherwise FP64.
+- **`matmul(a, b, *, out=None)`**: product of two 2-D arrays. When both inputs are `DeviceArray` instances on
+  this device, the product runs entirely on the GPU without copying over PCIe (writing into `out` if
+  given) and returns a `DeviceArray`. Otherwise the result is a NumPy array (`FP128` if either input is,
+  otherwise `FP64`).
+- **`upload(a)` / `empty(shape, dtype=np.float64)`**: allocate a 2-D matrix in GPU memory as a
+  `DeviceArray`. Use `.T` for a zero-copy transpose view, `.upload(a)` to overwrite in place,
+  `.to_numpy()` to copy back to the CPU, and `.close()` (or `with`) to free it early.
 - **`eigh(a)`**: all eigenvalues (ascending) and eigenvectors of a real symmetric matrix, in FP128. Like
   `numpy.linalg.eigh`, it uses the lower triangle and returns eigenvectors in columns. Errors are about
   1e-34 times the largest eigenvalue, so eigenvalues much smaller than that have fewer correct digits.
-- **`close()`**: frees the GPU memory. Leaving the `with` block does this.
+- **`close()`**: frees the GPU memory (including any open `DeviceArray` buffers belonging to this device).
+  Leaving the `with` block does this.
 
 `accuracy="fast"` is accurate relative to the largest entries of each row of `a` and column of `b`.
 `"accurate"` raises an error if those entries differ so much in size that small ones would lose many

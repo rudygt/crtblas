@@ -204,6 +204,44 @@ def test_interrupt():
         crtblas._FP64_EIGH = original
 
 
+def test_device_arrays():
+    with Device() as gpu:
+        for dtype, tol in ((np.float64, 1e-12), (quad, 1e-32)):
+            a = RNG.uniform(-1, 1, (37, 41)).astype(dtype) if dtype == np.float64 else random_quad(37, 41)
+            b = RNG.uniform(-1, 1, (41, 29)).astype(dtype) if dtype == np.float64 else random_quad(41, 29)
+            da = gpu.upload(a)
+            db = gpu.upload(b)
+            dc = gpu.matmul(da, db)
+            assert isinstance(dc, crtblas.DeviceArray) and dc.shape == (37, 29) and dc.dtype == dtype
+            assert error(dc.to_numpy(), a @ b) < tol
+
+            # Reusable output buffer and zero-copy .T transpose + A == B aliasing (da.T @ da)
+            gram = gpu.empty((41, 41), dtype=dtype)
+            res = gpu.matmul(da.T, da, out=gram)
+            assert res is gram
+            assert error(gram.to_numpy(), a.T @ a) < tol
+            assert error(da.T.to_numpy(), a.T) == 0
+
+            # Multi-step chain stays on GPU
+            chain = gpu.matmul(dc, dc.T)
+            assert error(chain.to_numpy(), (a @ b) @ (a @ b).T) < tol * 100
+
+            # In-place upload overwrite
+            b2 = -b
+            db.upload(b2)
+            assert error(gpu.matmul(da, db).to_numpy(), a @ b2) < tol
+
+            # Error guards: mixed host/device, aliasing out, closed buffer
+            raises(TypeError, "DeviceArray", gpu.matmul, da, b)
+            raises(ValueError, "alias", lambda: gpu.matmul(da, da.T, out=da))
+            da.close()
+            raises(CrtblasError, "closed", da.to_numpy)
+
+        # Device.close() automatically frees any still-open DeviceArrays
+        leaked = gpu.upload(np.eye(4))
+    raises(CrtblasError, "closed", leaked.to_numpy)
+
+
 def test_close():
     with Device() as device:
         assert device.matmul(np.eye(2), np.eye(2))[0, 0] == 1

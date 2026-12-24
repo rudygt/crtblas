@@ -200,6 +200,72 @@ crtblas_status_t crtblas_bench_qgemm_resident(
     crtblas_timing_t *last_timing_out
 );
 
+/* --- GPU-resident device buffers --- */
+
+typedef struct crtblas_buf crtblas_buf_t;
+
+/* Allocate a device-local GPU buffer of `bytes` bytes owned by `ctx`.
+ * Free every buffer with crtblas_buf_free(ctx, buf) before calling crtblas_destroy(ctx).
+ * Returns NULL on invalid arguments or allocation failure.
+ */
+crtblas_buf_t *crtblas_buf_alloc(crtblas_ctx_t *ctx, size_t bytes);
+void crtblas_buf_free(crtblas_ctx_t *ctx, crtblas_buf_t *buf);
+size_t crtblas_buf_size(const crtblas_buf_t *buf);
+
+/* Copy `bytes` between host memory and a GPU buffer at byte offset `offset`. */
+crtblas_status_t crtblas_buf_upload(
+    crtblas_ctx_t *ctx,
+    crtblas_buf_t *dst,
+    size_t offset,
+    const void *src,
+    size_t bytes
+);
+crtblas_status_t crtblas_buf_download(
+    crtblas_ctx_t *ctx,
+    const crtblas_buf_t *src,
+    size_t offset,
+    void *dst,
+    size_t bytes
+);
+
+/* GPU-resident FP64 DGEMM: C = alpha * op(A) * op(B) + beta * C.
+ * A, B, C must be buffers allocated from `ctx`. A and B may alias (e.g. X^T * X);
+ * C must not alias A or B. On CRTBLAS_ERR_FALLBACK, A and B are untouched and C's
+ * contents are unspecified.
+ */
+crtblas_status_t crtblas_dgemm_dev(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_trans_t transa,
+    crtblas_trans_t transb,
+    int64_t M, int64_t N, int64_t K,
+    double alpha,
+    const crtblas_buf_t *A, int64_t lda,
+    const crtblas_buf_t *B, int64_t ldb,
+    double beta,
+    crtblas_buf_t *C, int64_t ldc,
+    crtblas_timing_t *timing_out /* optional, may be NULL */
+);
+
+/* GPU-resident FP128 QGEMM: C = alpha * op(A) * op(B) + beta * C.
+ * Supports alpha in {+1, -1} with beta == 0, plus alpha == 0 with beta in {0, 1}
+ * (other scalar combinations return CRTBLAS_ERR_INVALID_ARG).
+ * A and B may alias; C must not alias A or B.
+ */
+crtblas_status_t crtblas_qgemm_dev(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_trans_t transa,
+    crtblas_trans_t transb,
+    int64_t M, int64_t N, int64_t K,
+    crtblas_f128_t alpha,
+    const crtblas_buf_t *A, int64_t lda,
+    const crtblas_buf_t *B, int64_t ldb,
+    crtblas_f128_t beta,
+    crtblas_buf_t *C, int64_t ldc,
+    crtblas_timing_t *timing_out /* optional, may be NULL */
+);
+
 #ifdef __cplusplus
 }
 #endif
