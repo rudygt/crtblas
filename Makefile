@@ -44,7 +44,12 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim check-fork
+CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim check-fork check-eigen
+
+# Only the FP128 eigensolver example needs LAPACK. Without it, `make check` skips check-eigen.
+LAPACK_LIBS ?= -llapack
+HAVE_LAPACK = $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }' | \
+  $(CXX) -x c++ - -x none -o /dev/null $(LAPACK_LIBS) 2>/dev/null && echo yes)
 
 .PHONY: all clean check check-device check-flexiblas $(CHECKS)
 
@@ -80,8 +85,12 @@ build/test_edge_cases: tests/test_edge_cases.cpp build/libcrtblas.so
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
 
+# Not part of `all`: needs LAPACK.
+build/fp128_eigen: examples/fp128_eigen.cpp examples/fp128_eigen.hpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ examples/fp128_eigen.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas $(LAPACK_LIBS) -lquadmath
+
 check: $(CHECKS)
-	@echo "ALL CHECKS PASS on '$(CHECK_DEVICE)'"
+	@echo "ALL CHECKS PASS on '$(CHECK_DEVICE)'$(if $(HAVE_LAPACK),, (check-eigen SKIPPED: LAPACK not found))"
 
 check-device: all
 	@$(CHECK_ENV) ./build/test_edge_cases "$(CHECK_DEVICE)" >/dev/null 2>build/check-device.log || \
@@ -113,6 +122,18 @@ check-shim: check-device
 
 check-fork: check-device
 	$(call run_shim,tests/test_fork_shim.py,CRTBLAS_ACCURACY=fast)
+
+ifneq ($(filter check check-eigen,$(MAKECMDGOALS)),)
+ifeq ($(HAVE_LAPACK),yes)
+check-eigen: build/fp128_eigen
+endif
+endif
+check-eigen: check-device
+	@if [ -z "$(HAVE_LAPACK)" ]; then \
+	  echo "SKIP check-eigen: LAPACK not found (install liblapack-dev or set LAPACK_LIBS)"; \
+	else \
+	  $(CHECK_ENV) ./build/fp128_eigen --device "$(CHECK_DEVICE)" check; \
+	fi
 
 # Not part of `check`: needs a FlexiBLAS 3.x installation (LP64 and/or ILP64).
 check-flexiblas: check-device
