@@ -42,6 +42,8 @@ typedef enum {
  *      Returns CRTBLAS_ERR_FALLBACK whenever any non-zero input mantissa bit would be truncated.
  *      When CRTBLAS_OK is returned, the result is the exact correctly-rounded mathematical
  *      product (<= 0.5 ULP of the infinite-precision dot product, immune to cancellation).
+ *      This covers op(A) * op(B), and for ZGEMM its real and imaginary parts separately. Applying
+ *      alpha and beta (other than alpha = 1, beta = 0) then rounds again in FP64 arithmetic.
  */
 typedef enum {
     CRTBLAS_ACCURACY_FAST     = 0,
@@ -161,6 +163,8 @@ typedef struct {
  * Supports CRTBLAS_NO_TRANS, CRTBLAS_TRANS, and CRTBLAS_CONJ_TRANS.
  * Uploads real/imaginary planes once and evaluates the 4 real products GPU-resident
  * (numerically stable regardless of real/imaginary scale ratio).
+ * CRTBLAS_ACCURACY_STRICT instead uses 2 real products with inner dimension 2K, to round each part
+ * only once. It therefore needs K <= 65535, and real and imaginary parts of similar size.
  * On CRTBLAS_ERR_FALLBACK, host C is untouched.
  */
 crtblas_status_t crtblas_zgemm(

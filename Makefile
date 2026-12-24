@@ -96,7 +96,7 @@ build/test_buffers: tests/test_buffers.cpp examples/fp128_eigen.hpp build/libcrt
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_buffers.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
 build/test_zgemm: tests/test_zgemm.cpp build/libcrtblas.so
-	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_zgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -o $@ tests/test_zgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl
 
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
@@ -107,7 +107,7 @@ build/libfake_blas.so: tests/test_shim_symbols.cpp
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -DFAKE_BLAS -shared -o $@ $<
 
 build/test_shim_symbols: tests/test_shim_symbols.cpp build/libfake_blas.so
-	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ $< -Lbuild -Wl,-rpath,'$$ORIGIN' -lfake_blas
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ $< -Lbuild -Wl,-rpath,'$$ORIGIN' -lfake_blas -ldl
 
 # Not part of `all`: needs LAPACK.
 build/fp128_eigen: examples/fp128_eigen.cpp examples/fp128_eigen.hpp build/libcrtblas.so
@@ -164,8 +164,10 @@ check-accuracy: check-device
 
 check-shim-symbols: check-device build/test_shim_symbols
 	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so ./build/test_shim_symbols
+	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 ./build/test_shim_symbols --hook build/libflexiblas_hook_crtblas.so
+	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 ./build/test_shim_symbols --hook64 build/libflexiblas_hook_crtblas64.so
 	@notice() { CRTBLAS_VERBOSE=1 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so "$$@" 2>&1; }; \
-	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM call was intercepted" && \
+	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM or ZGEMM call was intercepted" && \
 	test -z "$$(notice /bin/true)" || { echo "FAIL: wrong notice about unused shim"; exit 1; }
 
 # The shim falls back to CPU BLAS silently, so also require that calls were really offloaded.

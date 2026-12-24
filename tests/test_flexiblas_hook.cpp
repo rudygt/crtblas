@@ -1,9 +1,11 @@
 // Live end-to-end test linking directly against upstream libflexiblas.so
-// and exercising the CRTBLAS hook across both Fortran dgemm_ and cblas_dgemm.
+// and exercising the CRTBLAS hook across Fortran dgemm_ and zgemm_, cblas_dgemm and cblas_zgemm.
 // Compile with -DFLEXIBLAS_INTEGER8 for libflexiblas64.so (ILP64).
 // These checks also pass on plain CPU BLAS; tests/check_flexiblas.py verifies the offload counts.
 
+#include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +31,19 @@ void cblas_dgemm(int layout, int TransA, int TransB,
                  const double alpha, const double *A, const fb_int lda,
                  const double *B, const fb_int ldb,
                  const double beta, double *C, const fb_int ldc);
+
+void zgemm_(const char *transa, const char *transb,
+            const fb_int *m, const fb_int *n, const fb_int *k,
+            const std::complex<double> *alpha, const std::complex<double> *a, const fb_int *lda,
+            const std::complex<double> *b, const fb_int *ldb,
+            const std::complex<double> *beta, std::complex<double> *c, const fb_int *ldc,
+            size_t len_a, size_t len_b);
+
+void cblas_zgemm(int layout, int TransA, int TransB,
+                 const fb_int M, const fb_int N, const fb_int K,
+                 const void *alpha, const void *A, const fb_int lda,
+                 const void *B, const fb_int ldb,
+                 const void *beta, void *C, const fb_int ldc);
 }
 
 int main() {
@@ -112,6 +127,32 @@ int main() {
             return 4;
         }
         std::printf("PASS FlexiBLAS reviewer 512x512 spread=30 cancellation (exact 2^-56)\n");
+    }
+
+    // 5. Large complex C = alpha A^H B + beta C (384x384) through zgemm_ and cblas_zgemm -> offloaded!
+    {
+        fb_int n = 384;
+        std::vector<std::complex<double>> A(n * n), B(n * n), C(n * n, {1.0, -2.0}), D = C;
+        for (auto &v : A) v = {udist(rng), udist(rng)};
+        for (auto &v : B) v = {udist(rng), -udist(rng)};
+        std::complex<double> alpha{2.0, -1.0}, beta{-0.5, 0.25};
+        zgemm_("C", "N", &n, &n, &n, &alpha, A.data(), &n, B.data(), &n, &beta, C.data(), &n, 1, 1);
+        cblas_zgemm(102, 113, 111, n, n, n, &alpha, A.data(), n, B.data(), n, &beta, D.data(), n);
+
+        double max_err = 0.0;
+        for (int j = 0; j < n; j += 48) {
+            for (int i = 0; i < n; i += 48) {
+                std::complex<double> ref = 0.0;
+                for (int k = 0; k < n; ++k) ref += std::conj(A[i * n + k]) * B[j * n + k];
+                ref = alpha * ref + beta * std::complex<double>(1.0, -2.0);
+                max_err = std::max({max_err, std::abs(C[j * n + i] - ref), std::abs(D[j * n + i] - ref)});
+            }
+        }
+        if (!(max_err < 1e-9)) {
+            std::fprintf(stderr, "FAIL FlexiBLAS large zgemm_ and cblas_zgemm: max_err=%g\n", max_err);
+            return 5;
+        }
+        std::printf("PASS FlexiBLAS large zgemm_ and cblas_zgemm (384x384, max_err=%.2e)\n", max_err);
     }
 
     std::printf("ALL FLEXIBLAS NUMERICAL TESTS PASS!\n");

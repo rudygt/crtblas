@@ -92,6 +92,9 @@ def test_matmul_errors():
     raises(ValueError, "2-dimensional", crtblas.matmul, a, np.ones(3))
     raises(TypeError, "complex FP128", crtblas.matmul, a.astype(quad), a.astype(complex))
     raises(TypeError, "real symmetric", crtblas.eigh, a.astype(complex))
+    with Device() as gpu:
+        for dtype in (np.float64, quad):
+            raises(TypeError, "not complex", gpu.empty((3, 3), dtype).upload, a * 1j)
     if np.finfo(np.longdouble).nmant > 52:  # on some platforms it is the same as float64
         raises(TypeError, "unsupported dtype", crtblas.matmul, a, a.astype(np.longdouble))
     for dtype in (np.float64, quad):

@@ -1,8 +1,12 @@
 // Verification & benchmark CLI for crtblas_zgemm (complex FP64 / complex128 GEMM).
 // Tests all 18 (layout x {N, T, C} x {N, T, C}) combinations with non-contiguous strides & canaries,
-// real/imaginary scale-mismatch stability, BLAS alpha==0 / beta==0 NaN semantics, and accuracy modes.
+// real/imaginary scale-mismatch stability, BLAS alpha==0 / beta==0 NaN semantics, accuracy modes, and
+// GPU memory that is too small to keep the buffers of earlier calls.
 
 #include "crtblas.h"
+
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +17,8 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <dlfcn.h>
+#include <map>
 #include <vector>
 
 static void die(const char *msg, int line) {
@@ -20,6 +26,26 @@ static void die(const char *msg, int line) {
     std::exit(1);
 }
 #define CHECK(cond) do { if (!(cond)) die(#cond, __LINE__); } while (0)
+
+// Replace the Vulkan functions that libcrtblas.so calls, to limit how much memory it can allocate.
+static std::map<VkDeviceMemory, VkDeviceSize> allocations;
+static VkDeviceSize allocated = 0, allocation_limit = ~VkDeviceSize(0);
+
+extern "C" VkResult vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
+                                     const VkAllocationCallbacks *callbacks, VkDeviceMemory *memory) {
+    static auto real = reinterpret_cast<PFN_vkAllocateMemory>(dlsym(RTLD_NEXT, "vkAllocateMemory"));
+    if (allocated + info->allocationSize > allocation_limit) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkResult result = real(device, info, callbacks, memory);
+    if (result == VK_SUCCESS) allocated += allocations[*memory] = info->allocationSize;
+    return result;
+}
+
+extern "C" void vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *callbacks) {
+    static auto real = reinterpret_cast<PFN_vkFreeMemory>(dlsym(RTLD_NEXT, "vkFreeMemory"));
+    allocated -= allocations[memory];
+    allocations.erase(memory);
+    real(device, memory, callbacks);
+}
 
 static std::complex<long double> to_cld(crtblas_c128_t z) {
     return {static_cast<long double>(z.re), static_cast<long double>(z.im)};
@@ -162,6 +188,12 @@ static void test_scale_mismatch_and_guards(crtblas_ctx_t *ctx) {
                         N, N, N, one, A.data(), N, B.data(), N, zero, Cnan.data(), N, nullptr) == CRTBLAS_OK);
     for (const auto &z : Cnan) CHECK(std::isfinite(z.re) && std::isfinite(z.im));
 
+    // beta == (1, 0) must add C as it is: 0 * Inf would turn the other part into NaN
+    std::vector<crtblas_c128_t> Cinf(N * N, {std::numeric_limits<double>::infinity(), 2.0});
+    CHECK(crtblas_zgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+                        N, N, N, one, A.data(), N, B.data(), N, one, Cinf.data(), N, nullptr) == CRTBLAS_OK);
+    for (int64_t i = 0; i < N * N; ++i) CHECK(std::isinf(Cinf[i].re) && Cinf[i].im == 2.0 + Cnan[i].im);
+
     // 3. NaN in imaginary part only -> CRTBLAS_ERR_FALLBACK, host C untouched
     auto Abad = A;
     Abad[3].im = qnan;
@@ -188,6 +220,106 @@ static void test_scale_mismatch_and_guards(crtblas_ctx_t *ctx) {
     for (const auto &z : Ckeep) CHECK(z.re == 12.5 && z.im == -7.25);
 
     std::printf("  PASS real/imag scale mismatch (im_rel=%.2e), BLAS NaN semantics & accuracy fallback guards\n", max_im_rel);
+}
+
+// Every OK result in STRICT mode must be the correctly rounded product, also when the two real products
+// behind one part of the result nearly cancel. All inputs are integers, so __int128 gives exact sums.
+static void test_strict(crtblas_ctx_t *ctx) {
+    crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_STRICT);
+    std::mt19937_64 rng(31);
+    std::uniform_int_distribution<int64_t> big(int64_t(1) << 52, (int64_t(1) << 53) - 8), small(0, 7);
+    const crtblas_trans_t trans_list[3] = {CRTBLAS_NO_TRANS, CRTBLAS_TRANS, CRTBLAS_CONJ_TRANS};
+    const crtblas_c128_t one{1.0, 0.0}, zero{0.0, 0.0};
+    const int64_t sizes[3][3] = {{1, 1, 1}, {7, 5, 9}, {19, 34, 33}};
+
+    for (const auto &size : sizes) {
+        const int64_t M = size[0], N = size[1], K = size[2];
+        // im = re + small, with the sign of b.im flipped in odd columns: the real parts of the products
+        // nearly cancel in even columns and the imaginary parts in odd ones.
+        std::vector<int64_t> ar(M * K), ai(M * K), br(K * N), bi(K * N);
+        for (int64_t i = 0; i < M * K; ++i) { ar[i] = big(rng); ai[i] = ar[i] + small(rng); }
+        for (int64_t i = 0; i < K * N; ++i) {
+            br[i] = big(rng);
+            bi[i] = (br[i] + small(rng)) * ((i % N) % 2 ? -1 : 1);
+        }
+        for (int variant = 0; variant < 18; ++variant) {
+            const bool row = variant < 9;
+            const crtblas_trans_t ta = trans_list[variant / 3 % 3], tb = trans_list[variant % 3];
+            const bool a_rows = row == (ta == CRTBLAS_NO_TRANS), b_rows = row == (tb == CRTBLAS_NO_TRANS);
+            const int64_t lda = (a_rows ? K : M) + 2, ldb = (b_rows ? N : K) + 1, ldc = row ? N : M;
+            std::vector<crtblas_c128_t> A(lda * (a_rows ? M : K)), B(ldb * (b_rows ? K : N)), C(M * N);
+            const double sa = ta == CRTBLAS_CONJ_TRANS ? -1.0 : 1.0, sb = tb == CRTBLAS_CONJ_TRANS ? -1.0 : 1.0;
+            for (int64_t k = 0; k < K; ++k) {
+                for (int64_t m = 0; m < M; ++m)
+                    A[a_rows ? m * lda + k : k * lda + m] = {double(ar[m * K + k]), sa * double(ai[m * K + k])};
+                for (int64_t n = 0; n < N; ++n)
+                    B[b_rows ? k * ldb + n : n * ldb + k] = {double(br[k * N + n]), sb * double(bi[k * N + n])};
+            }
+            CHECK(crtblas_zgemm(ctx, row ? CRTBLAS_ROW_MAJOR : CRTBLAS_COL_MAJOR, ta, tb, M, N, K, one,
+                                A.data(), lda, B.data(), ldb, zero, C.data(), ldc, nullptr) == CRTBLAS_OK);
+            for (int64_t m = 0; m < M; ++m) {
+                for (int64_t n = 0; n < N; ++n) {
+                    __int128 re = 0, im = 0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const __int128 x = ar[m * K + k], y = ai[m * K + k], u = br[k * N + n], v = bi[k * N + n];
+                        re += x * u - y * v;
+                        im += x * v + y * u;
+                    }
+                    const crtblas_c128_t got = C[row ? m * ldc + n : n * ldc + m];
+                    CHECK(got.re == static_cast<double>(re) && got.im == static_cast<double>(im));
+                }
+            }
+        }
+    }
+
+    // The real products have inner dimension 2K, which must stay within the limit of 131071.
+    std::vector<crtblas_c128_t> ones(65536, one);
+    crtblas_c128_t c{5.0, 5.0};
+    CHECK(crtblas_zgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS, 1, 1, 65536, one,
+                        ones.data(), 65536, ones.data(), 1, zero, &c, 1, nullptr) == CRTBLAS_ERR_FALLBACK);
+    CHECK(c.re == 5.0 && c.im == 5.0);
+    CHECK(crtblas_zgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS, 1, 1, 65535, one,
+                        ones.data(), 65535, ones.data(), 1, zero, &c, 1, nullptr) == CRTBLAS_OK);
+    CHECK(c.re == 65535.0 && c.im == 0.0);
+    std::printf("  PASS STRICT results are correctly rounded in all 18 variants, also under cancellation\n");
+}
+
+// A DGEMM that worked before a ZGEMM must work after it, whether or not the ZGEMM found enough memory.
+static void test_tight_memory(const char *dev) {
+    const int64_t N = 128;
+    std::vector<double> a(N * N), c(N * N);
+    std::vector<crtblas_c128_t> z(N * N), w(N * N);
+    for (int64_t i = 0; i < N * N; ++i) { a[i] = 1.0; z[i] = {1.0, 1.0}; }
+
+    // DGEMM needs about 144 N^2 bytes and ZGEMM 192 N^2 (224 N^2 in STRICT mode), including the
+    // buffers for transfers. Keeping the ZGEMM planes would take DGEMM to 216 N^2 (248 N^2).
+    const struct { int64_t limit; crtblas_accuracy_t accuracy; crtblas_status_t zgemm; } cases[] = {
+        {200, CRTBLAS_ACCURACY_FAST, CRTBLAS_OK},     {180, CRTBLAS_ACCURACY_FAST, CRTBLAS_ERR_VULKAN},
+        {150, CRTBLAS_ACCURACY_FAST, CRTBLAS_ERR_VULKAN}, {230, CRTBLAS_ACCURACY_STRICT, CRTBLAS_OK},
+        {180, CRTBLAS_ACCURACY_STRICT, CRTBLAS_ERR_VULKAN},
+    };
+    for (const auto &t : cases) {
+        crtblas_ctx_t *ctx = crtblas_create(dev);
+        CHECK(ctx != nullptr);
+        crtblas_set_accuracy(ctx, t.accuracy);
+        allocation_limit = allocated + static_cast<VkDeviceSize>(t.limit * N * N);
+        for (int call = 0; call < 5; ++call) {
+            if (call == 1 || call == 3) {
+                CHECK(crtblas_zgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS, N, N, N, {1.0, 0.0},
+                                    z.data(), N, z.data(), N, {0.0, 0.0}, w.data(), N, nullptr) == t.zgemm);
+                for (const auto &x : w) CHECK(t.zgemm != CRTBLAS_OK || (x.re == 0.0 && x.im == 2.0 * N));
+            } else {
+                std::fill(c.begin(), c.end(), -1.0);
+                CHECK(crtblas_dgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS, N, N, N, 1.0,
+                                    a.data(), N, a.data(), N, 0.0, c.data(), N, nullptr) == CRTBLAS_OK);
+                for (double x : c) CHECK(x == N);
+            }
+        }
+        allocation_limit = ~VkDeviceSize(0);
+        crtblas_destroy(ctx);
+        CHECK(allocated == 0);
+    }
+    std::printf("  PASS DGEMM and ZGEMM take turns when GPU memory is tight\n");
 }
 
 static void run_bench(crtblas_ctx_t *ctx, int iters, const std::vector<int64_t> &sizes) {
@@ -261,8 +393,10 @@ int main(int argc, char **argv) {
 
     test_all_18_layouts(ctx);
     test_scale_mismatch_and_guards(ctx);
+    test_strict(ctx);
 
     crtblas_destroy(ctx);
+    test_tight_memory(dev);
     std::printf("ALL ZGEMM TESTS PASS!\n");
     return 0;
 }

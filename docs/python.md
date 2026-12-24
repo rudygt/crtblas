@@ -109,7 +109,8 @@ digits. `"strict"` raises one if any input digit would be lost.
 large for the device, or inputs refused by the accuracy mode. There is no silent fallback to the CPU.
 
 - Matrix size is limited by GPU memory and by the driver's buffer limits, and the inner dimension of a
-  product by 131071. The largest size tested is 4096 x 4096, on a 16 GB card.
+  product by 131071 (65535 for complex products with `"strict"`). The largest size tested is
+  4096 x 4096, on a 16 GB card.
 - Calls from several threads are safe and run one after another.
 - crtblas cannot be used in a process forked from one that already used it. Use the "spawn" start
   method of `multiprocessing`.

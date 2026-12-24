@@ -275,6 +275,8 @@ class DeviceArray:
         if self._owner is not None:
             raise CrtblasError("cannot upload into a transposed view; upload into the original DeviceArray")
         x = _as_matrix(a, "a")
+        if np.issubdtype(x.dtype, np.complexfloating):
+            raise TypeError("DeviceArray supports only float64 and crtblas.quad, not complex data")
         if x.shape != self._shape:
             raise ValueError(f"expected shape {self._shape}, got {x.shape}")
         if 0 in self._shape:

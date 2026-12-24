@@ -40,18 +40,18 @@ verbose = 1
 
 To run from the build tree without installing, set `FLEXIBLAS_LIBRARY_PATH=$PWD/build` (`FLEXIBLAS64_LIBRARY_PATH` for ILP64).
 
-The plugins use the FlexiBLAS 3.x hook interface and pass declined calls on to the next hook or backend. They are tested against FlexiBLAS 3.6.0 with Fortran `dgemm_`, CBLAS `cblas_dgemm` and hook chaining, and need no FlexiBLAS headers to build.
+The plugins use the FlexiBLAS 3.x hook interface and pass declined calls on to the next hook or backend. They are tested against FlexiBLAS 3.6.0 with Fortran `dgemm_`, CBLAS `cblas_dgemm` and hook chaining, and against FlexiBLAS 3.4.4 also with `zgemm_` and `cblas_zgemm`, and need no FlexiBLAS headers to build.
 
 ## Environment variables
 
 These apply to both the shim and the hook plugin. `CRTBLAS_DEVICE`, `CRTBLAS_NO_COOPMAT` and `CRTBLAS_ALLOW_SOFT_DP4A` also apply to programs that use the C or Python API.
 
 - `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
-- `CRTBLAS_MIN_OPS` — Minimum $M \cdot N \cdot K$ to offload to GPU (default: `134217728` $\approx 512^3$). Smaller calls pass through to CPU BLAS.
-- `CRTBLAS_MIN_AI` — Minimum arithmetic intensity $\frac{2MNK}{8(MK + KN + MN)}$ in FLOPs/byte to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
+- `CRTBLAS_MIN_OPS` — Minimum number of real multiply-adds to offload to GPU: $M \cdot N \cdot K$ for `DGEMM`, $4 \cdot M \cdot N \cdot K$ for `ZGEMM` (default: `134217728`, which is $N = 512$ for square `DGEMM` and $N \approx 323$ for square `ZGEMM`). Smaller calls pass through to CPU BLAS.
+- `CRTBLAS_MIN_AI` — Minimum arithmetic intensity in FLOPs/byte, $\frac{2MNK}{8(MK + KN + MN)}$ for `DGEMM` and $\frac{8MNK}{16(MK + KN + MN)}$ for `ZGEMM`, to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
 - `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; adaptive spread guard derived from $P(K)$)*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
 - `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
 - `CRTBLAS_ALLOW_SOFT_DP4A=1` — Testing only: accept devices without hardware-accelerated DP4A, such as `llvmpipe`.
-- `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`, or a notice if the program loaded a BLAS library but no `DGEMM` call was intercepted.
+- `CRTBLAS_VERBOSE=1` — Log per-call timings and exit summary to `stderr`, or a notice if the program loaded a BLAS library but no `DGEMM` or `ZGEMM` call was intercepted.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.

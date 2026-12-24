@@ -1,7 +1,7 @@
 // Drop-in BLAS / LD_PRELOAD interceptor for crtblas.
 // Intercepts LP64 (dgemm_, cblas_dgemm) and ILP64 (dgemm_64_, cblas_dgemm64_) calls, with or
 // without the "scipy_" prefix used by the OpenBLAS builds inside NumPy and SciPy wheels.
-// Large dense DGEMMs go to Vulkan Ozaki-II; small shapes, non-finite inputs and safety-guard
+// Large dense DGEMMs and ZGEMMs go to Vulkan Ozaki-II; small shapes, non-finite inputs and safety-guard
 // triggers transparently fall back to the underlying CPU BLAS.
 
 #include "crtblas.h"
@@ -496,7 +496,7 @@ struct UnusedNotice {
             const char *file = std::strrchr(path.c_str(), '/');
             file = file ? file + 1 : path.c_str();
             if (std::strstr(file, "blas") || std::strstr(file, "mkl")) {
-                std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM call was intercepted\n",
+                std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM or ZGEMM call was intercepted\n",
                              program_invocation_short_name, file);
                 return;
             }

@@ -60,7 +60,7 @@ typedef struct _flexiblas_option_t {
 flexiblas_option_t flexiblas_options[] = {
     {"device",     "Vulkan device index or name substring (default: auto)",          FLEXIBLAS_OPTIONS_STRING, ""},
     {"accuracy",   "Accuracy mode: fast, accurate, or strict (default: accurate)",   FLEXIBLAS_OPTIONS_STRING, "accurate"},
-    {"min_ops",    "Minimum M*N*K to offload to GPU (default: 134217728)",           FLEXIBLAS_OPTIONS_INT,    "134217728"},
+    {"min_ops",    "Minimum M*N*K (ZGEMM: 4*M*N*K) to offload (default: 134217728)", FLEXIBLAS_OPTIONS_INT,    "134217728"},
     {"min_ai",     "Minimum arithmetic intensity FLOPs/byte (default: 32)",          FLEXIBLAS_OPTIONS_INT,    "32"},
     {"max_spread", "Optional explicit max row/col exponent spread (-1 = adaptive)",  FLEXIBLAS_OPTIONS_INT,    "-1"},
     {"verbose",    "Print offload timings and exit summary (0 or 1)",                FLEXIBLAS_OPTIONS_INT,    "0"},
@@ -70,7 +70,7 @@ flexiblas_option_t flexiblas_options[] = {
 flexiblas_hook_register_t flexiblas_register = {
     HOOK_NAME_STR,
     HOOK_CFG_STR,
-    "Vulkan 1.3 Ozaki Scheme II FP64 DGEMM offload hook (CRTBLAS)",
+    "Vulkan 1.3 Ozaki Scheme II FP64 DGEMM and ZGEMM offload hook (CRTBLAS)",
     "Rudy Alvarez"
 };
 
