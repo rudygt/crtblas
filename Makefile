@@ -77,13 +77,13 @@ build/libcrtblas.so: src/crtblas.cpp include/crtblas.h build/spv_embed.hpp
 	@mkdir -p build
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -o $@ src/crtblas.cpp $(VK_LIB) -lpthread
 
-build/libcrtblas_shim.so: src/blas_shim.cpp build/libcrtblas.so
+build/libcrtblas_shim.so: src/blas_shim.cpp src/refusals.hpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -shared -o $@ src/blas_shim.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
 
-build/libflexiblas_hook_crtblas.so: src/flexiblas_hook.cpp build/libcrtblas.so
+build/libflexiblas_hook_crtblas.so: src/flexiblas_hook.cpp src/refusals.hpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -shared -o $@ src/flexiblas_hook.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
 
-build/libflexiblas_hook_crtblas64.so: src/flexiblas_hook.cpp build/libcrtblas.so
+build/libflexiblas_hook_crtblas64.so: src/flexiblas_hook.cpp src/refusals.hpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -DFLEXIBLAS_INTEGER8 -shared -o $@ src/flexiblas_hook.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
 
 build/test_crtblas: tests/test_crtblas.cpp build/libcrtblas.so
@@ -169,6 +169,7 @@ check-shim-symbols: check-device build/test_shim_symbols
 	@notice() { CRTBLAS_VERBOSE=1 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so "$$@" 2>&1; }; \
 	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM or ZGEMM call was intercepted" && \
 	test -z "$$(notice /bin/true)" || { echo "FAIL: wrong notice about unused shim"; exit 1; }
+	$(CHECK_ENV) python3 tests/check_refused.py
 
 # The shim falls back to CPU BLAS silently, so also require that calls were really offloaded.
 define run_shim

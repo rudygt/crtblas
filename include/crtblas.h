@@ -33,10 +33,10 @@ typedef enum {
  *      (|C_ij - (AB)_ij| <= O(K * 2^-P(K) * ||A_i||_inf * ||B_j||_inf)).
  *      May truncate small entries in rows/columns with wide exponent spread.
  *  - CRTBLAS_ACCURACY_ACCURATE:
- *      Adaptive row/column exponent-spread guard derived from actual scaling precision P(K):
- *      FP64 allows spread <= P(K) - 40 (16 bits at K<=2048, shrinking with K);
- *      FP128 allows spread <= P(K) - 88 (32 bits at K<=2048, shrinking with K).
- *      Protects against severe anti-aligned scaling while accelerating well-scaled dense matrices.
+ *      FP64: |C_ij - (AB)_ij| <= 2^-38 * sum_k |A_ik||B_kj|, or CRTBLAS_ERR_FALLBACK. This holds if the
+ *      exponent spread of every row of A and column of B is <= P(K) - 40 (16 bits at K<=2048, shrinking
+ *      with K). With a wider spread, an extra low-precision product checks it for each element.
+ *      FP128: allows spread <= P(K) - 88 (32 bits at K<=2048, shrinking with K), without that check.
  *  - CRTBLAS_ACCURACY_STRICT:
  *      Zero input-bit truncation allowed (exact per-element dropped-bit check during split).
  *      Returns CRTBLAS_ERR_FALLBACK whenever any non-zero input mantissa bit would be truncated.
@@ -55,6 +55,7 @@ typedef enum {
 #define CRTBLAS_FLAG_NONFINITE 0x1u /* NaN or Inf encountered in A or B */
 #define CRTBLAS_FLAG_SPREAD    0x2u /* Row/column exponent spread exceeded max_spread */
 #define CRTBLAS_FLAG_TRUNCATED 0x4u /* At least one non-zero input mantissa bit was truncated */
+#define CRTBLAS_FLAG_INACCURATE 0x8u /* Set with SPREAD, unless ACCURATE found the result accurate anyway */
 
 typedef struct {
     uint32_t index;
@@ -99,7 +100,8 @@ const crtblas_device_info_t *crtblas_device_info(const crtblas_ctx_t *ctx);
 void crtblas_set_accuracy(crtblas_ctx_t *ctx, crtblas_accuracy_t mode);
 
 /* Explicitly override the dynamic-range safety guard (max allowed intra-row/col exponent spread;
- * 0 disables the spread guard while keeping NaN/Inf and STRICT truncation checks). */
+ * 0 disables the spread guard while keeping NaN/Inf and STRICT truncation checks). With an explicit
+ * limit, a wider spread is always refused, even if the result would be accurate. */
 void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread);
 
 /* Full Ozaki-II FP64 DGEMM: C = alpha * op(A) * op(B) + beta * C.

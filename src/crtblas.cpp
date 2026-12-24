@@ -18,6 +18,7 @@ namespace {
 
 constexpr uint32_t kNumModuli = 16;
 constexpr uint32_t kNumModuliF128 = 34;
+constexpr uint32_t kNumChecked = kNumModuli + 1; // FP64 channels when ACCURATE checks the result
 
 struct SplitPC {
     uint32_t rows;
@@ -28,6 +29,7 @@ struct SplitPC {
     uint32_t stride_k;
     int32_t  P;
     uint32_t max_spread;
+    uint32_t check;
 };
 
 struct GemmDp4aPC {
@@ -48,6 +50,8 @@ struct ReconstructPC {
     uint32_t sum_stride;
     double   alpha;
     double   beta;
+    uint32_t check;
+    uint32_t _pad;
 };
 
 struct ReconstructF128PC {
@@ -291,7 +295,7 @@ struct crtblas_ctx {
 
     bool should_fallback(uint32_t flags, uint32_t eff_spread) const {
         if (flags & CRTBLAS_FLAG_NONFINITE) return true;
-        if (eff_spread != 0u && (flags & CRTBLAS_FLAG_SPREAD)) return true;
+        if (eff_spread != 0u && (flags & CRTBLAS_FLAG_SPREAD) && (flags & CRTBLAS_FLAG_INACCURATE)) return true;
         if (accuracy == CRTBLAS_ACCURACY_STRICT && (flags & CRTBLAS_FLAG_TRUNCATED)) return true;
         return false;
     }
@@ -559,6 +563,14 @@ struct crtblas_ctx {
         return check_limits_n(M, N, K, need_ozaki, kNumModuli, sizeof(double));
     }
 
+    // ACCURATE accepts a wide exponent spread if the result is still accurate. That check needs one
+    // more channel. Without room for it, or with an explicit limit, only the spread counts.
+    uint32_t fp64_channels(int64_t M, int64_t N, int64_t K) const {
+        bool check = accuracy == CRTBLAS_ACCURACY_ACCURATE && !has_explicit_spread &&
+                     check_limits_n(M, N, K, true, kNumChecked, sizeof(double));
+        return check ? kNumChecked : kNumModuli;
+    }
+
     uint64_t ts_delta(uint64_t end_v, uint64_t start_v) const {
         if (timestamp_valid_bits == 0) return 0;
         if (timestamp_valid_bits >= 64) return end_v - start_v;
@@ -621,8 +633,8 @@ struct crtblas_ctx {
         uint32_t K_pad = round_up(K, tile_k);
         uint32_t K_words = K_pad / 4u;
 
-        VkDeviceSize szExpA = static_cast<VkDeviceSize>(M_pad) * sizeof(int32_t);
-        VkDeviceSize szExpB = static_cast<VkDeviceSize>(N_pad) * sizeof(int32_t);
+        VkDeviceSize szExpA = 2 * static_cast<VkDeviceSize>(M_pad) * sizeof(int32_t); // exponents and row sums
+        VkDeviceSize szExpB = 2 * static_cast<VkDeviceSize>(N_pad) * sizeof(int32_t);
         VkDeviceSize szPackA = static_cast<VkDeviceSize>(num_ch) * M_pad * K_words * sizeof(uint32_t);
         VkDeviceSize szPackB = static_cast<VkDeviceSize>(num_ch) * N_pad * K_words * sizeof(uint32_t);
         VkDeviceSize szSums  = static_cast<VkDeviceSize>(num_ch) * M * sums_row_stride(N) * sizeof(int32_t);
@@ -644,10 +656,10 @@ struct crtblas_ctx {
     }
 
     void bind_ozaki_buffers(uint32_t num_ch, VkBuffer bufA, VkBuffer bufB, VkBuffer bufC) {
-        if (num_ch == kNumModuli) {
+        if (num_ch != kNumModuliF128) {
             bind_buffers(ds_split_a, {bufA, d_expA.buffer, d_packA.buffer, d_flags.buffer});
             bind_buffers(ds_split_b, {bufB, d_expB.buffer, d_packB.buffer, d_flags.buffer});
-            bind_buffers(ds_recon, {d_sums.buffer, d_expA.buffer, d_expB.buffer, bufC});
+            bind_buffers(ds_recon, {d_sums.buffer, d_expA.buffer, d_expB.buffer, bufC, d_flags.buffer});
         } else {
             bind_buffers(ds_split_f128_a, {bufA, d_expA.buffer, d_packA.buffer, d_flags.buffer});
             bind_buffers(ds_split_f128_b, {bufB, d_expB.buffer, d_packB.buffer, d_flags.buffer});
@@ -677,7 +689,8 @@ struct crtblas_ctx {
     }
 
     bool allocate_workspace(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki) {
-        return allocate_workspace_n(M, N, K, need_ozaki, kNumModuli, sizeof(double));
+        return allocate_workspace_n(M, N, K, need_ozaki, need_ozaki ? fp64_channels(M, N, K) : kNumModuli,
+                                    sizeof(double));
     }
 
     void record_ozaki_f128_compute(VkCommandBuffer cb,
@@ -706,13 +719,13 @@ struct crtblas_ctx {
         // 1. Split A and B into 34 INT8 residue planes
         uint32_t eff_spread = effective_max_spread(P, true);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.pipeline);
-        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, eff_spread};
+        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, eff_spread, 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.layout,
                                 0, 1, &ds_split_f128_a, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pca), &pca);
         vkCmdDispatch(cb, M_pad, 1, 1);
 
-        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread};
+        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread, 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split_f128.layout,
                                 0, 1, &ds_split_f128_b, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcb), &pcb);
@@ -775,13 +788,15 @@ struct crtblas_ctx {
 
         // 1. Split A and B
         uint32_t eff_spread = effective_max_spread(P, false);
+        uint32_t num_ch = fp64_channels(M, N, K);
+        uint32_t check = num_ch == kNumChecked ? 1u : 0u;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.pipeline);
-        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, eff_spread};
+        SplitPC pca{M, K, M_pad, K_words, a_sr, a_sk, P, eff_spread, check};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.layout, 0, 1, &ds_split_a, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pca), &pca);
         vkCmdDispatch(cb, M_pad, 1, 1);
 
-        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread};
+        SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread, check};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.layout, 0, 1, &ds_split_b, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcb), &pcb);
         vkCmdDispatch(cb, N_pad, 1, 1);
@@ -797,7 +812,7 @@ struct crtblas_ctx {
         GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N)};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
         vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
-        vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, kNumModuli);
+        vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, num_ch);
 
         mem_barrier(cb);
         if (do_ts) {
@@ -806,7 +821,7 @@ struct crtblas_ctx {
 
         // 3. Exact CRT reconstruction
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.pipeline);
-        ReconstructPC pcr{M, N, c_sr, c_sc, P, sums_row_stride(N), alpha, beta};
+        ReconstructPC pcr{M, N, c_sr, c_sc, P, sums_row_stride(N), alpha, beta, check, 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.layout, 0, 1, &ds_recon, 0, nullptr);
         vkCmdPushConstants(cb, pipe_recon.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
         vkCmdDispatch(cb, (N + 15u) / 16u, (M + 15u) / 16u, 1);
@@ -1080,7 +1095,7 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         !ctx->create_pipeline(ctx->pipe_gemm, crtblas_spv::gemm_dp4a_words,
                               crtblas_spv::gemm_dp4a_size, 3, sizeof(GemmDp4aPC)) ||
         !ctx->create_pipeline(ctx->pipe_recon, crtblas_spv::reconstruct_words,
-                              crtblas_spv::reconstruct_size, 4, sizeof(ReconstructPC)) ||
+                              crtblas_spv::reconstruct_size, 5, sizeof(ReconstructPC)) ||
         !ctx->create_pipeline(ctx->pipe_recon_f128, crtblas_spv::reconstruct_f128_words,
                               crtblas_spv::reconstruct_f128_size, 4, sizeof(ReconstructF128PC)) ||
         !ctx->create_pipeline(ctx->pipe_native, crtblas_spv::native_fp64_words,
@@ -2077,7 +2092,7 @@ crtblas_status_t crtblas_dgemm_dev(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits(K);
 
-    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, kNumModuli, true)) {
+    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, ctx->fp64_channels(M, N, K), true)) {
         return CRTBLAS_ERR_VULKAN;
     }
     ctx->bind_ozaki_buffers(kNumModuli, A->vk.buffer, B->vk.buffer, C->vk.buffer);
@@ -2399,7 +2414,7 @@ crtblas_status_t crtblas_zgemm(
                  ctx->ensure_buf(ctx->z_Bi, szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) &&
                ctx->ensure_buf(ctx->z_Pr, szC, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
                ctx->ensure_buf(ctx->z_Pi, szC, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-               ctx->allocate_ozaki_scratch(uM, uN, uK, kNumModuli, false);
+               ctx->allocate_ozaki_scratch(uM, uN, uK, ctx->fp64_channels(uM, uN, uK), false);
     };
     VkDeviceSize up_total = 2 * szA + 2 * szB;
     VkDeviceSize down_total = 2 * szC + 16;

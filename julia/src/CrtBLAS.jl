@@ -166,7 +166,7 @@ Open one GPU. The second form is for `do` blocks: it closes the device when `f` 
 `Device("4070")`. By default the `CRTBLAS_DEVICE` environment variable or the best available GPU is used.
 
 `accuracy = :fast` is accurate relative to the largest entries of each row of `A` and column of `B`.
-`:accurate` throws a [`CrtblasError`](@ref) if those entries differ so much in size that small ones would
+`:accurate` throws a [`CrtblasError`](@ref) if those entries differ so much in size that a result could
 lose many digits. `:strict` throws one if any input digit would be lost. `eigh` always uses `:fast`.
 
 `close` frees the GPU memory at a known point; otherwise the garbage collector does it at some time.

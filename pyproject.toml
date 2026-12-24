@@ -31,6 +31,7 @@ cache-keys = [
     { file = "Makefile" },
     { file = "include/*.h" },
     { file = "src/*.cpp" },
+    { file = "src/*.hpp" },
     { file = "shaders/*.comp" },
     { file = "python/crtblas/*.py" },
     { file = "tools/*.py" },

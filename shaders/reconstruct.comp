@@ -4,7 +4,7 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer InSums {
-    int sums[]; // [16, M, sum_stride]
+    int sums[]; // [16 + check, M, sum_stride]
 };
 
 layout(std430, binding = 1) readonly buffer InExpA {
@@ -19,6 +19,10 @@ layout(std430, binding = 3) buffer OutC {
     double C[];
 };
 
+layout(std430, binding = 4) buffer OutFlags {
+    uint flags[]; // see split_matrix.comp
+};
+
 layout(push_constant) uniform PC {
     uint   M;
     uint   N;
@@ -28,6 +32,7 @@ layout(push_constant) uniform PC {
     uint   sum_stride; // INT32 row stride of sums (N rounded up to a multiple of 4)
     double alpha;
     double beta;
+    uint   check;     // 1 = compare the error bound of each element with sum |a||b|
 } pc;
 
 const int MODULI[16] = int[16](
@@ -246,6 +251,21 @@ void main() {
 
     int exp_shift = exp_a[row] + exp_b[col] - 2 * pc.P;
     double val = u128_to_double_exact(w1, w0, neg, exp_shift);
+
+    // In units of 2^(exp_a + exp_b), splitting changed the element by at most
+    //   2^-P * (sum |b| if row a was truncated, plus sum |a| if column b was truncated),
+    // and channel 16 gives a lower limit of sum |a||b|. ACCURATE allows 2^-38 * sum |a||b|, which is
+    // also what its spread limit guarantees. All values are exact in FP64.
+    if (pc.check != 0u) {
+        uint na = uint(exp_a[pc.M + row]);
+        uint nb = uint(exp_b[pc.N + col]);
+        double err = double((na & 1u) != 0u ? nb >> 1u : 0u) + double((nb & 1u) != 0u ? na >> 1u : 0u);
+        double terms = double(sums[16u * stride_ch + idx]);
+        // 2^-P * err / 2^7 <= 2^-38 * terms / 2^14
+        if (err > terms * double(1u << uint(pc.P - 45))) {
+            atomicOr(flags[0], 8u);
+        }
+    }
 
     uint c_idx = row * pc.stride_r + col * pc.stride_c;
     precise double scaled = pc.alpha * val;

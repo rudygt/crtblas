@@ -338,7 +338,7 @@ class Device:
 
     accuracy: ``"fast"`` (default) is accurate relative to the largest entries of each row of ``a``
     and column of ``b``. ``"accurate"`` raises :class:`CrtblasError` if those entries differ so much
-    in size that small ones would lose many digits. ``"strict"`` raises it if any input digit would
+    in size that a result could lose many digits. ``"strict"`` raises it if any input digit would
     be lost. ``eigh`` always uses ``"fast"``.
 
     Use it in a ``with`` block, or call :meth:`close`, to free the GPU memory at a known point.

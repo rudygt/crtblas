@@ -11,6 +11,7 @@
 // __flexiblas_hook_initialize, __flexiblas_hook_finalize, hook_dgemm, hook_cblas_dgemm).
 
 #include "crtblas.h"
+#include "refusals.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -111,6 +112,7 @@ struct HookState {
     std::atomic<uint64_t> cpu_small_calls{0};
     std::atomic<uint64_t> fallback_calls{0};
     double offloaded_gflops = 0.0;
+    Refusals refusals;
 
     void read_flexiblas_config(std::string &dev_spec) {
         auto get_mgmt = reinterpret_cast<fb_mgmt_fn>(dlsym(RTLD_DEFAULT, "flexiblas_mgmt"));
@@ -273,10 +275,17 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
         return false;
     }
 
+    if (st.refusals.skip()) {
+        st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
     crtblas_timing_t timing{};
     crtblas_status_t rc = crtblas_dgemm(
         st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
     if (rc == CRTBLAS_OK) {
+        st.refusals.accepted();
         st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
         st.offloaded_gflops += (2.0 * ops * 1e-9);
         if (st.verbose) {
@@ -296,6 +305,7 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
                      "[flexiblas-crtblas] Chain fallback to FlexiBLAS backend (rc=%d, flags=0x%x, spread=%u)\n",
                      static_cast<int>(rc), timing.flags, timing.max_spread);
     }
+    st.refusals.refused(rc, timing.flags, st.accuracy, "flexiblas-crtblas");
     pthread_mutex_unlock(&st.mu);
     return false;
 }
@@ -334,10 +344,17 @@ static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtbl
         return false;
     }
 
+    if (st.refusals.skip()) {
+        st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
     crtblas_timing_t timing{};
     crtblas_status_t rc = crtblas_zgemm(
         st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
     if (rc == CRTBLAS_OK) {
+        st.refusals.accepted();
         st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
         st.offloaded_gflops += (8.0 * ops * 1e-9);
         if (st.verbose) {
@@ -357,6 +374,7 @@ static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtbl
                      "[flexiblas-crtblas] Chain fallback zgemm to FlexiBLAS backend (rc=%d, flags=0x%x, spread=%u)\n",
                      static_cast<int>(rc), timing.flags, timing.max_spread);
     }
+    st.refusals.refused(rc, timing.flags, st.accuracy, "flexiblas-crtblas");
     pthread_mutex_unlock(&st.mu);
     return false;
 }
