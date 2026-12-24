@@ -92,8 +92,8 @@ build/test_crtblas: tests/test_crtblas.cpp build/libcrtblas.so
 build/test_edge_cases: tests/test_edge_cases.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_edge_cases.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
-build/test_buffers: tests/test_buffers.cpp build/libcrtblas.so
-	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -o $@ tests/test_buffers.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+build/test_buffers: tests/test_buffers.cpp examples/fp128_eigen.hpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_buffers.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath

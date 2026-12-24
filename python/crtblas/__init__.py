@@ -19,7 +19,7 @@ import ctypes
 import os
 import sys
 import threading
-import weakref
+from collections import deque
 from collections.abc import Iterator
 from typing import Any, NamedTuple, Self, overload
 
@@ -219,8 +219,6 @@ class DeviceArray:
         self._dtype = dtype
         self._transposed = transposed
         self._owner = owner
-        if owner is None and buf is not None:
-            device._buffers.add(self)
 
     @property
     def device(self) -> Device:
@@ -252,6 +250,7 @@ class DeviceArray:
         )
 
     def _raw_buf(self) -> int | None:
+        """The native handle. Only valid while the device lock is held: another thread may close the array."""
         root = self._owner or self
         if 0 in self._shape:
             return None
@@ -260,7 +259,7 @@ class DeviceArray:
         return root._buf
 
     def _blas_args(self) -> tuple[int | None, int, int]:
-        """Return (buf_handle, trans_flag, ld) for a row-major BLAS call."""
+        """Return (buf_handle, trans_flag, ld) for a row-major BLAS call. Needs the device lock."""
         buf = self._raw_buf()
         if self._transposed:
             return buf, _TRANS, self._shape[0]
@@ -275,10 +274,9 @@ class DeviceArray:
             raise ValueError(f"expected shape {self._shape}, got {x.shape}")
         if 0 in self._shape:
             return
-        buf = self._raw_buf()
         x = np.require(x.astype(self._dtype, copy=False), requirements=["C", "A"])
         with self._device._context() as ctx:
-            status = _lib.crtblas_buf_upload(ctx, buf, 0, x.ctypes.data, x.nbytes)
+            status = _lib.crtblas_buf_upload(ctx, self._raw_buf(), 0, x.ctypes.data, x.nbytes)
         if status != 0:
             raise CrtblasError(f"GPU upload failed (status {status})")
 
@@ -286,19 +284,13 @@ class DeviceArray:
         """Download this matrix from the GPU into a NumPy array."""
         if 0 in self._shape:
             return np.empty(self._shape, dtype=self._dtype)
-        buf = self._raw_buf()
         phys_shape = (self._shape[1], self._shape[0]) if self._transposed else self._shape
         out = np.empty(phys_shape, dtype=self._dtype)
         with self._device._context() as ctx:
-            status = _lib.crtblas_buf_download(ctx, buf, 0, out.ctypes.data, out.nbytes)
+            status = _lib.crtblas_buf_download(ctx, self._raw_buf(), 0, out.ctypes.data, out.nbytes)
         if status != 0:
             raise CrtblasError(f"GPU download failed (status {status})")
         return np.ascontiguousarray(out.T) if self._transposed else out
-
-    def _free_locked(self, ctx: int) -> None:
-        buf, self._buf = self._buf, None
-        if buf:
-            _lib.crtblas_buf_free(ctx, buf)
 
     def close(self) -> None:
         """Free the GPU buffer. Views do not free their owner's buffer. Repeated calls are harmless."""
@@ -309,11 +301,9 @@ class DeviceArray:
             self._buf = None
             return
         with dev._lock:
-            if dev._ctx and self._buf:
-                self._free_locked(dev._ctx)
-            else:
-                self._buf = None
-            dev._buffers.discard(self)
+            buf, self._buf = self._buf, None
+            dev._free(buf)
+        dev._free_released()
 
     def __enter__(self) -> Self:
         return self
@@ -322,11 +312,14 @@ class DeviceArray:
         self.close()
 
     def __del__(self) -> None:
+        # The garbage collector may run this in the middle of a call that holds the lock: never wait for it.
         if getattr(self, "_owner", None) is None and getattr(self, "_buf", None):
-            self.close()
+            buf, self._buf = self._buf, None
+            self._device._release(buf)
 
     def __repr__(self) -> str:
-        state = "closed" if (self._owner or self)._buf is None and 0 not in self._shape else "open"
+        closed = (self._owner or self)._buf is None or not self._device._ctx
+        state = "closed" if closed and 0 not in self._shape else "open"
         return f"<crtblas.DeviceArray shape={self._shape} dtype={self._dtype} {state}>"
 
 
@@ -353,7 +346,10 @@ class Device:
         self._accuracy = _ACCURACY[accuracy]
         self._lock = threading.Lock()
         self._pid = os.getpid()
-        self._buffers: weakref.WeakSet[DeviceArray] = weakref.WeakSet()
+        # Native handles, not DeviceArrays: weak references to those are already dead when the garbage
+        # collector takes the Device and its arrays together.
+        self._buffers: set[int] = set()  # allocated and not freed yet; guarded by the lock
+        self._released: deque[int | None] = deque()  # left by __del__ to be freed; None is the Device itself
         if isinstance(spec, int) and not 0 <= spec < len(list_devices()):
             raise CrtblasError(self._no_device(spec))
         self._ctx = _lib.crtblas_create(None if spec is None else str(spec).encode())
@@ -372,12 +368,44 @@ class Device:
             self._ctx = None
             return
         with self._lock:
-            ctx, self._ctx = self._ctx, None
-            if ctx:
-                for buf in list(self._buffers):
-                    buf._free_locked(ctx)
-                self._buffers.clear()
-                _lib.crtblas_destroy(ctx)
+            self._destroy()
+
+    def _destroy(self) -> None:
+        """Free the buffers, then the context. Needs the lock."""
+        ctx, self._ctx = self._ctx, None
+        if ctx:
+            while self._buffers:
+                _lib.crtblas_buf_free(ctx, self._buffers.pop())
+            _lib.crtblas_destroy(ctx)
+
+    def _free(self, buf: int | None) -> None:
+        """Free one buffer, unless that has already happened. Needs the lock."""
+        if self._ctx and buf in self._buffers:
+            self._buffers.remove(buf)
+            _lib.crtblas_buf_free(self._ctx, buf)
+
+    def _release(self, item: int | None) -> None:
+        """Free a buffer, or the Device if None, now or when the running call ends. Never waits."""
+        if self._pid == os.getpid():
+            self._released.append(item)
+            self._free_released()
+
+    def _free_released(self) -> None:
+        # Whoever holds the lock calls this again after releasing it, so nothing stays in the queue.
+        while self._released and self._lock.acquire(blocking=False):
+            try:
+                self._drain()
+            finally:
+                self._lock.release()
+
+    def _drain(self) -> None:
+        """Free everything in the queue. Needs the lock."""
+        while self._released:
+            item = self._released.popleft()
+            if item is None:
+                self._destroy()
+            else:
+                self._free(item)
 
     def __enter__(self) -> Self:
         return self
@@ -387,7 +415,7 @@ class Device:
 
     def __del__(self) -> None:
         if getattr(self, "_ctx", None):
-            self.close()
+            self._release(None)
 
     def __repr__(self) -> str:
         return f"<crtblas.Device {self.info.index}: {self.info.name}>"
@@ -397,10 +425,14 @@ class Device:
         """Hold the lock and give the native context."""
         if self._pid != os.getpid():  # check first: the lock may have been held during the fork
             raise CrtblasError(_AFTER_FORK)
-        with self._lock:
-            if not self._ctx:
-                raise CrtblasError("this Device is closed")
-            yield self._ctx
+        try:
+            with self._lock:
+                self._drain()
+                if not self._ctx:
+                    raise CrtblasError("this Device is closed")
+                yield self._ctx
+        finally:
+            self._free_released()
 
     def empty(self, shape: tuple[int, int], dtype: Any = np.float64) -> DeviceArray:
         """Allocate an uninitialized 2-D GPU matrix (float64 or crtblas.quad)."""
@@ -415,6 +447,8 @@ class Device:
         nbytes = rows * cols * dt.itemsize
         with self._context() as ctx:
             buf = _lib.crtblas_buf_alloc(ctx, nbytes)
+            if buf:
+                self._buffers.add(buf)
         if not buf:
             raise CrtblasError(f"failed to allocate {nbytes} bytes on {self.info.name}")
         return DeviceArray(self, buf, (rows, cols), dt)
@@ -448,6 +482,7 @@ class Device:
 
         When ``a`` and ``b`` are :class:`DeviceArray` instances on this device, the product runs
         entirely on the GPU and returns a :class:`DeviceArray` (writing into ``out`` if provided).
+        If that raises :class:`CrtblasError`, the contents of ``out`` are undefined.
         Otherwise both are treated as host arrays and a NumPy array is returned.
         """
         a_dev, b_dev = isinstance(a, DeviceArray), isinstance(b, DeviceArray)
@@ -497,7 +532,7 @@ class Device:
                 raise ValueError("out cannot be a transposed view")
             if out.shape != (rows, cols) or out.dtype != a.dtype:
                 raise ValueError(f"out must have shape {(rows, cols)} and dtype {a.dtype}")
-            if out._raw_buf() is not None and out._raw_buf() in (a._raw_buf(), b._raw_buf()):
+            if 0 not in out.shape and (out is (a._owner or a) or out is (b._owner or b)):
                 raise ValueError("out must not alias a or b")
             dst = out
         else:
@@ -507,13 +542,13 @@ class Device:
         if inner == 0:
             dst.upload(np.zeros((rows, cols), dtype=a.dtype))
             return dst
-        buf_a, trans_a, lda = a._blas_args()
-        buf_b, trans_b, ldb = b._blas_args()
-        buf_c = dst._raw_buf()
         one, zero = (_F128(0, 0x3FFF << 48), _F128(0, 0)) if is_quad else (1.0, 0.0)
         gemm = _lib.crtblas_qgemm_dev if is_quad else _lib.crtblas_dgemm_dev
         timing = _Timing()
         with self._context() as ctx:
+            buf_a, trans_a, lda = a._blas_args()
+            buf_b, trans_b, ldb = b._blas_args()
+            buf_c = dst._raw_buf()
             _lib.crtblas_set_accuracy(ctx, self._accuracy)
             status = gemm(
                 ctx, _ROW_MAJOR, trans_a, trans_b, rows, cols, inner, one, buf_a, lda,

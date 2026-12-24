@@ -250,7 +250,8 @@ crtblas_status_t crtblas_dgemm_dev(
 /* GPU-resident FP128 QGEMM: C = alpha * op(A) * op(B) + beta * C.
  * Supports alpha in {+1, -1} with beta == 0, plus alpha == 0 with beta in {0, 1}
  * (other scalar combinations return CRTBLAS_ERR_INVALID_ARG).
- * A and B may alias; C must not alias A or B.
+ * A and B may alias; C must not alias A or B. On CRTBLAS_ERR_FALLBACK, A and B are untouched and
+ * C's contents are unspecified.
  */
 crtblas_status_t crtblas_qgemm_dev(
     crtblas_ctx_t *ctx,

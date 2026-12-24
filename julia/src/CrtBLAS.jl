@@ -17,6 +17,7 @@ using Artifacts: artifact_hash, artifact_path
 using Libdl: dlopen, dlsym
 using LinearAlgebra
 using Quadmath: Float128
+import Base: download # the same function, so that `using CrtBLAS` does not make the name ambiguous
 
 export CrtblasError, Device, DeviceMatrix, download, eigh, list_devices, matmul, matmul!, upload, upload!
 
@@ -224,6 +225,7 @@ Base.show(io::IO, device::Device) = print(io, "Device(", device.info.index, ": "
 # Call f(ctx), one thread at a time. Ctrl-C waits until `f` returns. Julia can still force an interrupt
 # through C code after many Ctrl-C in a row, which leaves the context in an unknown state. Therefore the
 # context is out of the Device during the call, and the Device counts as closed if `f` does not return.
+# So `f` must not throw for ordinary errors: it returns `nothing`, for example, and the caller throws.
 function with_context(f, device::Device, accuracy::Cint)
     @lock device.lock disable_sigint() do
         ctx = @atomicswap device.ctx = C_NULL
@@ -452,10 +454,11 @@ function upload!(dst::DeviceMatrix{T}, src::AbstractMatrix) where {T}
     nbytes = Csize_t(length(host) * sizeof(T))
     status = with_context(dst.device, dst.device.accuracy) do ctx
         buf = @atomic dst.buf
-        buf == C_NULL && throw(CrtblasError("this DeviceMatrix is closed"))
+        buf == C_NULL && return nothing
         @slow_ccall $(symbol(:crtblas_buf_upload))(
             ctx::Ptr{Cvoid}, buf::Ptr{Cvoid}, Csize_t(0)::Csize_t, host::Ptr{T}, nbytes::Csize_t)::Cint
     end
+    status === nothing && throw(CrtblasError("this DeviceMatrix is closed"))
     status == 0 || throw(CrtblasError("GPU upload failed (status $status)"))
     return dst
 end
@@ -481,10 +484,11 @@ function download(dm::DeviceMatrix{T}) where {T}
     nbytes = Csize_t(length(out) * sizeof(T))
     status = with_context(dm.device, dm.device.accuracy) do ctx
         buf = @atomic dm.buf
-        buf == C_NULL && throw(CrtblasError("this DeviceMatrix is closed"))
+        buf == C_NULL && return nothing
         @slow_ccall $(symbol(:crtblas_buf_download))(
             ctx::Ptr{Cvoid}, buf::Ptr{Cvoid}, Csize_t(0)::Csize_t, out::Ptr{T}, nbytes::Csize_t)::Cint
     end
+    status === nothing && throw(CrtblasError("this DeviceMatrix is closed"))
     status == 0 || throw(CrtblasError("GPU download failed (status $status)"))
     return out
 end
@@ -502,6 +506,14 @@ function matmul(device::Device, A::DeviceOperand{T}, B::DeviceOperand{T}) where 
 end
 matmul(A::DeviceOperand{T}, B::DeviceOperand{T}) where {T} = matmul(dev_parent(A).device, A, B)
 
+"""
+    matmul!([device,] C::DeviceMatrix, A, B, α = true, β = false)
+
+The same for matrices in GPU memory. `A` and `B` may be transposed, and `C` must be neither of them.
+
+With `Float128`, `(α, β)` must be `(1, 0)`, `(-1, 0)`, `(0, 0)` or `(0, 1)`. If a [`CrtblasError`](@ref) is
+thrown, the contents of `C` are undefined.
+"""
 function matmul!(device::Device, C::DeviceMatrix{T}, A::DeviceOperand{T}, B::DeviceOperand{T},
                  α::Number = true, β::Number = false) where {T}
     pA, pB = dev_parent(A), dev_parent(B)
@@ -522,12 +534,17 @@ function matmul!(device::Device, C::DeviceMatrix{T}, A::DeviceOperand{T}, B::Dev
         end
         return C
     end
+    if T === Float128 && !(iszero(a) ? iszero(b) || isone(b) : abs(a) == 1 && iszero(b)) # see crtblas_qgemm_dev
+        throw(ArgumentError("with Float128 in GPU memory, (α, β) must be (1, 0), (-1, 0), (0, 0) or (0, 1), " *
+            "got ($α, $β)"))
+    end
     timing = Ref(Timing(0, 0, 0, 0, 0, 0, 0))
     status = with_context(device, device.accuracy) do ctx
         bA, bB, bC = (@atomic pA.buf), (@atomic pB.buf), (@atomic C.buf)
-        (bA != C_NULL && bB != C_NULL && bC != C_NULL) || throw(CrtblasError("DeviceMatrix is closed"))
+        (bA != C_NULL && bB != C_NULL && bC != C_NULL) || return nothing
         gemm_dev(ctx, dev_trans(A), dev_trans(B), m, n, k, a, bA, pA.nrows, bB, pB.nrows, b, bC, C.nrows, timing)
     end
+    status === nothing && throw(CrtblasError("a DeviceMatrix is closed"))
     status == 0 || throw(CrtblasError(gemm_error(device, status, timing[].flags, (m, k, n))))
     return C
 end
