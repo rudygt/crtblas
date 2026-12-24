@@ -565,7 +565,14 @@ struct crtblas_ctx {
         return (end_v - start_v) & mask;
     }
 
-    bool allocate_ozaki_scratch(uint32_t M, uint32_t N, uint32_t K, uint32_t num_ch) {
+    void release_host_io_buffers() {
+        destroy_buf(d_A);
+        destroy_buf(d_B);
+        destroy_buf(d_C);
+    }
+
+    bool allocate_ozaki_scratch(uint32_t M, uint32_t N, uint32_t K, uint32_t num_ch,
+                                bool can_release_host_io = false) {
         VkBufferUsageFlags dev_usage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -582,13 +589,20 @@ struct crtblas_ctx {
         VkDeviceSize szPackB = static_cast<VkDeviceSize>(num_ch) * N_pad * K_words * sizeof(uint32_t);
         VkDeviceSize szSums  = static_cast<VkDeviceSize>(num_ch) * M * sums_row_stride(N) * sizeof(int32_t);
 
-        if (!ensure_buf(d_expA, szExpA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!ensure_buf(d_expB, szExpB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!ensure_buf(d_packA, szPackA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!ensure_buf(d_packB, szPackB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!ensure_buf(d_sums, szSums, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!ensure_buf(d_flags, 64, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        return true;
+        auto try_alloc = [&]() -> bool {
+            return ensure_buf(d_expA, szExpA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   ensure_buf(d_expB, szExpB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   ensure_buf(d_packA, szPackA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   ensure_buf(d_packB, szPackB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   ensure_buf(d_sums, szSums, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   ensure_buf(d_flags, 64, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        };
+        if (try_alloc()) return true;
+        if (can_release_host_io && (d_A.buffer || d_B.buffer || d_C.buffer)) {
+            release_host_io_buffers();
+            return try_alloc();
+        }
+        return false;
     }
 
     void bind_ozaki_buffers(uint32_t num_ch, VkBuffer bufA, VkBuffer bufB, VkBuffer bufC) {
@@ -1832,6 +1846,12 @@ crtblas_buf_t *crtblas_buf_alloc(crtblas_ctx_t *ctx, size_t bytes) {
     buf->owner = ctx;
     buf->requested_bytes = bytes;
     if (!ctx->ensure_buf(buf->vk, static_cast<VkDeviceSize>(bytes), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+        if (ctx->d_A.buffer || ctx->d_B.buffer || ctx->d_C.buffer) {
+            ctx->release_host_io_buffers();
+            if (ctx->ensure_buf(buf->vk, static_cast<VkDeviceSize>(bytes), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                return buf;
+            }
+        }
         delete buf;
         return nullptr;
     }
@@ -2021,7 +2041,7 @@ crtblas_status_t crtblas_dgemm_dev(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits(K);
 
-    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, kNumModuli)) {
+    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, kNumModuli, true)) {
         return CRTBLAS_ERR_VULKAN;
     }
     ctx->bind_ozaki_buffers(kNumModuli, A->vk.buffer, B->vk.buffer, C->vk.buffer);
@@ -2173,7 +2193,7 @@ crtblas_status_t crtblas_qgemm_dev(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits_f128(K);
 
-    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, kNumModuliF128)) {
+    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, kNumModuliF128, true)) {
         return CRTBLAS_ERR_VULKAN;
     }
     ctx->bind_ozaki_buffers(kNumModuliF128, A->vk.buffer, B->vk.buffer, C->vk.buffer);

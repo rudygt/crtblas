@@ -424,7 +424,11 @@ class Device:
         x = _as_matrix(a, "a")
         dt = quad if isinstance(x.dtype, QuadPrecDType) else np.dtype(np.float64)
         da = self.empty(x.shape, dtype=dt)
-        da.upload(x)
+        try:
+            da.upload(x)
+        except BaseException:
+            da.close()
+            raise
         return da
 
     @overload
