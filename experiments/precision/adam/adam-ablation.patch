@@ -1,0 +1,57 @@
+--- a/examples/fp128_grokking.cpp
++++ b/examples/fp128_grokking.cpp
+@@ -78,6 +78,8 @@
+     double train_frac = 0.40;
+     int steps = 3000;
+     int log_every = 50;
++    int project_fp32_from = -1;
++    int balance_fp32_from = -1; // negative disables the FP32-only treatment
+     uint64_t seed = 42;
+     // Dyadic hyperparameters: bit-identical across BF16, FP32, FP64, FP128!
+     double lr    = 1.0 / 1024.0;          // 2^-10 = 0.0009765625
+@@ -569,6 +571,17 @@
+                     T prob = m_exp(lrow[c] - lmax) / zsum;
+                     dl[c] = quant((prob - (c == y[b] ? T(1) : T(0))) * invB);
+                 }
++                if constexpr (std::is_same_v<T, float>) {
++                    if (!bf16_mode && cfg.balance_fp32_from >= 0 &&
++                        t_step >= cfg.balance_fp32_from && best == y[b]) {
++                        // Avoid subtracting 1 from a rounded target probability.
++                        float tail = 0;
++                        for (int c = 0; c < P; ++c) {
++                            if (c != y[b]) tail += dl[c];
++                        }
++                        dl[y[b]] = -tail;
++                    }
++                }
+             }
+         }
+
+@@ -769,6 +782,18 @@
+     }
+
+     void adamw_step() {
++        if constexpr (std::is_same_v<T, float>) {
++            if (!bf16_mode && cfg.project_fp32_from >= 0 && t_step >= cfg.project_fp32_from) {
++                // Remove the class-constant component before updating either moment.
++                for (int j = 0; j < cfg.D; ++j) {
++                    float *row = grads.data() + oWU + size_t(j) * cfg.P;
++                    float sum = 0;
++                    for (int c = 0; c < cfg.P; ++c) sum += row[c];
++                    const float mean = sum / cfg.P;
++                    for (int c = 0; c < cfg.P; ++c) row[c] -= mean;
++                }
++            }
++        }
+         ++t_step;
+         const T lr = static_cast<T>(cfg.lr);
+         const T b1 = static_cast<T>(cfg.beta1);
+@@ -942,6 +967,8 @@
+         if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) dev = argv[++i];
+         else if (std::strcmp(argv[i], "--gradcheck") == 0) do_gradcheck = true;
+         else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) cfg.steps = std::atoi(argv[++i]);
++        else if (std::strcmp(argv[i], "--project-fp32-from") == 0 && i + 1 < argc) cfg.project_fp32_from = std::atoi(argv[++i]);
++        else if (std::strcmp(argv[i], "--balance-fp32-from") == 0 && i + 1 < argc) cfg.balance_fp32_from = std::atoi(argv[++i]);
+         else if (std::strcmp(argv[i], "--log-every") == 0 && i + 1 < argc) cfg.log_every = std::atoi(argv[++i]);
+         else if (std::strcmp(argv[i], "--frac") == 0 && i + 1 < argc) cfg.train_frac = std::atof(argv[++i]);
+         else if (std::strcmp(argv[i], "--wd") == 0 && i + 1 < argc) cfg.wd = std::atof(argv[++i]);

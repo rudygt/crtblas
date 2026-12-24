@@ -1,0 +1,4 @@
+# Paired L-BFGS replication
+Use ten new weight RNG seeds 1043 through 1052. The exploratory run used 1042. Keep the data split fixed at seed 42. Each pair uses a shared BF16-grid weight vector. FP64 uses Vulkan FAST on the RTX 4070 Ti SUPER, FP32 uses the original OpenMP host path. Full batch, modulo 97, SiLU, L2 coefficient 0.001, history 50, 400 steps. Log validation after every step.
+
+Primary endpoint is the first step at or above 10% validation accuracy. Treat non-crossings as right-censored at 400. Compare the earlier precision within each seed, using a two-sided exact sign test on decisive pairs, and report evaluations. Check persistence with five consecutive steps at or above 10%. Secondary summaries include step 400 accuracy, loss, gradient norms, secant curvature and line search outcomes. One split and different backends limit interpretation.

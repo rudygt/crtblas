@@ -1,0 +1,13 @@
+Device: NVIDIA GeForce RTX 4070 Ti SUPER (CoopMat=1)
+  gradcheck W_E    : max_rel_err = 2.475e-19
+  gradcheck W_pos  : max_rel_err = 1.418e-20
+  gradcheck W_Q    : max_rel_err = 1.121e-19
+  gradcheck W_K    : max_rel_err = 1.333e-19
+  gradcheck W_V    : max_rel_err = 9.687e-19
+  gradcheck W_O    : max_rel_err = 6.368e-20
+  gradcheck W_1    : max_rel_err = 8.922e-20
+  gradcheck b_1    : max_rel_err = 5.252e-20
+  gradcheck W_2    : max_rel_err = 7.147e-21
+  gradcheck b_2    : max_rel_err = 9.286e-21
+  gradcheck W_U    : max_rel_err = 1.992e-19
+PASS FP128 SiLU+L2 finite-difference gradcheck (worst_rel = 9.687e-19)!
