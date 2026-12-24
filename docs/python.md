@@ -91,7 +91,8 @@ use one shared default device.
   Otherwise the result is a NumPy array (`FP128` if either input is `crtblas.quad`, `complex128` if either
   input is complex, otherwise `float64`).
 - **`upload(a)` / `empty(shape, dtype=np.float64)`**: allocate a 2-D matrix in GPU memory as a
-  `DeviceArray`. Use `.T` for a zero-copy transpose view, `.upload(a)` to overwrite in place,
+  `DeviceArray`. Use `.T` for a zero-copy transpose view, `.upload(a)` to overwrite in place
+  (`FP128` data only into an `FP128` array, because `float64` would round it),
   `.to_numpy()` to copy back to the CPU, and `.close()` (or `with`) to free it early.
 - **`eigh(a)`**: all eigenvalues (ascending) and eigenvectors of a real symmetric matrix, in FP128. Like
   `numpy.linalg.eigh`, it uses the lower triangle and returns eigenvectors in columns. Errors are about

@@ -31,6 +31,14 @@ def main() -> None:
     print(f"NumPy {N}x{N} A.T @ B: sample max diff vs np.dot = {sample_err_t:.3e}")
     assert sample_err_t < 1e-11
 
+    # A.T @ A and A @ A.T, which NumPy computes with DSYRK, and np.cov
+    x = A[:, :900]
+    for name, got, want in [("A.T @ A", x.T @ x, x.T @ x.copy()), ("A @ A.T", x @ x.T, x @ x.copy().T),
+                            ("np.cov", np.cov(x, rowvar=False), (x - x.mean(0)).T @ (x - x.mean(0)).copy() / (N - 1))]:
+        diff = np.abs(got - want).max()
+        print(f"NumPy {name}: max diff vs DGEMM = {diff:.3e}")
+        assert diff < 1e-11 and np.array_equal(got, got.T)
+
     # 4. Reviewer adversarial spread=30 cancellation embedded in 512x512 -> default ACCURATE guard must fall back!
     A_rev = np.zeros((512, 512), dtype=np.float64)
     B_rev = np.zeros((512, 512), dtype=np.float64)

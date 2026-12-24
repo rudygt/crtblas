@@ -1,6 +1,6 @@
 # Accelerating existing programs
 
-`crtblas` can take over the real and complex FP64 matrix products (`DGEMM` and `ZGEMM`) of programs such as NumPy, SciPy and PySCF without changing them. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS. There are two ways to do this, and both need the libraries from [building the project](development.md).
+`crtblas` can take over the FP64 matrix products of programs such as NumPy, SciPy and PySCF without changing them: `DGEMM`, `ZGEMM` (complex), and `DSYRK`, which multiplies a matrix by its own transpose. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS. There are two ways to do this, and both need the libraries from [building the project](development.md).
 
 ## `LD_PRELOAD` shim
 
@@ -11,9 +11,9 @@ LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
   python3 tests/test_numpy_shim.py
 ```
 
-Tested with NumPy 1.19 to 2.5 and SciPy 1.5 to 1.18. NumPy computes `A @ A.T` and `A.T @ A` with `DSYRK` instead of `DGEMM`, so those products stay on the CPU. The names without a `64_` suffix are assumed to take 32-bit integers, so a BLAS that uses them with 64-bit integers (such as MKL's ILP64 interface) is not supported.
+Tested with NumPy 1.19 to 2.5 and SciPy 1.5 to 1.18. NumPy computes `A @ A.T`, `A.T @ A` and `np.cov` with `DSYRK`. For those, crtblas uploads `A` once and computes one triangle on the GPU. The names without a `64_` suffix are assumed to take 32-bit integers, so a BLAS that uses them with 64-bit integers (such as MKL's ILP64 interface) is not supported.
 
-The shim intercepts `dgemm_`, `cblas_dgemm`, `zgemm_`, and `cblas_zgemm` (32-bit integers), their `64_` ILP64 variants, and the `scipy_`-prefixed versions of all eight, which newer NumPy and SciPy wheels use. It is safe to use in programs that call `fork()`.
+The shim intercepts `dgemm_`, `dsyrk_`, `zgemm_`, and their `cblas_` versions (32-bit integers), the `64_` ILP64 variants, and the `scipy_`-prefixed versions of all of these, which newer NumPy and SciPy wheels use. It is safe to use in programs that call `fork()`.
 
 ## FlexiBLAS hook plugin
 
@@ -40,18 +40,18 @@ verbose = 1
 
 To run from the build tree without installing, set `FLEXIBLAS_LIBRARY_PATH=$PWD/build` (`FLEXIBLAS64_LIBRARY_PATH` for ILP64).
 
-The plugins use the FlexiBLAS 3.x hook interface and pass declined calls on to the next hook or backend. They are tested against FlexiBLAS 3.6.0 with Fortran `dgemm_`, CBLAS `cblas_dgemm` and hook chaining, and against FlexiBLAS 3.4.4 also with `zgemm_` and `cblas_zgemm`, and need no FlexiBLAS headers to build.
+The plugins use the FlexiBLAS 3.x hook interface and pass declined calls on to the next hook or backend. They are tested against FlexiBLAS 3.6.0 with Fortran `dgemm_`, CBLAS `cblas_dgemm` and hook chaining, and against FlexiBLAS 3.4.4 also with the Fortran and CBLAS versions of `DSYRK` and `ZGEMM`, and need no FlexiBLAS headers to build.
 
 ## Environment variables
 
 These apply to both the shim and the hook plugin. `CRTBLAS_DEVICE`, `CRTBLAS_NO_COOPMAT` and `CRTBLAS_ALLOW_SOFT_DP4A` also apply to programs that use the C or Python API.
 
 - `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
-- `CRTBLAS_MIN_OPS` — Minimum number of real multiply-adds to offload to GPU: $M \cdot N \cdot K$ for `DGEMM`, $4 \cdot M \cdot N \cdot K$ for `ZGEMM` (default: `134217728`, which is $N = 512$ for square `DGEMM` and $N \approx 323$ for square `ZGEMM`). Smaller calls pass through to CPU BLAS.
-- `CRTBLAS_MIN_AI` — Minimum arithmetic intensity in FLOPs/byte, $\frac{2MNK}{8(MK + KN + MN)}$ for `DGEMM` and $\frac{8MNK}{16(MK + KN + MN)}$ for `ZGEMM`, to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
+- `CRTBLAS_MIN_OPS` — Minimum number of real multiply-adds to offload to GPU: $M \cdot N \cdot K$ for `DGEMM`, $\frac{1}{2} N^2 K$ for `DSYRK`, $4 \cdot M \cdot N \cdot K$ for `ZGEMM` (default: `134217728`, which is $N = 512$ for square `DGEMM` and $N \approx 323$ for square `ZGEMM`). Smaller calls pass through to CPU BLAS.
+- `CRTBLAS_MIN_AI` — Minimum arithmetic intensity in FLOPs/byte, $\frac{2MNK}{8(MK + KN + MN)}$ for `DGEMM`, $\frac{N^2 K}{8(NK + N^2)}$ for `DSYRK` and $\frac{8MNK}{16(MK + KN + MN)}$ for `ZGEMM`, to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
 - `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; runs on the CPU if a result could lose too many digits, see [Accuracy](accuracy.md))*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
 - `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
 - `CRTBLAS_ALLOW_SOFT_DP4A=1` — Testing only: accept devices without hardware-accelerated DP4A, such as `llvmpipe`.
-- `CRTBLAS_VERBOSE` — `0` hides the message about repeatedly refused products. `1` logs per-call timings and exit summary to `stderr`, or a notice if the program loaded a BLAS library but no `DGEMM` or `ZGEMM` call was intercepted.
+- `CRTBLAS_VERBOSE` — `0` hides the message about repeatedly refused products. `1` logs per-call timings and exit summary to `stderr`, or a notice if the program loaded a BLAS library but no `DGEMM`, `DSYRK` or `ZGEMM` call was intercepted.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.

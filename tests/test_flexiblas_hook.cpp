@@ -1,5 +1,5 @@
 // Live end-to-end test linking directly against upstream libflexiblas.so
-// and exercising the CRTBLAS hook across Fortran dgemm_ and zgemm_, cblas_dgemm and cblas_zgemm.
+// and exercising the CRTBLAS hook across the Fortran and CBLAS versions of DGEMM, DSYRK and ZGEMM.
 // Compile with -DFLEXIBLAS_INTEGER8 for libflexiblas64.so (ILP64).
 // These checks also pass on plain CPU BLAS; tests/check_flexiblas.py verifies the offload counts.
 
@@ -30,6 +30,14 @@ void cblas_dgemm(int layout, int TransA, int TransB,
                  const fb_int M, const fb_int N, const fb_int K,
                  const double alpha, const double *A, const fb_int lda,
                  const double *B, const fb_int ldb,
+                 const double beta, double *C, const fb_int ldc);
+
+void dsyrk_(const char *uplo, const char *trans, const fb_int *n, const fb_int *k,
+            const double *alpha, const double *a, const fb_int *lda,
+            const double *beta, double *c, const fb_int *ldc, size_t len_u, size_t len_t);
+
+void cblas_dsyrk(int layout, int Uplo, int Trans, const fb_int N, const fb_int K,
+                 const double alpha, const double *A, const fb_int lda,
                  const double beta, double *C, const fb_int ldc);
 
 void zgemm_(const char *transa, const char *transb,
@@ -110,6 +118,30 @@ int main() {
             return 3;
         }
         std::printf("PASS FlexiBLAS large cblas_dgemm (640x640, max_err=%.2e)\n", max_err);
+    }
+
+    // Large dsyrk_ and cblas_dsyrk (800x800) of the lower triangle in column-major order -> offloaded!
+    {
+        fb_int n = 800;
+        std::vector<double> A(n * n), C(n * n, 7.0), D = C;
+        for (auto &v : A) v = udist(rng) * (sdist(rng) ? 1.0 : -1.0);
+        double alpha = 1.0, beta = 0.0;
+        dsyrk_("L", "T", &n, &n, &alpha, A.data(), &n, &beta, C.data(), &n, 1, 1);
+        cblas_dsyrk(101, 121, 111, n, n, alpha, A.data(), n, beta, D.data(), n);
+        double max_err = 0.0;
+        for (int j = 0; j < n; j += 50) {
+            for (int i = 0; i < n; i += 50) {
+                double ref = 0.0;
+                for (int k = 0; k < n; ++k) ref += A[i * n + k] * A[j * n + k];
+                if (i < j) ref = 7.0;
+                max_err = std::max({max_err, std::abs(C[j * n + i] - ref), std::abs(D[j * n + i] - ref)});
+            }
+        }
+        if (max_err > 1e-10) {
+            std::fprintf(stderr, "FAIL FlexiBLAS large dsyrk: max_err=%g\n", max_err);
+            return 6;
+        }
+        std::printf("PASS FlexiBLAS large dsyrk_ and cblas_dsyrk (800x800, max_err=%.2e)\n", max_err);
     }
 
     // 4. Reviewer spread=30 cancellation embedded in 512x512 -> safety guard chains back to FlexiBLAS backend!

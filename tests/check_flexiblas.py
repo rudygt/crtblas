@@ -19,8 +19,8 @@ VARIANTS = [
     ("flexiblas", "CRTBLAS", "FLEXIBLAS", ".flexiblasrc", []),
     ("flexiblas64", "CRTBLAS64", "FLEXIBLAS64", ".flexiblas64rc", ["-DFLEXIBLAS_INTEGER8"]),
 ]
-OFFLOADED = ("Summary: offloaded=4 ", "cpu_small=1, fallback=1")
-NOT_OFFLOADED = ("Summary: offloaded=0 ", "cpu_small=6, fallback=0")
+OFFLOADED = ("Summary: offloaded=6 ", "cpu_small=1, fallback=1")
+NOT_OFFLOADED = ("Summary: offloaded=0 ", "cpu_small=8, fallback=0")
 
 
 def run(label, exe, home, env, expected):

@@ -67,7 +67,8 @@ default device.
   `LinearAlgebra.mul!`.
 - **`upload(gpu, A)` / `DeviceMatrix{T}(undef, gpu, m, n)` / `download(dA)`**: keep `Float64` or
   `Float128` matrices in GPU memory across repeated `matmul` / `matmul!` calls to avoid PCIe transfers.
-  `transpose(dA)` and `dA'` are zero-copy views, `upload!(dA, A)` overwrites in place, and `Array(dA)` is
+  `transpose(dA)` and `dA'` are zero-copy views, `upload!(dA, A)` overwrites in place (it refuses to
+  round `Float128` data to `Float64`), and `Array(dA)` is
   an alias for `download(dA)`. For `matmul!` with `DeviceMatrix{Float128}`, `(α, β)` must be `(1, 0)`,
   `(-1, 0)`, `(0, 0)` or `(0, 1)`. If `matmul!` throws a `CrtblasError`, the contents of a `DeviceMatrix`
   `C` are undefined.

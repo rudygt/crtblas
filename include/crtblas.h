@@ -20,6 +20,11 @@ typedef enum {
 } crtblas_trans_t;
 
 typedef enum {
+    CRTBLAS_UPPER = 121,
+    CRTBLAS_LOWER = 122
+} crtblas_uplo_t;
+
+typedef enum {
     CRTBLAS_OK              = 0,
     CRTBLAS_ERR_NO_DEVICE   = -1,
     CRTBLAS_ERR_VULKAN      = -2,
@@ -124,6 +129,24 @@ crtblas_status_t crtblas_dgemm(
     double alpha,
     const double *A, int64_t lda,
     const double *B, int64_t ldb,
+    double beta,
+    double *C, int64_t ldc,
+    crtblas_timing_t *timing_out /* optional, may be NULL */
+);
+
+/* FP64 DSYRK: C = alpha * A * A^T + beta * C, or alpha * A^T * A + beta * C if `trans` is not
+ * CRTBLAS_NO_TRANS. C is N x N, and only its triangle given by `uplo` is used and changed.
+ * The result has the same bits as crtblas_dgemm with the same matrix as A and B, which is also fast:
+ * both upload A once and compute one triangle on the GPU. See crtblas_dgemm for the notes.
+ */
+crtblas_status_t crtblas_dsyrk(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_uplo_t uplo,
+    crtblas_trans_t trans,
+    int64_t N, int64_t K,
+    double alpha,
+    const double *A, int64_t lda,
     double beta,
     double *C, int64_t ldc,
     crtblas_timing_t *timing_out /* optional, may be NULL */

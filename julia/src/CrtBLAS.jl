@@ -453,9 +453,12 @@ dev_parent(dt::DeviceTranspose) = dt.parent
 dev_trans(::DeviceMatrix) = NO_TRANS
 dev_trans(::DeviceTranspose) = TRANS
 
-"Overwrite GPU matrix `dst` in-place from host matrix `src`."
+"Overwrite GPU matrix `dst` in-place from host matrix `src`, which must not be `Float128` if `dst` is `Float64`."
 function upload!(dst::DeviceMatrix{T}, src::AbstractMatrix) where {T}
     Base.require_one_based_indexing(src)
+    T === Float64 && eltype(src) === Float128 &&
+        throw(ArgumentError("uploading Float128 data to a Float64 DeviceMatrix would round it; use a " *
+                            "DeviceMatrix{Float128}, or convert the data to Float64"))
     size(src) == size(dst) || throw(DimensionMismatch("expected size $(size(dst)), got $(size(src))"))
     isempty(src) && return dst
     host = src isa Matrix{T} ? src : dense(T, src)

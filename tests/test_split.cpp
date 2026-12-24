@@ -1,6 +1,7 @@
 // Tests for products that do not fit in the GPU's buffers, which crtblas computes in blocks.
 // A second context with a small CRTBLAS_MAX_BUFFER_MB splits products that the first one computes whole.
 // Both must give the same bits, for DGEMM, ZGEMM and QGEMM.
+// Also tests products of a matrix and its own transpose, whole and in blocks: DSYRK, and DGEMM with A = B.
 
 #include "crtblas.h"
 
@@ -167,6 +168,108 @@ static void test_accurate(crtblas_ctx_t *small) {
     std::printf("  PASS ACCURATE checks every block\n");
 }
 
+// A matrix times its own transpose takes a shorter path. It must give the same bits as with a copy as B.
+static void test_symmetric(crtblas_ctx_t *whole, crtblas_ctx_t *small) {
+    std::mt19937_64 rng(9);
+    const struct { int64_t N, K; } sizes[] = {{1, 1}, {63, 200}, {129, 65}, {530, 33}, {700, 90}};
+    int variant = 0;
+    for (const auto &z : sizes) {
+        for (crtblas_layout_t layout : {kRow, kCol}) {
+            for (crtblas_trans_t trans : {kNo, kTrans, kConj}) {
+                for (int update = 0; update < 2; ++update) {
+                    const bool a_rows = (layout == kRow) == (trans == kNo);
+                    const int64_t N = z.N, K = z.K, lda = (a_rows ? K : N) + 3, ldc = N + 5;
+                    const crtblas_accuracy_t mode = kModes[variant++ % 3];
+                    const auto a = random_matrix<double>(lda * (a_rows ? N : K), rng, mode == CRTBLAS_ACCURACY_STRICT ? 20 : 52);
+                    const auto b = a;
+                    const auto c0 = random_matrix<double>(ldc * N, rng, 30);
+                    const double alpha = update ? -1.5 : 1.0, beta = update ? 0.75 : 0.0;
+                    const crtblas_trans_t other = trans == kNo ? kTrans : kNo;
+                    auto expected = c0;
+                    crtblas_set_accuracy(whole, mode);
+                    crtblas_set_accuracy(small, mode);
+                    CHECK(crtblas_dgemm(whole, layout, trans, other, N, N, K, alpha, a.data(), lda, b.data(), lda, beta,
+                                        expected.data(), ldc, nullptr) == CRTBLAS_OK, "DGEMM failed");
+                    for (crtblas_ctx_t *ctx : {whole, small}) {
+                        const char *how = ctx == whole ? "whole" : "in blocks";
+                        auto c = c0;
+                        CHECK(crtblas_dgemm(ctx, layout, trans, other, N, N, K, alpha, a.data(), lda, a.data(), lda, beta,
+                                            c.data(), ldc, nullptr) == CRTBLAS_OK, "DGEMM with A = B failed");
+                        CHECK(same(c, expected), "DGEMM with A = B differs %s (N=%lld K=%lld layout=%d trans=%d)", how,
+                              (long long)N, (long long)K, int(layout), int(trans));
+                        for (crtblas_uplo_t uplo : {CRTBLAS_UPPER, CRTBLAS_LOWER}) {
+                            // Other values than in the triangle, also NaN, must neither change nor matter
+                            auto in = c0, want = expected;
+                            for (int64_t i = 0; i < N; ++i) {
+                                for (int64_t j = 0; j < ldc; ++j) {
+                                    const bool upper_part = layout == kRow ? j >= i : j <= i;
+                                    const bool lower_part = layout == kRow ? j <= i : j >= i;
+                                    if (j < N && (uplo == CRTBLAS_UPPER ? upper_part : lower_part)) continue;
+                                    in[i * ldc + j] = want[i * ldc + j] = std::numeric_limits<double>::quiet_NaN();
+                                }
+                            }
+                            CHECK(crtblas_dsyrk(ctx, layout, uplo, trans, N, K, alpha, a.data(), lda, beta, in.data(), ldc,
+                                                nullptr) == CRTBLAS_OK, "DSYRK failed");
+                            CHECK(same(in, want), "DSYRK differs %s (N=%lld K=%lld layout=%d trans=%d uplo=%d)", how,
+                                  (long long)N, (long long)K, int(layout), int(trans), int(uplo));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const int64_t N = 500;
+    for (crtblas_ctx_t *ctx : {whole, small}) {
+        // Refused: a NaN in the last row, and in ACCURATE an element that only adds large times tiny
+        crtblas_set_accuracy(ctx, CRTBLAS_ACCURACY_ACCURATE);
+        auto a = random_matrix<double>(N * N, rng, 40), c = random_matrix<double>(N * N, rng, 40);
+        const auto before = c;
+        auto run = [&](double alpha, double beta) {
+            return crtblas_dsyrk(ctx, kRow, CRTBLAS_LOWER, kNo, N, N, alpha, a.data(), N, beta, c.data(), N, nullptr);
+        };
+        const double last = a[N * N - 1];
+        a[N * N - 1] = std::numeric_limits<double>::quiet_NaN();
+        CHECK(run(1, 1) == CRTBLAS_ERR_FALLBACK && same(c, before), "NaN accepted, or C changed");
+        a[N * N - 1] = last;
+        CHECK(run(1, 1) == CRTBLAS_OK, "failed after a refusal");
+        c = before;
+        for (int64_t k = 0; k < N; ++k) {
+            a[k] = (k % 2 ? 1.0 : 0x1p-45) / 3;
+            a[(N - 1) * N + k] = (k % 2 ? 0x1p-45 : 1.0) / 3;
+        }
+        CHECK(run(1, 1) == CRTBLAS_ERR_FALLBACK && same(c, before), "harmful spread accepted, or C changed");
+
+        // alpha = 0 must not read A, and only scale the triangle
+        a.assign(N * N, std::numeric_limits<double>::quiet_NaN());
+        CHECK(run(0, 2) == CRTBLAS_OK, "alpha = 0 failed");
+        for (int64_t i = 0; i < N * N; ++i) {
+            CHECK(c[i] == (i % N <= i / N ? 2 : 1) * before[i], "alpha = 0 is wrong at %lld", (long long)i);
+        }
+        CHECK(crtblas_dsyrk(ctx, kRow, crtblas_uplo_t(0), kNo, N, N, 1, a.data(), N, 0, c.data(), N, nullptr) ==
+                  CRTBLAS_ERR_INVALID_ARG, "invalid uplo accepted");
+        CHECK(crtblas_dsyrk(ctx, kRow, CRTBLAS_LOWER, kNo, N, N, 1, a.data(), N, 0, c.data(), N - 1, nullptr) ==
+                  CRTBLAS_ERR_INVALID_ARG, "too small ldc accepted");
+    }
+
+    // The same matrix in GPU memory
+    crtblas_set_accuracy(whole, CRTBLAS_ACCURACY_ACCURATE);
+    const auto a = random_matrix<double>(N * N, rng, 52);
+    std::vector<double> expected(N * N), c(N * N);
+    const size_t bytes = N * N * sizeof(double);
+    crtblas_buf_t *da = crtblas_buf_alloc(whole, bytes), *db = crtblas_buf_alloc(whole, bytes),
+                  *dc = crtblas_buf_alloc(whole, bytes);
+    CHECK(da && db && dc && crtblas_buf_upload(whole, da, 0, a.data(), bytes) == CRTBLAS_OK &&
+              crtblas_buf_upload(whole, db, 0, a.data(), bytes) == CRTBLAS_OK, "GPU buffers failed");
+    for (auto *second : {db, da}) {
+        CHECK(crtblas_dgemm_dev(whole, kRow, kTrans, kNo, N, N, N, 1, da, N, second, N, 0, dc, N, nullptr) == CRTBLAS_OK &&
+                  crtblas_buf_download(whole, dc, 0, (second == db ? expected : c).data(), bytes) == CRTBLAS_OK, "failed");
+    }
+    CHECK(same(c, expected), "DGEMM of a GPU buffer with itself differs");
+    for (auto *buf : {da, db, dc}) crtblas_buf_free(whole, buf);
+    std::printf("  PASS DSYRK, and DGEMM with A = B, give the same bits as DGEMM, whole and in blocks\n");
+}
+
 int main(int argc, char **argv) {
     const char *dev = argc > 1 ? argv[1] : nullptr;
     crtblas_ctx_t *whole = crtblas_create(dev);
@@ -191,6 +294,7 @@ int main(int argc, char **argv) {
     test_overlap_and_refusal<crtblas_c128_t>(whole, small);
     test_overlap_and_refusal<crtblas_f128_t>(whole, small);
     test_accurate(small);
+    test_symmetric(whole, small);
     crtblas_destroy(small);
     crtblas_destroy(whole);
     std::printf("ALL SPLIT TESTS PASS!\n");

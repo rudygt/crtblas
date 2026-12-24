@@ -351,7 +351,8 @@ end
         dChain = matmul(gpu, dC, dC')
         @test error_of(download(dChain), exact(A * B, (A * B)')) < tolerance(T) * 100
 
-        # In-place upload!
+        # In-place upload!, which must not round
+        T === Float64 && @test_throws "would round it" upload!(dB, Float128.(B))
         upload!(dB, -B)
         @test error_of(download(matmul(gpu, dA, dB)), exact(A, -B)) < tolerance(T)
 

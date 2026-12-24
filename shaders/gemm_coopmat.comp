@@ -33,6 +33,7 @@ layout(push_constant) uniform PC {
     uint N_pad;   // multiple of 128
     uint K_words; // multiple of 16 (K_v4 = K_words / 4, multiple of 4)
     uint sum_stride; // INT32 row stride of C: N rounded up to a multiple of 4 (16 bytes)
+    uint symmetric;  // 1 = A and B are the same, so skip the tiles above the diagonal
 } pc;
 
 // Stride = 5 uvec4 = 80 bytes (64 bytes data + 16 bytes skew avoids bank conflicts).
@@ -71,6 +72,8 @@ void store_tile(icoopmatNV<32, gl_ScopeSubgroup, 16, 16> m,
 }
 
 void main() {
+    if (pc.symmetric != 0u && gl_WorkGroupID.x > gl_WorkGroupID.y) return;
+
     uint tid = gl_LocalInvocationID.x;
     uint warp_id = tid >> 5u;      // 0..7
     uint lane_id = tid & 31u;      // 0..31

@@ -1,4 +1,4 @@
-// Tests every DGEMM and ZGEMM name exported by the LD_PRELOAD shim, and the functions of the FlexiBLAS
+// Tests every DGEMM, DSYRK and ZGEMM name exported by the LD_PRELOAD shim, and the functions of the FlexiBLAS
 // hook, independently of any installed BLAS.
 //
 // Built twice: with -DFAKE_BLAS as a library that exports the same names and records its calls,
@@ -11,8 +11,8 @@
 // floating-point traps enabled. With --no-calls it does nothing, to test the shim's notice at exit.
 // With --refused it makes 20 large calls that "accurate" must refuse, to test how the shim reacts.
 //
-// With --hook <plugin>, or --hook64 for 64-bit integers, it makes the same checks for hook_dgemm and
-// hook_zgemm of a FlexiBLAS plugin. The library then stands in for the FlexiBLAS backend.
+// With --hook <plugin>, or --hook64 for 64-bit integers, it makes the same checks for hook_dgemm,
+// hook_dsyrk and hook_zgemm of a FlexiBLAS plugin. The library then stands in for the FlexiBLAS backend.
 
 #include <cmath>
 #include <complex>
@@ -38,6 +38,12 @@ using Z = std::complex<double>;
     FORTRAN(scipy_zgemm_, int, Z) CBLAS(scipy_cblas_zgemm, int, Z)                       \
     FORTRAN(scipy_zgemm_64_, int64_t, Z) CBLAS(scipy_cblas_zgemm64_, int64_t, Z)
 
+#define FOR_EACH_SYRK(FORTRAN, CBLAS)                               \
+    FORTRAN(dsyrk_, int) CBLAS(cblas_dsyrk, int)                    \
+    FORTRAN(dsyrk_64_, int64_t) CBLAS(cblas_dsyrk64_, int64_t)      \
+    FORTRAN(scipy_dsyrk_, int) CBLAS(scipy_cblas_dsyrk, int)        \
+    FORTRAN(scipy_dsyrk_64_, int64_t) CBLAS(scipy_cblas_dsyrk64_, int64_t)
+
 // CBLAS takes alpha and beta by value for DGEMM and by address for ZGEMM.
 template <typename T> struct Scalar;
 template <> struct Scalar<double> {
@@ -51,6 +57,7 @@ template <> struct Scalar<Z> {
     static Z value(const Z *x) { return *x; }
 };
 
+// For DSYRK, ta is uplo, tb is trans, m is n, and b and ldb are not used.
 struct Call {
     char name[32];
     int count, layout, ta, tb;
@@ -91,6 +98,26 @@ extern "C" {
     }
 FOR_EACH_GEMM(FORTRAN, CBLAS)
 
+#define SYRK_FORTRAN(fn, Int)                                                                          \
+    void fn(const char *uplo, const char *trans, const Int *n, const Int *k, const double *alpha,      \
+            const double *a, const Int *lda, const double *beta, double *c, const Int *ldc, size_t, size_t) { \
+        record_fortran<Int>(#fn, uplo, trans, n, n, k, alpha, a, lda, nullptr, lda, beta, c, ldc);     \
+    }
+#define SYRK_CBLAS(fn, Int)                                                                            \
+    void fn(int layout, int uplo, int trans, Int n, Int k, double alpha, const double *a, Int lda,     \
+            double beta, double *c, Int ldc) {                                                         \
+        last_call = Call{#fn, last_call.count + 1, layout, uplo, trans, n, n, k, lda, lda, ldc,        \
+                         alpha, beta, a, nullptr, c};                                                  \
+    }
+FOR_EACH_SYRK(SYRK_FORTRAN, SYRK_CBLAS)
+
+void flexiblas_chain_dsyrk_(const char *uplo, const char *trans, const void *n, const void *k, const double *alpha,
+                            const double *a, const void *lda, const double *beta, double *c, const void *ldc,
+                            size_t, size_t) {
+    (hook_ilp64 ? record_fortran<int64_t, double> : record_fortran<int, double>)(
+        "flexiblas_chain_dsyrk_", uplo, trans, n, n, k, alpha, a, lda, nullptr, lda, beta, c, ldc);
+}
+
 #define CHAIN(fn, T)                                                                                   \
     void fn(const char *ta, const char *tb, const void *m, const void *n, const void *k,               \
             const T *alpha, const T *a, const void *lda, const T *b, const void *ldb, const T *beta,   \
@@ -114,6 +141,14 @@ extern bool hook_ilp64;
     void fn(int, int, int, Int, Int, Int, Scalar<T>::Arg, const T *, Int, const T *, Int,              \
             Scalar<T>::Arg, T *, Int);
 FOR_EACH_GEMM(FORTRAN, CBLAS)
+#undef FORTRAN
+#undef CBLAS
+#define FORTRAN(fn, Int)                                                                               \
+    void fn(const char *, const char *, const Int *, const Int *, const double *, const double *,      \
+            const Int *, const double *, double *, const Int *, size_t, size_t);
+#define CBLAS(fn, Int)                                                                                 \
+    void fn(int, int, int, Int, Int, double, const double *, Int, double, double *, Int);
+FOR_EACH_SYRK(FORTRAN, CBLAS)
 #undef FORTRAN
 #undef CBLAS
 }
@@ -245,6 +280,83 @@ template <typename Int, typename T, typename Fn> static void test_cblas(Fn fn, c
     report(name, large, passed_through(name, before, 102, 113, 111, big, p));
 }
 
+// Calls `fn` (layout, uplo, trans, n, k, a, lda, c, ldc) for large products C = 2 op(A) op(A)^T - 0.5 C, and
+// checks the triangle and that the rest of C stays as it was.
+template <typename Fn> static bool syrk_offloads(Fn fn, int layout, char uplo, char trans, int n, int k, int64_t lda) {
+    const bool by_rows = (layout == 101) == (trans == 'N'); // rows of op(A) are contiguous
+    const int64_t ldc = n + 3;
+    std::vector<double> a((by_rows ? n : k) * (k == 1 ? 1 : lda) + n), c(ldc * n);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> u(0.5, 2.0);
+    for (double &x : a) x = u(rng);
+    for (double &x : c) x = u(rng);
+    auto expected = c;
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double sum = 0;
+            for (int64_t p = 0; p < k; ++p) {
+                sum += by_rows ? a[i * lda + p] * a[j * lda + p] : a[p * lda + i] * a[p * lda + j];
+            }
+            const int64_t at = (layout == 101) == (uplo == 'L') ? i * ldc + j : j * ldc + i;
+            expected[at] = 2.0 * sum - 0.5 * c[at];
+        }
+    }
+    const int before = last_call.count;
+    fn(layout, uplo, trans, n, k, a.data(), lda, c.data(), ldc);
+    if (last_call.count != before) return false;
+    for (int64_t i = 0; i < n * ldc; ++i) {
+        const bool in_triangle = i % ldc < n && ((layout == 101) == (uplo == 'L') ? i % ldc <= i / ldc : i % ldc >= i / ldc);
+        if (in_triangle ? !(std::abs(c[i] - expected[i]) <= 1e-13 * std::abs(expected[i])) : c[i] != expected[i]) return false;
+    }
+    return true;
+}
+
+static bool syrk_passed_through(const char *name, int count, int layout, int uplo, int trans, int64_t big,
+                                const double *a, const double *c) {
+    const Call &l = last_call;
+    return std::strcmp(l.name, name) == 0 && l.count == count + 1 && l.layout == layout && l.ta == uplo &&
+           l.tb == trans && l.m == 2 && l.k == 4 && l.lda == big && l.ldc == big + 1 && l.alpha == 2.0 &&
+           l.beta == -0.5 && l.a == a && l.c == c;
+}
+
+template <typename Int, typename Fn> static void test_syrk_fortran(Fn fn, const char *name, const char *target) {
+    const double al = 2.0, be = -0.5, a = 1;
+    double c = 1;
+    auto call = [&](int, char uplo, char trans, int n, int k, const double *a, int64_t lda, double *c, int64_t ldc) {
+        const Int v[] = {static_cast<Int>(n), static_cast<Int>(k), static_cast<Int>(lda), static_cast<Int>(ldc), -1};
+        fn(&uplo, &trans, &v[0], &v[1], &al, a, &v[2], &be, c, &v[3], 1, 1);
+    };
+    bool large = true;
+    for (char uplo : {'U', 'L'}) {
+        for (char trans : {'N', 'T', 'C'}) large = large && syrk_offloads(call, 102, uplo, trans, 96, 80, 101);
+    }
+    large = large && syrk_offloads(call, 102, 'U', 'N', 460, 1, big_ld<Int>() + 460);
+    const int before = last_call.count;
+    const int64_t big = big_ld<Int>();
+    call(102, 'l', 'C', 2, 4, &a, big, &c, big + 1);
+    report(name, large, syrk_passed_through(target, before, 102, 'l', 'C', big, &a, &c));
+}
+
+template <typename Int, typename Fn> static void test_syrk_cblas(Fn fn, const char *name) {
+    auto call = [&](int layout, char uplo, char trans, int n, int k, const double *a, int64_t lda, double *c, int64_t ldc) {
+        fn(layout, uplo == 'U' ? 121 : 122, trans == 'N' ? 111 : trans == 'T' ? 112 : 113, n, k, 2.0, a,
+           static_cast<Int>(lda), -0.5, c, static_cast<Int>(ldc));
+    };
+    bool large = true;
+    for (int layout : {101, 102}) {
+        for (char uplo : {'U', 'L'}) {
+            for (char trans : {'N', 'T', 'C'}) large = large && syrk_offloads(call, layout, uplo, trans, 96, 80, 101);
+        }
+    }
+    large = large && syrk_offloads(call, 102, 'L', 'N', 460, 1, big_ld<Int>() + 460);
+    const double a = 1;
+    double c = 1;
+    const int before = last_call.count;
+    const int64_t big = big_ld<Int>();
+    call(101, 'U', 'C', 2, 4, &a, big, &c, big + 1);
+    report(name, large, syrk_passed_through(name, before, 101, 121, 113, big, &a, &c));
+}
+
 template <typename Int, typename T> static void test_hook(void *plugin, const char *name, const char *target) {
     using Fn = void (*)(const char *, const char *, const Int *, const Int *, const Int *, const T *, const T *,
                         const Int *, const T *, const Int *, const T *, T *, const Int *, size_t, size_t);
@@ -266,6 +378,14 @@ template <typename Int> static void test_plugin(const char *path) {
     hook_ilp64 = sizeof(Int) == 8;
     test_hook<Int, double>(plugin, "hook_dgemm", "flexiblas_chain_dgemm_");
     test_hook<Int, Z>(plugin, "hook_zgemm", "flexiblas_chain_zgemm_");
+    using Syrk = void (*)(const char *, const char *, const Int *, const Int *, const double *, const double *,
+                          const Int *, const double *, double *, const Int *, size_t, size_t);
+    if (Syrk fn = reinterpret_cast<Syrk>(dlsym(plugin, "hook_dsyrk"))) {
+        test_syrk_fortran<Int>(fn, "hook_dsyrk", "flexiblas_chain_dsyrk_");
+    } else {
+        std::printf("FAIL hook_dsyrk not found\n");
+        ++failures;
+    }
 }
 
 // Must run before this process makes a large call.
@@ -309,6 +429,9 @@ int main(int argc, char **argv) {
 #define FORTRAN(fn, Int, T) test_fortran<Int, T>(fn, #fn, #fn);
 #define CBLAS(fn, Int, T) test_cblas<Int, T>(fn, #fn);
         FOR_EACH_GEMM(FORTRAN, CBLAS)
+#define SYRK_FORTRAN(fn, Int) test_syrk_fortran<Int>(fn, #fn, #fn);
+#define SYRK_CBLAS(fn, Int) test_syrk_cblas<Int>(fn, #fn);
+        FOR_EACH_SYRK(SYRK_FORTRAN, SYRK_CBLAS)
     }
     std::printf(failures ? "%d SHIM SYMBOL TEST(S) FAILED\n" : "ALL SHIM SYMBOL TESTS PASS\n", failures);
     return failures ? 1 : 0;
