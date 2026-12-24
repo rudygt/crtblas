@@ -4,7 +4,7 @@
 
 `crtblas` emulates high-accuracy IEEE-754 **double-precision (`FP64`)** and **quad-precision (`FP128` / `binary128`, 113-bit mantissa, ~34 decimal digits)** matrix multiplication on consumer and non-datacenter GPUs using the **Chinese Remainder Theorem (CRT)** over pairwise coprime INT8 residue channels (`16` channels for FP64, `34` channels for FP128) with exact INT32 accumulation.
 
-- **3.65 TFLOPS of IEEE-754 `FP128` (Quad Precision) on a consumer gaming GPU:** Because no GPU has native FP128 hardware and Ozaki-II scales *linearly* with channel count (`34` vs `16`), `crtblas_qgemm` runs **5.3× faster at 128-bit quad precision than the RTX 4070 Ti SUPER's own native 64-bit FP64**, and **1,700×–5,000× faster than 16-thread CPU `__float128`** — even a 2-CU AMD integrated GPU beats the 16-thread Ryzen 7800X3D on the same die by **17.4×**!
+- **4.36 TFLOPS of IEEE-754 `FP128` (Quad Precision) on a consumer gaming GPU:** Because no GPU has native FP128 hardware and Ozaki-II scales *linearly* with channel count (`34` vs `16`), `crtblas_qgemm` runs **6.4× faster at 128-bit quad precision than the RTX 4070 Ti SUPER's own native 64-bit FP64**, and **1,050×–2,100× faster than 16-thread CPU `__float128`** (`N = 256–512`) — even a 2-CU AMD integrated GPU beats the 16-thread Ryzen 7800X3D on the same die by **17.4×**!
 - **Cross-vendor Vulkan 1.3 compute:** Pure Vulkan 1.3 shaders compiled to embedded SPIR-V. Runs on any Vulkan 1.3 GPU exposing `shaderFloat64`, `shaderInt64`, and hardware `VK_KHR_shader_integer_dot_product` (tested on **NVIDIA Ada**, **NVIDIA Pascal**, and **AMD RDNA2 / RADV**).
 - **Two automatic compute paths (shared by both FP64 and FP128):**
   1. **Tensor Core fast path (`VK_NV_cooperative_matrix`, `16×16×32` `SINT8 → SINT32`):** Vectorized `uvec4` loads + fully unrolled scalar cooperative accumulators (`BM=128, BN=128, BK=64`) launching all 16 or 34 channels in a single dispatch.
@@ -19,17 +19,21 @@
 
 ## Measured Results
 
-Tested on Ubuntu 22.04 (NVIDIA driver 580.196.07, Mesa RADV 23.2.1, Ryzen 7800X3D 16-thread host). All GPUs verified **0 raw INT32 sum mismatches** and **0 raw output bit differences** (64-bit & 128-bit) against the Python CPU CRT oracles.
+Tested on a Ryzen 7800X3D (16-thread) host:
+- **RTX 4070 Ti SUPER in sections 1, 2 and 4b:** Windows 11, NVIDIA driver 621.47, commit `130fc7e`. GPU times are GPU timestamps; each value is the median of 5 runs (3 runs in 4b).
+- **Everything else** (GTX 1080, AMD iGPU, sections 3 and 4a, and the OpenBLAS timings in 4b): Ubuntu 22.04, NVIDIA driver 580.196.07, Mesa RADV 23.2.1, measured on an earlier version.
+
+All GPUs verified **0 raw INT32 sum mismatches** and **0 raw output bit differences** (64-bit & 128-bit) against the Python CPU CRT oracles.
 
 ### 1. IEEE-754 `FP128` Quad-Precision `QGEMM` (34-Channel Ozaki-II vs. 16-Thread CPU `__float128`)
 
 | GPU | Path | `N` | CPU `__float128` (16T) | GPU `FP128` | Effective `FP128` | Speedup vs. CPU | E2E (w/ PCIe) | Max Diff vs. CPU |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 256 | 71.42 ms (0.47 GF) | **0.067 ms** | **503 GFLOPS** | **1,072×** | 1.087 ms (66×) | `2.5e-32` |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 402.01 ms (0.67 GF) | **0.227 ms** | **1.18 TFLOPS** | **1,769×** | 3.005 ms (134×) | `5.5e-32` |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | — | **1.005 ms** | **2.14 TFLOPS** | — | 10.750 ms | — |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | — | **5.877 ms** | **2.92 TFLOPS** | — | 46.013 ms | — |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | — | **37.642 ms** | **3.65 TFLOPS** | — | 183.593 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 256 | 54.67 ms (0.61 GF) | **0.052 ms** | **645 GFLOPS** | **1,051×** | 0.719 ms (76×) | `2.5e-32` |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 400.77 ms (0.67 GF) | **0.190 ms** | **1.41 TFLOPS** | **2,109×** | 1.554 ms (258×) | `5.9e-32` |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | — | **0.927 ms** | **2.32 TFLOPS** | — | 5.386 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | — | **4.586 ms** | **3.75 TFLOPS** | — | 20.794 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | — | **31.509 ms** | **4.36 TFLOPS** | — | 114.023 ms | — |
 | **GTX 1080** (Pascal, 90 W) | Universal DP4A | 512 | 454.90 ms (0.59 GF) | **1.412 ms** | **190 GFLOPS** | **322×** | 7.538 ms (60×) | `5.5e-32` |
 | **GTX 1080** (Pascal, 90 W) | Universal DP4A | 1024 | — | **8.401 ms** | **256 GFLOPS** | — | 34.095 ms | — |
 | **AMD Radeon iGPU** (RADV, 2 CU) | Universal DP4A | 512 | 362.69 ms (0.74 GF) | **20.857 ms** | **12.9 GFLOPS** | **17.4×** | 23.125 ms (15.7×) | `5.5e-32` |
@@ -43,11 +47,11 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 
 | GPU | Path | `N` | Native FP64 | Ozaki-II GPU | Effective FP64 | Speedup vs. Native | End-to-End (w/ PCIe) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 0.409 ms (657 GF) | **0.100 ms** | **2.70 TFLOPS** | **4.11×** | 0.722 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | 3.212 ms (669 GF) | **0.506 ms** | **4.25 TFLOPS** | **6.35×** | 3.636 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 26.226 ms (655 GF) | **2.535 ms** | **6.78 TFLOPS** | **10.34×** | 15.946 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 198.534 ms (692 GF) | **16.146 ms** | **8.51 TFLOPS** | **12.30×** | 69.807 ms |
-| **RTX 4070 Ti SUPER** (Ada) | Universal DP4A (`NO_COOPMAT=1`) | 2048 | 25.205 ms (682 GF) | **8.295 ms** | **2.07 TFLOPS** | **3.04×** | 21.490 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 0.388 ms (692 GF) | **0.099 ms** | **2.71 TFLOPS** | **3.92×** | 0.712 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | 3.060 ms (702 GF) | **0.503 ms** | **4.27 TFLOPS** | **6.08×** | 2.488 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 25.279 ms (680 GF) | **2.521 ms** | **6.81 TFLOPS** | **10.03×** | 10.298 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 200.210 ms (686 GF) | **14.850 ms** | **9.26 TFLOPS** | **13.48×** | 44.307 ms |
+| **RTX 4070 Ti SUPER** (Ada) | Universal DP4A (`NO_COOPMAT=1`) | 2048 | 25.225 ms (681 GF) | **9.117 ms** | **1.88 TFLOPS** | **2.77×** | 16.810 ms |
 | **GTX 1080** (Pascal, 90 W cap) | Universal DP4A (no Tensor Cores) | 512 | 1.673 ms (160 GF) | **0.718 ms** | **374 GFLOPS** | **2.33×** | 2.972 ms |
 | **GTX 1080** (Pascal, 90 W cap) | Universal DP4A (no Tensor Cores) | 1024 | 10.238 ms (210 GF) | **3.633 ms** | **591 GFLOPS** | **2.82×** | 15.116 ms |
 | **AMD Radeon iGPU** (RADV, 2 CU) | Universal DP4A (`v_dot4_i32_i8`) | 1024 | 63.741 ms (33.7 GF) | **52.942 ms** | **40.6 GFLOPS** | **1.20×** | 56.237 ms |
@@ -61,7 +65,7 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 
 ### 4. Real-World Scientific Workload: Quantum Chemistry (`PySCF`)
 
-Reproducible scripts: [`benchmarks/bench_pyscf_qc.py`](benchmarks/bench_pyscf_qc.py) (end-to-end unmodified PySCF via `LD_PRELOAD`) and [`benchmarks/bench_pyscf_gpu_vs_gpu.py`](benchmarks/bench_pyscf_gpu_vs_gpu.py) (GPU-resident real PySCF DF-MP2 contractions `L_i^T @ L_j` vs. **NVIDIA cuBLAS 12.9** `cublasDgemm_v2` and Vulkan Native FP64).
+Reproducible scripts: [`benchmarks/bench_pyscf_qc.py`](benchmarks/bench_pyscf_qc.py) (end-to-end unmodified PySCF via `LD_PRELOAD`) and [`benchmarks/bench_pyscf_gpu_vs_gpu.py`](benchmarks/bench_pyscf_gpu_vs_gpu.py) (GPU-resident real PySCF DF-MP2 contractions `L_i^T @ L_j` vs. **NVIDIA cuBLAS 12.9** `cublasDgemm_v2` and Vulkan Native FP64; it does not load cuBLAS 13, so the RTX 4070 table in 4b was measured with a separate C++ harness on the same tensors).
 
 #### 4a. Unmodified PySCF End-to-End (`LD_PRELOAD`, zero code changes) vs. 16-Thread AVX-512 OpenBLAS
 
@@ -78,17 +82,36 @@ Additional unmodified PySCF runs:
 - **Gold-standard `CCSD(T)` (`Naphthalene / cc-pVDZ`, 7.29 TFLOPs offloaded):** CCSD `83.64 s → 74.07 s` (**1.13×**), $|\Delta E_{\text{CCSD}}| = 1.0 \times 10^{-12}\text{ Ha}$, $|\Delta E_{\text{(T)}}| = 0.0\text{ Ha}$ (12 digits exact).
 - **GTX 1080 (90 W) on `Coronene / def2-TZVP` (6.33 TFLOPs offloaded):** DF-MP2 `25.88 s` vs. `19.34 s` on 16-thread Zen 4 AVX-512 (`0.75×`, $|\Delta E| = 2.84 \times 10^{-12}\text{ Ha}$).
 
-#### 4b. Direct GPU-vs-GPU: `crtblas` Ozaki-II vs. NVIDIA cuBLAS 12.9 (`cublasDgemm_v2`) & Vulkan Native FP64
+#### 4b. Direct GPU-vs-GPU: `crtblas` Ozaki-II vs. NVIDIA cuBLAS & Vulkan Native FP64
 
 Measured GPU-resident on real PySCF DF-MP2 3-center MO integral slices $L_i^T L_j$ (producing exact $(ia|jb)$ blocks):
 
+**RTX 4070 Ti SUPER** (Ada, `CoopMat`) vs. **cuBLAS 13.11**, which has its own Ozaki-style FP64 emulation (opt-in):
+
+| Molecule / Basis | Contraction Shape (`pairs`) | cuBLAS 13.11 Native FP64 | cuBLAS 13.11 Emulated (55-bit) | Vulkan Native FP64 | **`crtblas` Ozaki-II** | **vs. cuBLAS Native** | **vs. cuBLAS Emulated** | **vs. CPU (16T)** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Naphthalene / `cc-pVQZ` | `756×756×1468` (300) | 536 GF (`3.13 ms`) | 3,589 GF (`0.47 ms`) | 673 GF (`2.49 ms`) | **4,257 GF (`0.39 ms`)** | **7.94×** | **1.19×** | **8.19×** |
+| Coronene / `def2-TZVP` | `737×737×2016` (1,485) | 495 GF (`4.43 ms`) | 3,609 GF (`0.61 ms`) | 642 GF (`3.41 ms`) | **4,598 GF (`0.48 ms`)** | **9.29×** | **1.28×** | **9.03×** |
+| Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | 615 GF (`6.79 ms`) | 5,336 GF (`0.78 ms`) | 696 GF (`6.00 ms`) | **5,438 GF (`0.77 ms`)** | **8.84×** | 1.02× | **11.0×** |
+| Ovalene / `def2-TZVP` | `971×971×2652` (2,556) | 571 GF (`8.76 ms`) | 4,678 GF (`1.07 ms`) | 670 GF (`7.47 ms`) | **5,456 GF (`0.92 ms`)** | **9.56×** | **1.17×** | **10.0×** |
+
+Relative Frobenius error against a double-double (~32-digit) reference product:
+
+| Molecule / Basis | cuBLAS 13.11 Native FP64 | cuBLAS 13.11 Emulated (55-bit) | **`crtblas` Ozaki-II** |
+| --- | ---: | ---: | ---: |
+| Naphthalene / `cc-pVQZ` | `1.13e-15` | `1.02e-16` | **`1.07e-16`** |
+| Coronene / `def2-TZVP` | `1.40e-15` | `8.90e-17` | **`8.84e-17`** |
+| Anthracene / `cc-pVQZ` | `1.36e-15` | `9.14e-17` | **`8.84e-17`** |
+| Ovalene / `def2-TZVP` | `7.63e-16` | `9.60e-17` | **`1.83e-16`** |
+
+- **Square random matrices favor cuBLAS's emulation:** it is 15–25% faster than `crtblas` from `N = 1024` up (10.7 vs. 9.3 TFLOPS at `N = 4096`) and level at `N = 512`.
+- **How cuBLAS was run:** under WSL2 on the same card and driver, timed with CUDA events over queued back-to-back calls. The emulated column excludes fixed per-batch overhead, which favors cuBLAS. Emulation used `cublasGemmEx` with `CUBLAS_COMPUTE_64F_EMULATED_FIXEDPOINT`, math mode `CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH`, `CUBLAS_EMULATION_STRATEGY_EAGER`, `CUBLAS_FIXEDPOINT_EMULATION_MANTISSA_BIT_COUNT=55` and `CUBLAS_EMULATION_SPECIAL_VALUES_SUPPORT_MASK=0`.
+- **Dynamic precision:** without the fixed 55-bit setting, cuBLAS's emulation ran at about native FP64 speed on three of these four molecules (2,302 GF on Anthracene).
+
+**GTX 1080 and AMD iGPU** vs. **cuBLAS 12.9** (errors here are relative to CPU OpenBLAS, so they include OpenBLAS's own rounding error and are not comparable with the table above):
+
 | Molecule / Basis | Contraction Shape (`pairs`) | NVIDIA cuBLAS 12.9 FP64 | Vulkan Native FP64 | **`crtblas` Ozaki-II** | **vs. cuBLAS 12** | **vs. CPU (16T)** | Rel. Frob. Err (cuBLAS → `crtblas`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **RTX 4070 Ti SUPER** (Ada, `CoopMat`) | | | | | | | |
-| Naphthalene / `cc-pVQZ` | `756×756×1468` (300) | 513 GF (`3.27 ms`) | 644 GF (`2.60 ms`) | **3,633 GF (`0.46 ms`)** | **7.08×** | **6.99×** | `1.12e-15` → **`4.61e-16`** |
-| Coronene / `def2-TZVP` | `737×737×2016` (1,485) | 489 GF (`4.48 ms`) | 614 GF (`3.57 ms`) | **4,103 GF (`0.53 ms`)** | **8.38×** | **8.06×** | `1.39e-15` → **`5.14e-16`** |
-| Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | 552 GF (`7.56 ms`) | 666 GF (`6.27 ms`) | **4,710 GF (`0.89 ms`)** | **8.53×** | **9.53×** | `1.34e-15` → **`4.82e-16`** |
-| Ovalene / `def2-TZVP` | `971×971×2652` (2,556) | 577 GF (`8.67 ms`) | 640 GF (`7.81 ms`) | **4,799 GF (`1.04 ms`)** | **8.32×** | **8.83×** | `8.00e-16` → **`5.39e-16`** |
 | **GTX 1080** (Pascal, 90 W, `DP4A`) | | | | | | | |
 | Naphthalene / `cc-pVQZ` | `756×756×1468` (300) | 242 GF (`6.94 ms`) | 193 GF (`8.68 ms`) | **534 GF (`3.14 ms`)** | **2.21×** | **1.03×** | `5.23e-16` → **`4.61e-16`** |
 | Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | 214 GF (`19.53 ms`) | 202 GF (`20.66 ms`) | **390 GF (`10.71 ms`)** | **1.82×** | 0.79× | `1.34e-15` → **`4.82e-16`** |
@@ -96,7 +119,7 @@ Measured GPU-resident on real PySCF DF-MP2 3-center MO integral slices $L_i^T L_
 | **AMD Radeon iGPU** (RADV, 2 CU, `DP4A`) | | | | | | | |
 | Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | — | 33.6 GF (`124.2 ms`) | **49.9 GF (`83.6 ms`)** | — | 0.10× (`1.49×` vs Vk) | `1.34e-15` → **`4.82e-16`** |
 
-On **Ovalene** (12.78 TFLOPs of DF-MP2 contractions), projected GPU-resident compute time drops from **22.15 s** (NVIDIA cuBLAS 12.9 FP64) / **23.52 s** (16-thread AVX-512 CPU) to **2.66 s** (**8.32× faster than cuBLAS 12.9**), while producing **lower Frobenius error than cuBLAS 12.9** (`5.39e-16` vs. `8.00e-16`) because Ozaki-II accumulates all $K=2652$ products with exact integer arithmetic before a single final IEEE-754 rounding.
+On **Ovalene** (12.78 TFLOPs of DF-MP2 contractions) on the RTX 4070 Ti SUPER, projected GPU-resident compute time drops from **22.40 s** (cuBLAS 13.11 native FP64) / **23.52 s** (16-thread AVX-512 CPU) to **2.34 s** (**9.56× faster than cuBLAS native**; cuBLAS's 55-bit emulation projects to 2.73 s), with **4× lower Frobenius error than native FP64** (`1.83e-16` vs. `7.63e-16`) because Ozaki-II accumulates all $K=2652$ products with exact integer arithmetic before a single final IEEE-754 rounding.
 
 > **Practical accuracy note for Quantum Chemistry:** Symmetry-forbidden and long-range orbital elements in real quantum chemistry tensors are typically numerical noise at $10^{-18}\text{–}10^{-29}$ alongside $O(1)$ amplitudes (`spread = 62–95`). In `CRTBLAS_ACCURACY=accurate`, the adaptive exponent-spread guard detects those tiny entries and falls back (`1,644 / 1,644` calls on `naphthalene_qz`). Because PySCF itself screens integrals at $10^{-12}$ and physical amplitudes are well-conditioned, `CRTBLAS_ACCURACY=fast` (which retains NaN/Inf guards while letting sub-$2^{-56}$ noise quantize to zero) reproduces all DF-RHF, DF-MP2, CCSD, and CCSD(T) energies to **$2 \times 10^{-13}\text{–}2 \times 10^{-12}\text{ Ha}$** (~$10^9\times$ tighter than chemical accuracy).
 
