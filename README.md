@@ -20,7 +20,7 @@
 ## Measured Results
 
 Tested on a Ryzen 7800X3D (16-thread) host:
-- **RTX 4070 Ti SUPER in sections 1, 2 and 4b:** Windows 11, NVIDIA driver 621.47, commit `130fc7e`. GPU times are GPU timestamps; each value is the median of 5 runs (3 runs in 4b).
+- **RTX 4070 Ti SUPER in sections 1, 2, 4b and 5:** Windows 11, NVIDIA driver 621.47, commit `130fc7e`. GPU times are GPU timestamps; each value is the median of 5 runs (3 runs in 4b and 5).
 - **Everything else** (GTX 1080, AMD iGPU, sections 3 and 4a, and the OpenBLAS timings in 4b): Ubuntu 22.04, NVIDIA driver 580.196.07, Mesa RADV 23.2.1, measured on an earlier version.
 
 All GPUs verified **0 raw INT32 sum mismatches** and **0 raw output bit differences** (64-bit & 128-bit) against the Python CPU CRT oracles.
@@ -123,6 +123,31 @@ On **Ovalene** (12.78 TFLOPs of DF-MP2 contractions) on the RTX 4070 Ti SUPER, p
 
 > **Practical accuracy note for Quantum Chemistry:** Symmetry-forbidden and long-range orbital elements in real quantum chemistry tensors are typically numerical noise at $10^{-18}\text{–}10^{-29}$ alongside $O(1)$ amplitudes (`spread = 62–95`). In `CRTBLAS_ACCURACY=accurate`, the adaptive exponent-spread guard detects those tiny entries and falls back (`1,644 / 1,644` calls on `naphthalene_qz`). Because PySCF itself screens integrals at $10^{-12}$ and physical amplitudes are well-conditioned, `CRTBLAS_ACCURACY=fast` (which retains NaN/Inf guards while letting sub-$2^{-56}$ noise quantize to zero) reproduces all DF-RHF, DF-MP2, CCSD, and CCSD(T) energies to **$2 \times 10^{-13}\text{–}2 \times 10^{-12}\text{ Ha}$** (~$10^9\times$ tighter than chemical accuracy).
 
+### 5. `FP128` Symmetric Eigensolver (Example)
+
+[`examples/fp128_eigen.hpp`](examples/fp128_eigen.hpp) computes all eigenvalues and eigenvectors of a dense symmetric `FP128` matrix. LAPACK computes an ordinary FP64 eigendecomposition on the CPU, then a few refinement steps, each made of four `crtblas_qgemm` products, bring it to `FP128` accuracy (method: Ogita & Aishima). It needs LAPACK; the `crtblas` library itself does not.
+
+RTX 4070 Ti SUPER, matrices with known eigenvalues of magnitude up to 1:
+
+| Eigenvalues | `N` | Total | FP64 LAPACK (CPU) | `crtblas_qgemm` (w/ PCIe) | Other CPU work | Max Eigenvalue Error: FP64 → **`FP128`** |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Random in `[-1, 1]` | 1024 | **0.28 s** | 0.18 s | 0.04 s | 0.06 s | `4.4e-16` → **`1.9e-34`** |
+| Random in `[-1, 1]` | 2048 | **0.93 s** | 0.51 s | 0.20 s | 0.22 s | `1.1e-15` → **`1.9e-34`** |
+| Random in `[-1, 1]` | 4096 | **3.97 s** | 2.23 s | 0.87 s | 0.88 s | `8.9e-16` → **`2.9e-34`** |
+| `10^-25` to 1, log-spaced | 1024 | **0.49 s** | 0.23 s | 0.10 s | 0.16 s | `5.8e-16` → **`1.9e-34`** |
+| `10^-25` to 1, log-spaced | 2048 | **1.90 s** | 0.71 s | 0.56 s | 0.64 s | `5.1e-16` → **`9.6e-35`** |
+| `10^-25` to 1, log-spaced | 4096 | **7.47 s** | 2.79 s | 2.09 s | 2.59 s | `4.4e-16` → **`1.9e-34`** |
+
+**Example: quantum tunnelling.** The two lowest energy levels of a particle in a double well differ by a tiny amount that FP64 cannot see. For a dense `1024×1024` Hamiltonian with $g = 0.003$ (0.37 s on the RTX 4070 Ti SUPER):
+
+| Source | $E_1 - E_0$ |
+| --- | --- |
+| FP64 LAPACK | `3.49e-14` (rounding noise) |
+| **`FP128` eigensolver** | **`1.508533464e-23`** |
+| Theory (instanton expansion through $g^8$) | `1.508533465e-23` (relative difference `1.6e-10`) |
+
+The extra digits are only meaningful if the matrix itself is known to more than FP64 precision, for example when its entries come from a formula, as here.
+
 ### Accuracy & Numerical Contract
 
 It is important to distinguish four separate layers of correctness in Ozaki Scheme II:
@@ -168,6 +193,7 @@ Build outputs in `build/`:
 - `build/test_crtblas` — Device lister, FP64 verifier, and multi-GPU FP64 benchmark CLI.
 - `build/test_edge_cases` — Adversarial FP64 edge-case suite (partial tiles, strides/canaries, subnormals, limit guards, accuracy modes).
 - `build/test_qgemm` — FP128 (`binary128`) edge-case verifier and GPU vs. multi-threaded CPU `__float128` benchmark CLI.
+- `build/fp128_eigen` — `FP128` symmetric eigensolver example. Not built by default: run `make build/fp128_eigen` (needs LAPACK, e.g. `liblapack-dev`, or set `LAPACK_LIBS`).
 
 ---
 
@@ -235,7 +261,7 @@ Environment variables:
 
 ### 4. Verify & Benchmark Across GPUs
 
-`make check` runs the edge-case, bit-exactness, accuracy, shim and fork-safety tests. It needs NumPy but no GPU: by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
+`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety and eigensolver tests. It needs NumPy (and LAPACK for the eigensolver test, which is skipped without it) but no GPU: by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
 
 ```bash
 make -j check                      # CPU Vulkan driver
@@ -252,6 +278,8 @@ python3 tests/verify_f128_all_gpus.py 4070 1080 radv
 ./build/test_edge_cases 4070
 ./build/test_qgemm --bench 4070 7 128 256 512 1024 2048 4096
 ./build/test_crtblas --bench 4070 7 128 512 1024 2048 4096
+./build/fp128_eigen --device 4070 tunnel      # double-well example
+./build/fp128_eigen --device 4070 bench 1024 2048 4096
 # Quantum Chemistry (requires PySCF; optional nvidia-cublas-cu12 for cuBLAS comparison):
 python3 benchmarks/bench_pyscf_qc.py --compare naphthalene_qz anthracene_qz coronene_tz ovalene_tz --device 4070 --accuracy fast
 python3 benchmarks/bench_pyscf_gpu_vs_gpu.py --devices 4070 1080 radv
@@ -268,6 +296,8 @@ python3 benchmarks/bench_pyscf_gpu_vs_gpu.py --devices 4070 1080 radv
 ### References
 - K. Ozaki, Y. Uchino, and T. Imamura, *"Ozaki Scheme II: A GEMM-oriented emulation of floating-point matrix multiplication using an integer modular technique"*, [arXiv:2504.08009](https://arxiv.org/abs/2504.08009).
 - P. Mazumder, A. Calotoiu, and T. Hoefler, *"FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have"*, arXiv:2609.37693.
+- T. Ogita and K. Aishima, *"Iterative refinement for symmetric eigenvalue decomposition"*, Japan J. Indust. Appl. Math. 35 (2018), [doi:10.1007/s13160-018-0310-3](https://doi.org/10.1007/s13160-018-0310-3), and *"II: clustered eigenvalues"*, 36 (2019), [doi:10.1007/s13160-019-00348-4](https://doi.org/10.1007/s13160-019-00348-4).
+- J. Zinn-Justin and U. D. Jentschura, *"Multi-instantons and exact results II"*, [arXiv:quant-ph/0501137](https://arxiv.org/abs/quant-ph/0501137) (tunnel splitting, eq. 8.13a).
 
 ## License
 
