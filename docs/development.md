@@ -1,0 +1,44 @@
+# Development
+
+## Build
+
+Requires a Vulkan 1.3 driver, Vulkan headers (`libvulkan-dev`), `glslangValidator` (`glslang-tools`), `g++` (with `libquadmath` for `test_qgemm`), and `python3`.
+
+```bash
+make -j
+```
+
+Build outputs in `build/`:
+- `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (`crtblas_dgemm` + `crtblas_qgemm`, SPIR-V shaders embedded).
+- `build/libflexiblas_hook_crtblas.so` / `build/libflexiblas_hook_crtblas64.so` — Official FlexiBLAS 3.x hook plugins (LP64 & ILP64, zero build-time FlexiBLAS header dependency).
+- `build/libcrtblas_shim.so` — Drop-in `LD_PRELOAD` BLAS interceptor (LP64 & ILP64).
+- `build/test_crtblas` — Device lister, FP64 verifier, and multi-GPU FP64 benchmark CLI.
+- `build/test_edge_cases` — Adversarial FP64 edge-case suite (partial tiles, strides/canaries, subnormals, limit guards, accuracy modes).
+- `build/test_qgemm` — FP128 (`binary128`) edge-case verifier and GPU vs. multi-threaded CPU `__float128` benchmark CLI.
+- `build/fp128_eigen` — `FP128` symmetric eigensolver example. Not built by default: run `make build/fp128_eigen` (needs LAPACK, e.g. `liblapack-dev`, or set `LAPACK_LIBS`).
+
+## Test and benchmark
+
+`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety, eigensolver and Python package tests. It needs NumPy but no GPU (the eigensolver test also needs LAPACK and the Python package test needs `uv` or `numpy-quaddtype`; each is skipped without it): by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
+
+```bash
+make -j check                      # CPU Vulkan driver
+make -j check CHECK_DEVICE=4070    # real GPU, including the Tensor Core path
+make check-flexiblas FLEXIBLAS_LIBDIR=/usr/lib64   # live hook test; needs FlexiBLAS 3.x
+```
+
+Per-device verification and benchmarks:
+
+```bash
+./build/test_crtblas --list
+python3 tests/verify_all_gpus.py 4070 1080 radv
+python3 tests/verify_f128_all_gpus.py 4070 1080 radv
+./build/test_edge_cases 4070
+./build/test_qgemm --bench 4070 7 128 256 512 1024 2048 4096
+./build/test_crtblas --bench 4070 7 128 512 1024 2048 4096
+./build/fp128_eigen --device 4070 tunnel      # double-well example
+./build/fp128_eigen --device 4070 bench 1024 2048 4096
+# Quantum Chemistry (requires PySCF; optional nvidia-cublas-cu12 for cuBLAS comparison):
+python3 benchmarks/bench_pyscf_qc.py --compare naphthalene_qz anthracene_qz coronene_tz ovalene_tz --device 4070 --accuracy fast
+python3 benchmarks/bench_pyscf_gpu_vs_gpu.py --devices 4070 1080 radv
+```
