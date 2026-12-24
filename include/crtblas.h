@@ -14,8 +14,9 @@ typedef enum {
 } crtblas_layout_t;
 
 typedef enum {
-    CRTBLAS_NO_TRANS = 111,
-    CRTBLAS_TRANS    = 112
+    CRTBLAS_NO_TRANS   = 111,
+    CRTBLAS_TRANS      = 112,
+    CRTBLAS_CONJ_TRANS = 113
 } crtblas_trans_t;
 
 typedef enum {
@@ -145,6 +146,35 @@ crtblas_status_t crtblas_dgemm_debug_sums(
     int32_t *raw_sums_out, /* [16 * M * N], may be NULL */
     double *C_out,
     crtblas_timing_t *timing_out
+);
+
+/* Portable 16-byte IEEE-754 complex double (FP64 real + imaginary).
+ * Bit-for-bit identical in memory to C99 `double _Complex`, C++ `std::complex<double>`,
+ * Fortran `COMPLEX*16`, NumPy `complex128`, and Julia `ComplexF64`.
+ */
+typedef struct {
+    double re;
+    double im;
+} crtblas_c128_t;
+
+/* Full Ozaki-II complex FP64 ZGEMM: C = alpha * op(A) * op(B) + beta * C.
+ * Supports CRTBLAS_NO_TRANS, CRTBLAS_TRANS, and CRTBLAS_CONJ_TRANS.
+ * Uploads real/imaginary planes once and evaluates the 4 real products GPU-resident
+ * (numerically stable regardless of real/imaginary scale ratio).
+ * On CRTBLAS_ERR_FALLBACK, host C is untouched.
+ */
+crtblas_status_t crtblas_zgemm(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_trans_t transa,
+    crtblas_trans_t transb,
+    int64_t M, int64_t N, int64_t K,
+    crtblas_c128_t alpha,
+    const crtblas_c128_t *A, int64_t lda,
+    const crtblas_c128_t *B, int64_t ldb,
+    crtblas_c128_t beta,
+    crtblas_c128_t *C, int64_t ldc,
+    crtblas_timing_t *timing_out /* optional, may be NULL */
 );
 
 /* Portable 16-byte IEEE-754 binary128 (FP128 / quad precision) value.

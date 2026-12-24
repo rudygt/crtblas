@@ -60,8 +60,9 @@ name; by default the `CRTBLAS_DEVICE` environment variable or the best available
 `list_devices()` shows what is available. Without the `gpu` argument, the functions below use one shared
 default device.
 
-- **`matmul(gpu, A, B)`**: product of two matrices. The result is `Float128` if either input is, otherwise
-  `Float64`. Transposes, adjoints, views, `Symmetric` and any other `AbstractMatrix` work.
+- **`matmul(gpu, A, B)`**: product of two matrices. The result is `Float128` if either input is `Float128`,
+  `ComplexF64` if either input is complex (`Float64`/`Float32`), otherwise `Float64`. Transposes, adjoints
+  (conjugate transpose for complex matrices), views, `Symmetric` and any other `AbstractMatrix` work.
 - **`matmul!(gpu, C, A, B, α = true, β = false)`**: stores `α * A * B + β * C` in `C`, like
   `LinearAlgebra.mul!`.
 - **`upload(gpu, A)` / `DeviceMatrix{T}(undef, gpu, m, n)` / `download(dA)`**: keep `Float64` or
@@ -92,7 +93,8 @@ digits. `:strict` throws one if any input digit would be lost.
   `Float64x2` results. The GPU computes in FP128, so the conversion keeps at least 107 bits of each result,
   but results outside the FP64 range become infinite or lose digits. Inputs are rounded to 113 bits, which
   matters only if there is a gap between the two parts of a number.
-- Complex, `BigFloat` and longer `MultiFloat` matrices throw an `ArgumentError`.
+- `ComplexF64` (and `ComplexF32`, promoted to `ComplexF64`) works in `matmul` and `matmul!` via
+  `crtblas_zgemm`. `ComplexF128`, `BigFloat`, and longer `MultiFloat` matrices throw an `ArgumentError`.
 
 ## Speed
 

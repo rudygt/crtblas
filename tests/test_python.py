@@ -69,6 +69,12 @@ def test_matmul_dtypes():
     mixed = crtblas.matmul(a, b.astype(quad))
     assert mixed.dtype == quad and error(mixed, a.astype(quad) @ b.astype(quad)) < 1e-31
     assert crtblas.matmul(a.astype(np.float32), b).dtype == np.float64
+    az = RNG.uniform(-1, 1, (30, 40)) + 1j * RNG.uniform(-1, 1, (30, 40))
+    bz = RNG.uniform(-1, 1, (40, 20)) + 1j * RNG.uniform(-1, 1, (40, 20))
+    gz = crtblas.matmul(az, bz)
+    assert gz.dtype == np.complex128 and np.abs(gz - az @ bz).max() < 1e-12
+    assert np.abs(crtblas.matmul(az.conj().T, az) - az.conj().T @ az).max() < 1e-12
+    assert crtblas.matmul(az.astype(np.complex64), b).dtype == np.complex128
     big = np.array([[2**62 + 1]])
     assert int(crtblas.matmul(big, np.ones((1, 1), dtype=quad))[0, 0]) == 2**62 + 1  # no detour through FP64
     assert crtblas.matmul([[1, 2]], [[3], [4]])[0, 0] == 11
@@ -84,7 +90,8 @@ def test_matmul_errors():
     a = np.ones((3, 3))
     raises(ValueError, "do not match", crtblas.matmul, a, np.ones((2, 3)))
     raises(ValueError, "2-dimensional", crtblas.matmul, a, np.ones(3))
-    raises(TypeError, "complex", crtblas.matmul, a, a.astype(complex))
+    raises(TypeError, "complex FP128", crtblas.matmul, a.astype(quad), a.astype(complex))
+    raises(TypeError, "real symmetric", crtblas.eigh, a.astype(complex))
     if np.finfo(np.longdouble).nmant > 52:  # on some platforms it is the same as float64
         raises(TypeError, "unsupported dtype", crtblas.matmul, a, a.astype(np.longdouble))
     for dtype in (np.float64, quad):

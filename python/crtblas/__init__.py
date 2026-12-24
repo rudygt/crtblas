@@ -63,7 +63,7 @@ class EighResult(NamedTuple):
 # --- C interface (include/crtblas.h and src/eigh_capi.cpp) ---
 
 _ROW_MAJOR = 101
-_NO_TRANS, _TRANS = 111, 112
+_NO_TRANS, _TRANS, _CONJ_TRANS = 111, 112, 113
 _ERR_FALLBACK = 1
 _ACCURACY = {"fast": 0, "accurate": 1, "strict": 2}
 _FLAG_NONFINITE, _FLAG_SPREAD, _FLAG_TRUNCATED = 1, 2, 4
@@ -71,6 +71,10 @@ _FLAG_NONFINITE, _FLAG_SPREAD, _FLAG_TRUNCATED = 1, 2, 4
 
 class _F128(ctypes.Structure):
     _fields_ = [("lo", ctypes.c_uint64), ("hi", ctypes.c_uint64)]
+
+
+class _C128(ctypes.Structure):
+    _fields_ = [("re", ctypes.c_double), ("im", ctypes.c_double)]
 
 
 class _Info(ctypes.Structure):
@@ -130,6 +134,7 @@ def _load_library() -> ctypes.CDLL:
     lib.crtblas_set_accuracy.restype = None
     for function, scalar in (
         (lib.crtblas_dgemm, ctypes.c_double),
+        (lib.crtblas_zgemm, _C128),
         (lib.crtblas_qgemm, _F128),
         (lib.crtblas_dgemm_dev, ctypes.c_double),
         (lib.crtblas_qgemm_dev, _F128),
@@ -179,9 +184,9 @@ def _as_matrix(value: ArrayLike, name: str) -> NDArray[Any]:
         raise ValueError(f"{name} must be 2-dimensional, got shape {x.shape}")
     if isinstance(x.dtype, QuadPrecDType):
         return x if x.dtype == quad else x.astype(quad)
-    if np.can_cast(x.dtype, np.float64, "safe"):
+    if np.can_cast(x.dtype, np.float64, "safe") or np.can_cast(x.dtype, np.complex128, "safe"):
         return x
-    raise TypeError(f"{name} has unsupported dtype {x.dtype}; convert it to float64 or crtblas.quad")
+    raise TypeError(f"{name} has unsupported dtype {x.dtype}; convert it to float64, complex128, or crtblas.quad")
 
 
 def _blas_layout(x: NDArray[Any]) -> tuple[NDArray[Any], int, int]:
@@ -456,6 +461,8 @@ class Device:
     def upload(self, a: ArrayLike) -> DeviceArray:
         """Copy a 2-D host matrix to GPU memory and return a :class:`DeviceArray`."""
         x = _as_matrix(a, "a")
+        if np.issubdtype(x.dtype, np.complexfloating):
+            raise TypeError("DeviceArray supports only float64 and crtblas.quad; use matmul() directly for complex128")
         dt = quad if isinstance(x.dtype, QuadPrecDType) else np.dtype(np.float64)
         da = self.empty(x.shape, dtype=dt)
         try:
@@ -496,15 +503,22 @@ class Device:
         if x.shape[1] != y.shape[0]:
             raise ValueError(f"shapes {x.shape} and {y.shape} do not match")
         is_quad = quad in (x.dtype, y.dtype)
-        dtype = quad if is_quad else np.dtype(np.float64)
+        is_complex = np.issubdtype(x.dtype, np.complexfloating) or np.issubdtype(y.dtype, np.complexfloating)
+        if is_quad and is_complex:
+            raise TypeError("complex FP128 is not supported; use complex128 or real crtblas.quad")
+        dtype = quad if is_quad else (np.dtype(np.complex128) if is_complex else np.dtype(np.float64))
         rows, cols, inner = x.shape[0], y.shape[1], x.shape[1]
         if 0 in (rows, cols, inner):
             return np.zeros((rows, cols), dtype=dtype)
         x, trans_x, ldx = _blas_layout(x.astype(dtype, copy=False))
         y, trans_y, ldy = _blas_layout(y.astype(dtype, copy=False))
         res = np.empty((rows, cols), dtype=dtype)
-        one, zero = (_F128(0, 0x3FFF << 48), _F128(0, 0)) if is_quad else (1.0, 0.0)
-        gemm = _lib.crtblas_qgemm if is_quad else _lib.crtblas_dgemm
+        if is_quad:
+            one, zero, gemm = _F128(0, 0x3FFF << 48), _F128(0, 0), _lib.crtblas_qgemm
+        elif is_complex:
+            one, zero, gemm = _C128(1.0, 0.0), _C128(0.0, 0.0), _lib.crtblas_zgemm
+        else:
+            one, zero, gemm = 1.0, 0.0, _lib.crtblas_dgemm
         timing = _Timing()
         with self._context() as ctx:
             _lib.crtblas_set_accuracy(ctx, self._accuracy)
@@ -578,6 +592,8 @@ class Device:
         than FP64 precision.
         """
         x = _as_matrix(a, "a")
+        if np.issubdtype(x.dtype, np.complexfloating):
+            raise TypeError(f"eigh supports only real symmetric matrices, got dtype {x.dtype}")
         n = x.shape[0]
         if n != x.shape[1]:
             raise ValueError(f"a must be square, got shape {x.shape}")

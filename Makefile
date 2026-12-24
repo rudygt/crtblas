@@ -46,7 +46,7 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-buffers check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen check-python check-julia
+CHECKS := check-edge check-buffers check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen check-python check-julia
 
 # Python with numpy-quaddtype, for check-python: python3 if it has it, else a temporary uv environment.
 # Without either, `make check` skips check-python.
@@ -63,7 +63,7 @@ HAVE_LAPACK = $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }
 
 .PHONY: all clean packages check check-device check-flexiblas $(CHECKS)
 
-all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_qgemm
+all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_zgemm build/test_qgemm
 
 build/spv/%.spv: shaders/%.comp
 	@mkdir -p build/spv
@@ -94,6 +94,9 @@ build/test_edge_cases: tests/test_edge_cases.cpp build/libcrtblas.so
 
 build/test_buffers: tests/test_buffers.cpp examples/fp128_eigen.hpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_buffers.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+
+build/test_zgemm: tests/test_zgemm.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_zgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
@@ -146,6 +149,9 @@ check-edge: check-device
 
 check-buffers: check-device
 	$(CHECK_ENV) ./build/test_buffers "$(CHECK_DEVICE)"
+
+check-zgemm: check-device
+	$(CHECK_ENV) ./build/test_zgemm "$(CHECK_DEVICE)"
 
 check-fp64: check-device
 	$(CHECK_ENV) python3 tests/verify_all_gpus.py "$(CHECK_DEVICE)"
