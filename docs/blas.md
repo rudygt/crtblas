@@ -1,6 +1,6 @@
 # Accelerating existing programs
 
-`crtblas` can take over the FP64 matrix products (`DGEMM`) of programs such as NumPy, SciPy and PySCF without changing them. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS. There are two ways to do this, and both need the libraries from [building the project](development.md).
+`crtblas` can take over the real and complex FP64 matrix products (`DGEMM` and `ZGEMM`) of programs such as NumPy, SciPy and PySCF without changing them. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS. There are two ways to do this, and both need the libraries from [building the project](development.md).
 
 ## `LD_PRELOAD` shim
 
@@ -13,7 +13,7 @@ LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
 
 Tested with NumPy 1.19 to 2.5 and SciPy 1.5 to 1.18. NumPy computes `A @ A.T` and `A.T @ A` with `DSYRK` instead of `DGEMM`, so those products stay on the CPU. The names without a `64_` suffix are assumed to take 32-bit integers, so a BLAS that uses them with 64-bit integers (such as MKL's ILP64 interface) is not supported.
 
-The shim intercepts `dgemm_` and `cblas_dgemm` (32-bit integers), `dgemm_64_` and `cblas_dgemm64_` (64-bit integers), and the `scipy_`-prefixed versions of all four, which newer NumPy and SciPy wheels use. It is safe to use in programs that call `fork()`.
+The shim intercepts `dgemm_`, `cblas_dgemm`, `zgemm_`, and `cblas_zgemm` (32-bit integers), their `64_` ILP64 variants, and the `scipy_`-prefixed versions of all eight, which newer NumPy and SciPy wheels use. It is safe to use in programs that call `fork()`.
 
 ## FlexiBLAS hook plugin
 

@@ -235,7 +235,8 @@ static void register_atfork_once() {
 
 static bool parse_trans_char(char c, crtblas_trans_t *out) {
     if (c == 'N' || c == 'n') { *out = CRTBLAS_NO_TRANS; return true; }
-    if (c == 'T' || c == 't' || c == 'C' || c == 'c') { *out = CRTBLAS_TRANS; return true; }
+    if (c == 'T' || c == 't') { *out = CRTBLAS_TRANS; return true; }
+    if (c == 'C' || c == 'c') { *out = CRTBLAS_CONJ_TRANS; return true; }
     return false;
 }
 
@@ -293,6 +294,67 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     if (st.verbose) {
         std::fprintf(stderr,
                      "[flexiblas-crtblas] Chain fallback to FlexiBLAS backend (rc=%d, flags=0x%x, spread=%u)\n",
+                     static_cast<int>(rc), timing.flags, timing.max_spread);
+    }
+    pthread_mutex_unlock(&st.mu);
+    return false;
+}
+
+static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_trans_t tb,
+                              int64_t M, int64_t N, int64_t K,
+                              crtblas_c128_t alpha, const crtblas_c128_t *A, int64_t lda,
+                              const crtblas_c128_t *B, int64_t ldb,
+                              crtblas_c128_t beta, crtblas_c128_t *C, int64_t ldc) {
+    if (tl_in_chain) return false;
+    register_atfork_once();
+
+    auto &st = state();
+    if (M <= 0 || N <= 0 || K <= 0 || (alpha.re == 0.0 && alpha.im == 0.0) || K > 131071 ||
+        !std::isfinite(alpha.re) || !std::isfinite(alpha.im) ||
+        !std::isfinite(beta.re)  || !std::isfinite(beta.im)) {
+        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    pthread_mutex_lock(&st.mu);
+    st.ensure_init_locked();
+    if (!st.enabled || !st.ctx) {
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+    double bytes = 16.0 * (static_cast<double>(M) * static_cast<double>(K) +
+                           static_cast<double>(K) * static_cast<double>(N) +
+                           static_cast<double>(M) * static_cast<double>(N));
+    double ai = (bytes > 0.0) ? (8.0 * ops / bytes) : 0.0;
+    if (4.0 * ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
+        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    crtblas_timing_t timing{};
+    crtblas_status_t rc = crtblas_zgemm(
+        st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
+    if (rc == CRTBLAS_OK) {
+        st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
+        st.offloaded_gflops += (8.0 * ops * 1e-9);
+        if (st.verbose) {
+            std::fprintf(stderr,
+                         "[flexiblas-crtblas] zgemm(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
+                         static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
+                         timing.total_gpu_ms, timing.total_wall_ms,
+                         timing.split_ms, timing.gemm_ms, timing.reconstruct_ms);
+        }
+        pthread_mutex_unlock(&st.mu);
+        return true;
+    }
+
+    st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    if (st.verbose) {
+        std::fprintf(stderr,
+                     "[flexiblas-crtblas] Chain fallback zgemm to FlexiBLAS backend (rc=%d, flags=0x%x, spread=%u)\n",
                      static_cast<int>(rc), timing.flags, timing.max_spread);
     }
     pthread_mutex_unlock(&st.mu);
@@ -360,6 +422,25 @@ void hook_dgemm(char *transa, char *transb,
     }
     static std::atomic<void *> cache{nullptr};
     auto chain_fn = resolve_chain<chain_dgemm_fn>(cache, "flexiblas_chain_dgemm_", "flexiblas_chain_dgemm");
+    ChainGuard guard;
+    chain_fn(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);
+}
+
+void hook_zgemm(char *transa, char *transb,
+                fb_int *m, fb_int *n, fb_int *k,
+                crtblas_c128_t *alpha, crtblas_c128_t *a, fb_int *lda,
+                crtblas_c128_t *b, fb_int *ldb,
+                crtblas_c128_t *beta, crtblas_c128_t *c, fb_int *ldc,
+                size_t len_a, size_t len_b) {
+    crtblas_trans_t ta{}, tb{};
+    if (transa && transb && alpha && beta && parse_trans_char(*transa, &ta) && parse_trans_char(*transb, &tb)) {
+        if (try_offload_zgemm(CRTBLAS_COL_MAJOR, ta, tb, *m, *n, *k,
+                              *alpha, a, *lda, b, *ldb, *beta, c, *ldc)) {
+            return;
+        }
+    }
+    static std::atomic<void *> cache{nullptr};
+    auto chain_fn = resolve_chain<chain_dgemm_fn>(cache, "flexiblas_chain_zgemm_", "flexiblas_chain_zgemm");
     ChainGuard guard;
     chain_fn(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);
 }

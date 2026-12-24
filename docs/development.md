@@ -9,12 +9,13 @@ make -j
 ```
 
 Build outputs in `build/`:
-- `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (`crtblas_dgemm` + `crtblas_qgemm`, SPIR-V shaders embedded).
+- `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (`crtblas_dgemm`, `crtblas_zgemm`, `crtblas_qgemm`, and GPU-resident `crtblas_buf_*` / `*_dev`, SPIR-V shaders embedded).
 - `build/libflexiblas_hook_crtblas.so` / `build/libflexiblas_hook_crtblas64.so` — Official FlexiBLAS 3.x hook plugins (LP64 & ILP64, zero build-time FlexiBLAS header dependency).
 - `build/libcrtblas_shim.so` — Drop-in `LD_PRELOAD` BLAS interceptor (LP64 & ILP64).
 - `build/test_crtblas` — Device lister, FP64 verifier, and multi-GPU FP64 benchmark CLI.
 - `build/test_edge_cases` — Adversarial FP64 edge-case suite (partial tiles, strides/canaries, subnormals, limit guards, accuracy modes).
 - `build/test_buffers` — GPU-resident buffer & `crtblas_dgemm_dev` / `crtblas_qgemm_dev` verification suite.
+- `build/test_zgemm` — Complex FP64 (`ZGEMM`) verifier and benchmark CLI.
 - `build/test_qgemm` — FP128 (`binary128`) edge-case verifier and GPU vs. multi-threaded CPU `__float128` benchmark CLI.
 - `build/fp128_eigen` — `FP128` symmetric eigensolver example. Not built by default: run `make build/fp128_eigen` (needs LAPACK, e.g. `liblapack-dev`, or set `LAPACK_LIBS`).
 
@@ -36,6 +37,8 @@ python3 tests/verify_all_gpus.py 4070 1080 radv
 python3 tests/verify_f128_all_gpus.py 4070 1080 radv
 ./build/test_edge_cases 4070
 ./build/test_buffers 4070
+./build/test_zgemm 4070
+./build/test_zgemm --bench 4070 5 512 1024 2048 4096
 ./build/test_qgemm --bench 4070 7 128 256 512 1024 2048 4096
 ./build/test_crtblas --bench 4070 7 128 512 1024 2048 4096
 ./build/fp128_eigen --device 4070 tunnel      # double-well example

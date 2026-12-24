@@ -30,7 +30,7 @@ Base.showerror(io::IO, e::CrtblasError) = print(io, "CrtblasError: ", e.message)
 # --- C interface (include/crtblas.h and src/eigh_capi.cpp) ---
 
 const COL_MAJOR = Cint(102)
-const NO_TRANS, TRANS = Cint(111), Cint(112)
+const NO_TRANS, TRANS, CONJ_TRANS = Cint(111), Cint(112), Cint(113)
 const ERR_FALLBACK = 1
 const ACCURACY = (fast = Cint(0), accurate = Cint(1), strict = Cint(2))
 const NONFINITE = "the input contains NaN or infinity"
@@ -43,6 +43,12 @@ struct F128
 end
 Base.cconvert(::Type{F128}, x::Float128) =
     (bits = reinterpret(UInt128, x); F128(bits % UInt64, (bits >> 64) % UInt64))
+
+struct C128
+    re::Float64
+    im::Float64
+end
+Base.cconvert(::Type{C128}, x::ComplexF64) = C128(real(x), imag(x))
 
 struct Info
     index::UInt32
@@ -100,7 +106,9 @@ macro slow_ccall(call)
     return esc(VERSION >= v"1.12" ? :(@ccall gc_safe = true $call) : :(@ccall $call))
 end
 
-for (name, T, Scalar) in ((:crtblas_dgemm, Float64, Cdouble), (:crtblas_qgemm, Float128, F128))
+for (name, T, Scalar) in ((:crtblas_dgemm, Float64, Cdouble),
+                          (:crtblas_zgemm, ComplexF64, C128),
+                          (:crtblas_qgemm, Float128, F128))
     @eval gemm(ctx, transA, transB, m, n, k, α::$T, A, lda, B, ldb, β::$T, C, ldc, timing) =
         @slow_ccall $(Expr(:$, :(symbol($(QuoteNode(name))))))(
             ctx::Ptr{Cvoid}, COL_MAJOR::Cint, transA::Cint, transB::Cint, m::Int64, n::Int64, k::Int64,
@@ -250,12 +258,12 @@ end
 # --- Element types and memory layout ---
 
 """
-The type the GPU computes with, for operands with a common element type `T`: `Float64` or `Float128`.
-Package extensions add methods to this function and to [`to`](@ref) for more element types.
+The type the GPU computes with, for operands with a common element type `T`: `Float64`, `ComplexF64`,
+or `Float128`. Package extensions add methods to this function and to [`to`](@ref) for more element types.
 """
-worktype(::Type{T}) where {T<:Union{Float64,Float128}} = T
+worktype(::Type{T}) where {T<:Union{Float64,ComplexF64,Float128}} = T
 worktype(::Type{T}) where {T} =
-    throw(ArgumentError("element type $T is not supported; convert the matrices to Float64 or Float128"))
+    throw(ArgumentError("element type $T is not supported; convert the matrices to Float64, ComplexF64, or Float128"))
 
 "Convert a matrix element or a scalar."
 to(::Type{T}, x) where {T} = convert(T, x)
@@ -273,8 +281,8 @@ is_blas(::Type{T}, X) where {T} =
 
 "Return (array, transpose flag, leading dimension) for a column-major BLAS call, copying `X` if needed."
 function operand(::Type{T}, X::AbstractMatrix) where {T}
-    # T is real, so the adjoint is the transpose.
-    P, flag = X isa Union{Transpose,Adjoint} ? (parent(X), TRANS) : (X, NO_TRANS)
+    P, flag = X isa Adjoint ? (parent(X), T <: Complex ? CONJ_TRANS : TRANS) :
+              X isa Transpose ? (parent(X), TRANS) : (X, NO_TRANS)
     is_blas(T, P) && return P, flag, stride(P, 2)
     return dense(T, X), NO_TRANS, size(X, 1)
 end
@@ -467,6 +475,7 @@ end
 function upload(device::Device, A::AbstractMatrix)
     Base.require_one_based_indexing(A)
     T = worktype(promote_type(eltype(A), Float64))
+    T <: Real || throw(ArgumentError("DeviceMatrix supports only Float64 and Float128, got $T"))
     dm = DeviceMatrix{T}(undef, device, size(A, 1), size(A, 2))
     try
         return upload!(dm, A)
@@ -589,6 +598,7 @@ function eigh(device::Device, A::AbstractMatrix)
     n = LinearAlgebra.checksquare(A)
     T = promote_type(eltype(A), Float64)
     worktype(T) # throws if T is not supported
+    T <: Real || throw(ArgumentError("eigh supports only real symmetric matrices, got element type $(eltype(A))"))
     R = T === Float64 ? Float128 : T
     issymmetric(A) || throw(any(isnan, A) ? CrtblasError(NONFINITE) : ArgumentError(
         "A is not symmetric. Use Symmetric(A) or Symmetric(A, :L) to use only its upper or lower triangle"))

@@ -39,6 +39,21 @@ using cblas_dgemm_fn = void (*)(int, int, int,
                                 const double *, Int,
                                 double, double *, Int);
 
+template <typename Int>
+using fortran_zgemm_fn = void (*)(const char *, const char *,
+                                  const Int *, const Int *, const Int *,
+                                  const crtblas_c128_t *, const crtblas_c128_t *, const Int *,
+                                  const crtblas_c128_t *, const Int *,
+                                  const crtblas_c128_t *, crtblas_c128_t *, const Int *,
+                                  size_t, size_t);
+
+template <typename Int>
+using cblas_zgemm_fn = void (*)(int, int, int,
+                                Int, Int, Int,
+                                const void *, const void *, Int,
+                                const void *, Int,
+                                const void *, void *, Int);
+
 thread_local bool tl_in_fallback = false;
 
 std::atomic<bool> any_call_intercepted{false};
@@ -231,7 +246,15 @@ static Fn resolve_cached_blas(std::atomic<void *> &cache, const char *name, cons
 
 static bool parse_trans_char(char c, crtblas_trans_t *out) {
     if (c == 'N' || c == 'n') { *out = CRTBLAS_NO_TRANS; return true; }
-    if (c == 'T' || c == 't' || c == 'C' || c == 'c') { *out = CRTBLAS_TRANS; return true; }
+    if (c == 'T' || c == 't') { *out = CRTBLAS_TRANS; return true; }
+    if (c == 'C' || c == 'c') { *out = CRTBLAS_CONJ_TRANS; return true; }
+    return false;
+}
+
+static bool parse_cblas_trans(int t, crtblas_trans_t *out) {
+    if (t == 111) { *out = CRTBLAS_NO_TRANS; return true; }
+    if (t == 112) { *out = CRTBLAS_TRANS; return true; }
+    if (t == 113) { *out = CRTBLAS_CONJ_TRANS; return true; }
     return false;
 }
 
@@ -300,6 +323,121 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     }
     pthread_mutex_unlock(&st.mu);
     return false;
+}
+
+static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_trans_t tb,
+                              int64_t M, int64_t N, int64_t K,
+                              crtblas_c128_t alpha, const crtblas_c128_t *A, int64_t lda,
+                              const crtblas_c128_t *B, int64_t ldb,
+                              crtblas_c128_t beta, crtblas_c128_t *C, int64_t ldc) {
+    if (tl_in_fallback) return false;
+    any_call_intercepted.store(true, std::memory_order_relaxed);
+    register_atfork_once();
+
+    auto &st = state();
+    if (M <= 0 || N <= 0 || K <= 0 || (alpha.re == 0.0 && alpha.im == 0.0) || K > 131071 ||
+        !std::isfinite(alpha.re) || !std::isfinite(alpha.im) ||
+        !std::isfinite(beta.re)  || !std::isfinite(beta.im)) {
+        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    pthread_mutex_lock(&st.mu);
+    st.ensure_init_locked();
+    if (!st.enabled) {
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    // 1 complex MAC = 4 real MACs (8 real FLOPs), 16 bytes/element
+    double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
+    double bytes = 16.0 * (static_cast<double>(M) * static_cast<double>(K) +
+                           static_cast<double>(K) * static_cast<double>(N) +
+                           static_cast<double>(M) * static_cast<double>(N));
+    double ai = (bytes > 0.0) ? (8.0 * ops / bytes) : 0.0;
+    if (4.0 * ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
+        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    st.ensure_ctx_locked();
+    if (!st.ctx) {
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    crtblas_timing_t timing{};
+    crtblas_status_t rc = crtblas_zgemm(
+        st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
+    if (rc == CRTBLAS_OK) {
+        st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
+        st.offloaded_gflops += (8.0 * ops * 1e-9);
+        if (st.verbose) {
+            std::fprintf(stderr,
+                         "[crtblas] zgemm(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
+                         static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
+                         timing.total_gpu_ms, timing.total_wall_ms,
+                         timing.split_ms, timing.gemm_ms, timing.reconstruct_ms);
+        }
+        pthread_mutex_unlock(&st.mu);
+        return true;
+    }
+
+    st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    if (st.verbose) {
+        std::fprintf(stderr,
+                     "[crtblas] Fallback zgemm to CPU BLAS (rc=%d, flags=0x%x, spread=%u)\n",
+                     static_cast<int>(rc), timing.flags, timing.max_spread);
+    }
+    pthread_mutex_unlock(&st.mu);
+    return false;
+}
+
+template <typename Int>
+static void fortran_zgemm(std::atomic<void *> &cache, const char *name, const void *self_addr,
+                          const char *transa, const char *transb,
+                          const Int *m, const Int *n, const Int *k,
+                          const crtblas_c128_t *alpha, const crtblas_c128_t *a, const Int *lda,
+                          const crtblas_c128_t *b, const Int *ldb,
+                          const crtblas_c128_t *beta, crtblas_c128_t *c, const Int *ldc,
+                          size_t len_a, size_t len_b) {
+    crtblas_trans_t ta{}, tb{};
+    if (transa && transb && alpha && beta && parse_trans_char(*transa, &ta) && parse_trans_char(*transb, &tb)) {
+        if (try_offload_zgemm(CRTBLAS_COL_MAJOR, ta, tb, *m, *n, *k,
+                              *alpha, a, *lda, b, *ldb, *beta, c, *ldc)) {
+            return;
+        }
+    }
+    auto real_fn = resolve_cached_blas<fortran_zgemm_fn<Int>>(cache, name, self_addr);
+    FallbackScope guard;
+    real_fn(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);
+}
+
+template <typename Int>
+static void c_zgemm(std::atomic<void *> &cache, const char *name, const void *self_addr,
+                    int Order, int TransA, int TransB,
+                    Int M, Int N, Int K,
+                    const void *alpha, const void *A, Int lda,
+                    const void *B, Int ldb,
+                    const void *beta, void *C, Int ldc) {
+    crtblas_trans_t ta{}, tb{};
+    if ((Order == 101 || Order == 102) && alpha && beta &&
+        parse_cblas_trans(TransA, &ta) && parse_cblas_trans(TransB, &tb)) {
+        crtblas_layout_t lay = (Order == 101) ? CRTBLAS_ROW_MAJOR : CRTBLAS_COL_MAJOR;
+        crtblas_c128_t al{}, be{};
+        std::memcpy(&al, alpha, sizeof(al));
+        std::memcpy(&be, beta, sizeof(be));
+        if (try_offload_zgemm(lay, ta, tb, M, N, K, al,
+                              static_cast<const crtblas_c128_t *>(A), lda,
+                              static_cast<const crtblas_c128_t *>(B), ldb,
+                              be, static_cast<crtblas_c128_t *>(C), ldc)) {
+            return;
+        }
+    }
+    auto real_fn = resolve_cached_blas<cblas_zgemm_fn<Int>>(cache, name, self_addr);
+    FallbackScope guard;
+    real_fn(Order, TransA, TransB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
 }
 
 template <typename Int>
@@ -386,6 +524,24 @@ struct UnusedNotice {
                      M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);                                \
     }
 
+#define DEFINE_FORTRAN_ZGEMM(name, Int)                                                            \
+    void name(const char *transa, const char *transb, const Int *m, const Int *n, const Int *k,    \
+              const crtblas_c128_t *alpha, const crtblas_c128_t *a, const Int *lda,                \
+              const crtblas_c128_t *b, const Int *ldb, const crtblas_c128_t *beta,                 \
+              crtblas_c128_t *c, const Int *ldc, size_t len_a, size_t len_b) {                     \
+        static std::atomic<void *> cache{nullptr};                                                 \
+        fortran_zgemm<Int>(cache, #name, reinterpret_cast<const void *>(&name), transa, transb,    \
+                           m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);            \
+    }
+
+#define DEFINE_CBLAS_ZGEMM(name, Int)                                                              \
+    void name(int Order, int TransA, int TransB, Int M, Int N, Int K, const void *alpha,           \
+              const void *A, Int lda, const void *B, Int ldb, const void *beta, void *C, Int ldc) { \
+        static std::atomic<void *> cache{nullptr};                                                 \
+        c_zgemm<Int>(cache, #name, reinterpret_cast<const void *>(&name), Order, TransA, TransB,   \
+                     M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);                                \
+    }
+
 extern "C" {
 
 // Standard BLAS, and ILP64 OpenBLAS with the 64_ suffix (older NumPy wheels).
@@ -393,11 +549,19 @@ DEFINE_FORTRAN_DGEMM(dgemm_, int)
 DEFINE_CBLAS_DGEMM(cblas_dgemm, int)
 DEFINE_FORTRAN_DGEMM(dgemm_64_, int64_t)
 DEFINE_CBLAS_DGEMM(cblas_dgemm64_, int64_t)
+DEFINE_FORTRAN_ZGEMM(zgemm_, int)
+DEFINE_CBLAS_ZGEMM(cblas_zgemm, int)
+DEFINE_FORTRAN_ZGEMM(zgemm_64_, int64_t)
+DEFINE_CBLAS_ZGEMM(cblas_zgemm64_, int64_t)
 
 // The OpenBLAS builds bundled with newer NumPy and SciPy wheels.
 DEFINE_FORTRAN_DGEMM(scipy_dgemm_, int)
 DEFINE_CBLAS_DGEMM(scipy_cblas_dgemm, int)
 DEFINE_FORTRAN_DGEMM(scipy_dgemm_64_, int64_t)
 DEFINE_CBLAS_DGEMM(scipy_cblas_dgemm64_, int64_t)
+DEFINE_FORTRAN_ZGEMM(scipy_zgemm_, int)
+DEFINE_CBLAS_ZGEMM(scipy_cblas_zgemm, int)
+DEFINE_FORTRAN_ZGEMM(scipy_zgemm_64_, int64_t)
+DEFINE_CBLAS_ZGEMM(scipy_cblas_zgemm64_, int64_t)
 
 } // extern "C"

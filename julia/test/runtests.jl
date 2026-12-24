@@ -87,7 +87,18 @@ end
     @test matmul([1 2], [3; 4;;]) == [11;;] && matmul([true true], [1//2; 1//4;;]) == [0.75;;]
     @test matmul([2^62 + 1;;], Float128[1;;])[1] == 2^62 + 1 # no detour through FP64
     @test matmul([1//3;;], Float128[1;;])[1] == Float128(1) / 3
-    for bad in (Complex{Float64}[1;;], ComplexF128[1;;], BigFloat[1;;], Float64x3[1;;], Any[1;;])
+    Az = ComplexF64.(rand(9, 7), rand(9, 7))
+    Bz = ComplexF64.(rand(7, 8), rand(7, 8))
+    @test matmul(Az, Bz) isa Matrix{ComplexF64}
+    @test error_of(matmul(Az, Bz), exact(Az, Bz)) < 1e-13
+    @test error_of(matmul(Az', Az), exact(Az', Az)) < 1e-13
+    @test error_of(matmul(transpose(Az), Az), exact(transpose(Az), Az)) < 1e-13
+    @test error_of(matmul(ComplexF32.(Az), B), exact(ComplexF32.(Az), B)) < 1e-13
+    Cz = ComplexF64.(rand(9, 8), rand(9, 8))
+    @test error_of(matmul!(copy(Cz), Az, Bz, 1.5 - 0.5im, 0.25 + 0.75im),
+                   (1.5 - 0.5im) .* exact(Az, Bz) .+ (0.25 + 0.75im) .* big.(Cz)) < 1e-13
+    @test_throws ArgumentError eigh(Complex{Float64}[1;;])
+    for bad in (ComplexF128[1;;], BigFloat[1;;], Float64x3[1;;], Any[1;;])
         @test_throws ArgumentError matmul(bad, ones(1, 1))
         @test_throws ArgumentError matmul!(zeros(1, 1), ones(1, 1), bad)
         @test_throws ArgumentError eigh(bad)
