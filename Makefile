@@ -12,7 +12,8 @@ else
     else ifneq ($(wildcard third_party/vulkan-local/usr/include/vulkan/vulkan.h),)
         VK_INC := -Ithird_party/vulkan-local/usr/include
     else
-        $(error Vulkan headers not found. Install libvulkan-dev / vulkan-headers)
+        # Expanded only when something that needs the headers is compiled, not for `make packages`.
+        VK_INC = $(error Vulkan headers not found. Install libvulkan-dev / vulkan-headers)
     endif
     VK_SO1 := $(shell ldconfig -p 2>/dev/null | awk '/libvulkan\.so\.1/{print $$NF; exit}')
     VK_LIB := $(if $(VK_SO1),$(VK_SO1),-lvulkan)
