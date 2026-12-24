@@ -1,21 +1,23 @@
-# Training a Transformer in IEEE-754 Binary128 (`FP128`): Grokking, Lyapunov Chaos, and Low-Precision Failure Modes
+# Training a Small Transformer in IEEE-754 Binary128 (`FP128`): A Reference for Low-Precision Failures
 
 An experimental study using `crtblas` GPU-resident `QGEMM` (`crtblas_qgemm_dev`) and `DGEMM` (`crtblas_dgemm_dev`) to train a 1-layer modular-arithmetic Transformer ([`examples/fp128_grokking.cpp`](../examples/fp128_grokking.cpp)) across five numerical regimes from **bit-identical initial weights and dyadic hyperparameters**.
+
+**Scope:** everything here comes from one weight initialization (seed 42) and one data split. The step at which a run groks also varies between runs of the same precision, so treat differences of less than about 100 steps as noise.
 
 ## Setup
 
 - **Task:** Full-batch modular addition $(a + b) \bmod 97$ (`B_train = 3,763` = 40%, `B_val = 5,646` = 60%).
 - **Architecture:** Nanda-style 1-layer Transformer (`V = 98`, `T = 3`, `D = 128`, `H = 4`, `D_MLP = 512`, `222,592` parameters, no LayerNorm, ReLU MLP, unembedding at the `=` position).
 - **Bit-identical initialization & hyperparameters:**
-  - All initial weights rounded onto the exact `BF16` grid (biases `0.0`), so step 0 is bit-identical across `BF16`, `FP32`, `FP64`, and `FP128`.
+  - All initial weights rounded onto the exact `BF16` grid (biases `0.0`), so the starting weights are bit-identical across `BF16`, `FP32`, `FP64`, and `FP128`.
   - Exact dyadic AdamW hyperparameters: `lr = 2^-10` (`0.0009765625`), `beta1 = 7/8`, `beta2 = 63/64`, `eps = 2^-27` (`7.45058e-9`), decoupled `wd = 1.0`.
-- **Gradient verification:** Central finite-difference check in `FP128` (`h = 10^-12`) passed across all 11 parameter tensors with `worst_rel_err = 3.00e-18`.
+- **Gradient verification:** Central finite-difference check in `FP128` (`h = 10^-12`) on a reduced model (9,120 parameters), 3 entries in each of the 11 parameter tensors, with `worst_rel_err = 3.00e-18`.
 - **Hardware:** NVIDIA GeForce RTX 4070 Ti SUPER (`CoopMat=1`), `CRTBLAS_ACCURACY_FAST`.
 
 ### Five Regimes
 
-1. **`FP128`** — Exact 34-digit oracle (`__float128` + `libquadmath` + GPU `crtblas_qgemm_dev`).
-2. **`F128-S`** — Identical `FP128` training with all 3,763 training samples randomly permuted (batch-order invariance test).
+1. **`FP128`** — Reference trajectory with 34 digits (`__float128` + `libquadmath` + GPU `crtblas_qgemm_dev`). `FAST` products can drop low input bits, so this is not an exact solution.
+2. **`F128-S`** — Identical `FP128` training with all 3,763 training samples randomly permuted (batch-order test).
 3. **`FP64`** — IEEE-754 `double` + GPU `crtblas_dgemm_dev`.
 4. **`FP32`** — IEEE-754 `float` (deterministic OpenMP `SGEMM`).
 5. **`BF16`** — Standard mixed precision (`BF16` matmul/activation inputs, `FP32` accumulation, softmax, and master weights).
@@ -32,7 +34,9 @@ Full per-100-step logs are saved in [`docs/data/fp128_grokking_results.csv`](dat
 | **`FP32`** | 408.9 s | 1500 | 1800* | `3.34e-6` | `1.10e-5` (**78×**) | **`0.876`** | **`227.3`** | **`1,874`** (33.2%) |
 | **`BF16`** | 421.2 s | 1800 | 2300 | `2.40e-6` | `1.05e-5` (**75×**) | **`0.789`** | **`205.4`** | **`2,445`** (43.3%) |
 
-*\*`FP32` reached `100.0%` at step 1800, then regressed to `99.9%` (6 errors) at step 1900 during its softmax-saturation slingshot.*
+*The `val` columns and disagreements use the steps logged every 100 steps. Peak `max|dLogit|` covers the first 64 validation samples, and includes shifts common to all classes, which softmax ignores.*
+
+*\*`FP32` then collapsed to `66.8%` at step 1850 and recovered; see finding 4. The `78×` and `75×` ratios are for step 3000, while both runs are still recovering, and depend on where the runs stop.*
 
 ### Key Checkpoints
 
@@ -54,28 +58,54 @@ Full per-100-step logs are saved in [`docs/data/fp128_grokking_results.csv`](dat
 
 ## Four Findings
 
-### 1. 30-Digit Batch-Order Invariance in `FP128`
-Shuffling the order of all 3,763 training samples (`F128-S`) produced a relative weight difference of **`8.73 × 10⁻³¹`** after 3,000 steps — matching the unshuffled oracle to over 30 decimal digits with `0 / 5,646` prediction disagreements at every step.
+### 1. Shuffling the Samples Changes `FP128` Training by Less Than `1e-30`
+Permuting all 3,763 training samples (`F128-S`) changed the final weights by **`8.73e-31`** (relative L2 norm), with no prediction differences at the 31 logged steps. `FP64` also made exactly the same predictions as `FP128` at every logged step, so for this task `FP64` is already a sufficient reference.
 
-### 2. Direct Measurement of the Grokking Phase-Transition Lyapunov Peak
-Because `F128-S` (`10⁻³⁵`) and `FP64` (`10⁻¹⁵`) both remain strictly inside the linear perturbation regime despite being **20 orders of magnitude apart**, both measure the same finite-time Lyapunov exponent $\lambda = \frac{1}{100} \ln\frac{dW_{t+100}}{dW_t}$ across training:
+This does not bound the error of the `FP128` trajectory itself. `crtblas` adds up each matrix product exactly in integers, so sample order mostly affects the sums done on the CPU, and an error common to both runs stays invisible.
 
-| Window | Phase | `F128-S` growth (`λ / step`) | `FP64` growth (`λ / step`) | `va_acc` |
-|---|---|---:|---:|---:|
-| `100 → 200` | Memorization | `×2.42` (`+0.0088`) | `×2.25` (`+0.0081`) | `7.4% → 25.0%` |
-| `500 → 600` | Plateau | `×1.20` (`+0.0018`) | `×1.17` (`+0.0016`) | `37.2% → 40.8%` |
-| `1100 → 1200` | **Grokking surge** | `×1.37` (`+0.0031`) | `×1.98` (`+0.0068`) | `83.3% → 93.3%` |
-| `1300 → 1400` | **Grokking surge** | `×1.73` (`+0.0055`) | `×1.71` (`+0.0053`) | `97.6% → 99.5%` |
-| `2500 → 2600` | Grokked basin | `×1.00` (`+0.0000`) | `×1.04` (`+0.0004`) | `100.0%` |
-| `2900 → 3000` | Grokked basin | `×1.00` (`-0.0000`) | `×1.02` (`+0.0002`) | `100.0%` |
+### 2. Comparing Two Runs Shows Where Rounding Error Enters
+The difference between two high-precision runs grows about 100× in the first 100 steps, then ever more slowly. During grokking, the growth rises a second time. An earlier version of this document read that rise as a Lyapunov exponent peak at the grokking transition. **That was wrong: it is new rounding error from the softmax gradient.**
 
-This phase-transition Lyapunov peak is completely invisible in `FP32` and `BF16` because both saturate nonlinearly (`dW > 0.3`) before grokking begins.
+The target-class gradient is `p_y - 1`. As the loss shrinks, `p_y` approaches 1 and the subtraction cancels, so its relative error grows, and Adam scales the small gradients up. Computing the same value as minus the sum of the other classes' probabilities avoids the cancellation. In separate `FP64` runs, this removes the rise:
 
-### 3. Early Failure Mode: Adam Step-1 Sign-Flip Amplification
-Although `FP32` step-0 logits match `FP128` to `4.64e-7`, `dW_FP32` jumps to **`7.88e-5`** on **step 1** (`5 × 10¹⁰×` larger than `FP64`'s `1.56e-15`) and reaches **`0.0995` (10%)** by step 100. In Adam with `eps = 2⁻²⁷ ≈ 7.45e-9`, any coordinate whose true gradient is `~10⁻⁸` and flips sign under `B = 3,763` FP32 summation rounding gets normalized by `g / (|g| + eps) ≈ ±1` into a full `±lr` opposite-sign step (`2·lr / ||W|| ≈ 4.7e-5` per flipped parameter). Those flips cascade across ReLU boundaries, knocking `FP32` and `BF16` onto distinct weight solutions (`dW ≈ 0.79–0.88`) and delaying grokking by 100–600 steps.
+| Window | `FP128` vs shuffled | `FP64` vs shuffled | `FP64` vs shuffled, accurate target gradient |
+|---|---:|---:|---:|
+| `100 → 200` | `×2.42` | `×2.09` | `×2.25` |
+| `1000 → 1100` | `×1.22` | `×1.11` | `×1.07` |
+| `1300 → 1400` | `×1.73` | `×1.22` | `×1.04` |
+| `1400 → 1500` | `×1.61` | `×1.30` | `×1.03` |
 
-### 4. Late Failure Mode: Post-Grokking Softmax Saturation Slingshot
-Under `wd = 1.0`, the true regularized equilibrium sits at `tr_loss ≈ 6.85e-8` — right below `FP32` machine epsilon (`1.19e-7`). Once `FP32` and `BF16` reach `tr_loss ~ 3e-7`, `p_y` rounds to `1.0f` in FP32 softmax (`p_y - 1.0f == 0.0f`), zeroing the data gradient while weight decay continues shrinking weights. Both `FP32` (`3.26e-7 → 1.10e-3`, **15,000× spike**) and `BF16` (`3.81e-7 → 1.41e-4`, **370× spike**) experience violent slingshots and finish **~75× worse in validation loss** than `FP128`/`FP64`, whereas `FP128`, `F128-S`, and `FP64` remain completely smooth.
+A second implementation (PyTorch, `FP64`) agrees. When only the steps from 1000 on are shuffled, the difference at step 1900 is `6.6e-13` with the standard gradient and `5.4e-16` with the accurate one, about 1,200× smaller. Without weight decay the model never groks, yet the standard gradient produces the same rise.
+
+The accurate gradient has not yet been tested in `FP128`. The scripts for these separate runs are not in this repository.
+
+### 3. The First `FP32` Error Is One ReLU Decision, but It Does Not Explain the Later Divergence
+`FP32` step-0 logits match `FP128` to `4.64e-7`, but after **step 1** the weights differ by **`7.88e-5`**. The [ReLU intervention](../experiments/precision/README.md#first-step-relu-intervention) traces nearly all of this to one preactivation: `-6.0e-9` in `FP128`, `+1.3e-8` in `FP32`. The wrong gate flips the sign of four tiny gradients. Adam normalizes each by `g / (|g| + eps)`, which turns it into a nearly full step in the wrong direction. With the `FP128` gate, there are no sign flips and the difference drops to `3.07e-7`.
+
+That event does not cause the later divergence. In separate CPU runs, correcting the gate barely changes it, and an `FP64` run whose starting weights are nudged by `1e-7` diverges just as much:
+
+| Run | `dW` at step 1 | `dW` at step 100 | `dW` at step 1000 | First step with `≥99%` val |
+|---|---:|---:|---:|---:|
+| `FP64` | — | — | — | 1360 |
+| `FP64`, weights nudged by `1e-7` | `7.88e-05` | `9.83e-02` | `3.22e-01` | 1410 |
+| `FP32` | `7.88e-05` | `9.95e-02` | `3.27e-01` | 1440 |
+| `FP32`, first gate corrected | `3.07e-07` | `9.13e-02` | `3.07e-01` | 1440 |
+| `BF16` | `1.68e-03` | `1.41e-01` | `4.05e-01` | 1740 |
+
+*These runs were logged every 10 steps. `dW` is relative to the `FP64` run.*
+
+`FP32`'s delay of 80 steps is close to the 50 steps caused by the nudge. **`BF16`'s delay of 380 steps is much larger** and is not explained here. More seeds are needed to tell whether it is systematic.
+
+### 4. After Grokking, `FP32` Softmax Saturates and Accuracy Collapses
+When `p_y` rounds to `1.0f`, the target-class gradient `p_y - 1.0f` becomes zero, but the gradients of the other classes remain. The classifier weights then drift in a direction common to all classes. At step 1810, this affects 1,429 of the 3,763 training samples.
+
+- **`FP32`:** training loss rises from `1.7e-7` at step 1810 to `1.84` at step 1850, and validation accuracy falls to **66.8%**. It is back at 100% by step 2000. The logs every 100 steps miss most of this. In a CPU run continued to step 4500, a second, smaller collapse follows near step 3500 (98.5%).
+- **`BF16`:** its softmax also runs in `FP32`. In a CPU run logged every 10 steps, training loss peaks at `3.2e-2` at step 1940, with 94.5% validation accuracy.
+- **`FP128`, `F128-S` and `FP64`** stay smooth.
+
+Switching `FP32` to the accurate target gradient at step 1400 removes the collapse and brings the final validation loss within about 7% of `FP128`. See [the late `FP32` experiment](../experiments/precision/README.md#late-fp32-training).
+
+This mechanism and its fix are already published: [Prieto et al., *Grokking at the Edge of Numerical Stability*](https://arxiv.org/abs/2501.04697), [*Grokking or Glitching?*](https://arxiv.org/abs/2605.06152) and [*A Fix for Softmax and Cross-Entropy*](https://arxiv.org/abs/2610.31642). The runs here confirm it against an `FP128` reference.
 
 ## Reproducing
 
