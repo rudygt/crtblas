@@ -2,7 +2,8 @@
 
 Tested on a Ryzen 7800X3D (16-thread) host:
 - **RTX 4070 Ti SUPER in sections 1, 2, 4b and 5:** Windows 11, NVIDIA driver 621.47, commit `130fc7e`. GPU times are GPU timestamps; each value is the median of 5 runs (3 runs in 4b and 5).
-- **Everything else** (GTX 1080, AMD iGPU, sections 3 and 4a, and the OpenBLAS timings in 4b): Ubuntu 22.04, NVIDIA driver 580.196.07, Mesa RADV 23.2.1, measured on an earlier version.
+- **GTX 1080 (150 W power limit):** Ubuntu 22.04, NVIDIA driver 580.196.07, commit `4cf0681`. GPU times are GPU timestamps (median of 7 iterations at `N ≤ 2048`, 5 at `N = 4096`, and 10 in 4b).
+- **Everything else** (AMD iGPU, sections 3 and 4a on RTX 4070, and the OpenBLAS timings in 4b): Ubuntu 22.04, NVIDIA driver 580.196.07, Mesa RADV 23.2.1, measured on an earlier version.
 
 All GPUs verified **0 raw INT32 sum mismatches** and **0 raw output bit differences** (64-bit & 128-bit) against the Python CPU CRT oracles.
 
@@ -15,8 +16,11 @@ All GPUs verified **0 raw INT32 sum mismatches** and **0 raw output bit differen
 | **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | — | **0.927 ms** | **2.32 TFLOPS** | — | 5.386 ms | — |
 | **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | — | **4.586 ms** | **3.75 TFLOPS** | — | 20.794 ms | — |
 | **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | — | **31.509 ms** | **4.36 TFLOPS** | — | 114.023 ms | — |
-| **GTX 1080** (Pascal, 90 W) | Universal DP4A | 512 | 454.90 ms (0.59 GF) | **1.412 ms** | **190 GFLOPS** | **322×** | 7.538 ms (60×) | `5.5e-32` |
-| **GTX 1080** (Pascal, 90 W) | Universal DP4A | 1024 | — | **8.401 ms** | **256 GFLOPS** | — | 34.095 ms | — |
+| **GTX 1080** (Pascal) | Universal DP4A | 256 | 52.53 ms (0.64 GF) | **0.325 ms** | **103 GFLOPS** | **162×** | 1.970 ms (27×) | `2.5e-32` |
+| **GTX 1080** (Pascal) | Universal DP4A | 512 | 397.02 ms (0.68 GF) | **1.420 ms** | **189 GFLOPS** | **280×** | 7.328 ms (54×) | `5.9e-32` |
+| **GTX 1080** (Pascal) | Universal DP4A | 1024 | — | **8.434 ms** | **255 GFLOPS** | — | 31.866 ms | — |
+| **GTX 1080** (Pascal) | Universal DP4A | 2048 | — | **61.275 ms** | **280 GFLOPS** | — | 151.084 ms | — |
+| **GTX 1080** (Pascal) | Universal DP4A | 4096 | — | **530.492 ms** | **259 GFLOPS** | — | 891.754 ms | — |
 | **AMD Radeon iGPU** (RADV, 2 CU) | Universal DP4A | 512 | 362.69 ms (0.74 GF) | **20.857 ms** | **12.9 GFLOPS** | **17.4×** | 23.125 ms (15.7×) | `5.5e-32` |
 | **AMD Radeon iGPU** (RADV, 2 CU) | Universal DP4A | 1024 | — | **118.076 ms** | **18.2 GFLOPS** | — | 126.679 ms | — |
 
@@ -33,8 +37,10 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 | **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 25.279 ms (680 GF) | **2.521 ms** | **6.81 TFLOPS** | **10.03×** | 10.298 ms |
 | **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 200.210 ms (686 GF) | **14.850 ms** | **9.26 TFLOPS** | **13.48×** | 44.307 ms |
 | **RTX 4070 Ti SUPER** (Ada) | Universal DP4A (`NO_COOPMAT=1`) | 2048 | 25.225 ms (681 GF) | **9.117 ms** | **1.88 TFLOPS** | **2.77×** | 16.810 ms |
-| **GTX 1080** (Pascal, 90 W cap) | Universal DP4A (no Tensor Cores) | 512 | 1.673 ms (160 GF) | **0.718 ms** | **374 GFLOPS** | **2.33×** | 2.972 ms |
-| **GTX 1080** (Pascal, 90 W cap) | Universal DP4A (no Tensor Cores) | 1024 | 10.238 ms (210 GF) | **3.633 ms** | **591 GFLOPS** | **2.82×** | 15.116 ms |
+| **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 512 | 1.395 ms (192 GF) | **0.619 ms** | **434 GFLOPS** | **2.25×** | 3.027 ms |
+| **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 1024 | 10.357 ms (207 GF) | **3.696 ms** | **581 GFLOPS** | **2.80×** | 13.160 ms |
+| **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 2048 | 70.479 ms (244 GF) | **27.857 ms** | **617 GFLOPS** | **2.53×** | 66.384 ms |
+| **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 4096 | 565.962 ms (243 GF) | **244.987 ms** | **561 GFLOPS** | **2.31×** | 401.084 ms |
 | **AMD Radeon iGPU** (RADV, 2 CU) | Universal DP4A (`v_dot4_i32_i8`) | 1024 | 63.741 ms (33.7 GF) | **52.942 ms** | **40.6 GFLOPS** | **1.20×** | 56.237 ms |
 
 ## 3. Zero-Code-Change NumPy (`LD_PRELOAD`) at `4096 × 4096`
@@ -61,7 +67,7 @@ Run with `CRTBLAS_DEVICE=4070 CRTBLAS_ACCURACY=fast` (Ryzen 7800X3D 16-thread Op
 
 Additional unmodified PySCF runs:
 - **Gold-standard `CCSD(T)` (`Naphthalene / cc-pVDZ`, 7.29 TFLOPs offloaded):** CCSD `83.64 s → 74.07 s` (**1.13×**), $|\Delta E_{\text{CCSD}}| = 1.0 \times 10^{-12}\text{ Ha}$, $|\Delta E_{\text{(T)}}| = 0.0\text{ Ha}$ (12 digits exact).
-- **GTX 1080 (90 W) on `Coronene / def2-TZVP` (6.33 TFLOPs offloaded):** DF-MP2 `25.88 s` vs. `19.34 s` on 16-thread Zen 4 AVX-512 (`0.75×`, $|\Delta E| = 2.84 \times 10^{-12}\text{ Ha}$).
+- **GTX 1080 on `Coronene / def2-TZVP` (6.37 TFLOPs offloaded):** DF-MP2 `24.90 s` vs. `19.48 s` on 16-thread Zen 4 AVX-512 (`0.78×`, $|\Delta E| = 7.96 \times 10^{-13}\text{ Ha}$).
 
 ### 4b. Direct GPU-vs-GPU: `crtblas` Ozaki-II vs. NVIDIA cuBLAS & Vulkan Native FP64
 
@@ -93,10 +99,11 @@ Relative Frobenius error against a double-double (~32-digit) reference product:
 
 | Molecule / Basis | Contraction Shape (`pairs`) | NVIDIA cuBLAS 12.9 FP64 | Vulkan Native FP64 | **`crtblas` Ozaki-II** | **vs. cuBLAS 12** | **vs. CPU (16T)** | Rel. Frob. Err (cuBLAS → `crtblas`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **GTX 1080** (Pascal, 90 W, `DP4A`) | | | | | | | |
-| Naphthalene / `cc-pVQZ` | `756×756×1468` (300) | 242 GF (`6.94 ms`) | 193 GF (`8.68 ms`) | **534 GF (`3.14 ms`)** | **2.21×** | **1.03×** | `5.23e-16` → **`4.61e-16`** |
-| Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | 214 GF (`19.53 ms`) | 202 GF (`20.66 ms`) | **390 GF (`10.71 ms`)** | **1.82×** | 0.79× | `1.34e-15` → **`4.82e-16`** |
-| Ovalene / `def2-TZVP` | `971×971×2652` (2,556) | 195 GF (`25.68 ms`) | 198 GF (`25.30 ms`) | **291 GF (`17.18 ms`)** | **1.50×** | 0.54× | `1.64e-15` → **`5.39e-16`** |
+| **GTX 1080** (Pascal, `DP4A`) | | | | | | | |
+| Naphthalene / `cc-pVQZ` | `756×756×1468` (300) | 250 GF (`6.70 ms`) | 201 GF (`8.34 ms`) | **605 GF (`2.77 ms`)** | **2.42×** | **1.22×** | `5.22e-16` → **`4.59e-16`** |
+| Coronene / `def2-TZVP` | `737×737×2016` (1,485) | 231 GF (`9.48 ms`) | 185 GF (`11.81 ms`) | **450 GF (`4.86 ms`)** | **1.95×** | 0.92× | `4.85e-16` → **`5.24e-16`** |
+| Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | 233 GF (`17.88 ms`) | 208 GF (`20.05 ms`) | **579 GF (`7.20 ms`)** | **2.48×** | **1.07×** | `1.34e-15` → **`4.93e-16`** |
+| Ovalene / `def2-TZVP` | `971×971×2652` (2,556) | 211 GF (`23.72 ms`) | 219 GF (`22.88 ms`) | **527 GF (`9.49 ms`)** | **2.50×** | 0.99× | `1.67e-15` → **`5.42e-16`** |
 | **AMD Radeon iGPU** (RADV, 2 CU, `DP4A`) | | | | | | | |
 | Anthracene / `cc-pVQZ` | `1023×1023×1994` (561) | — | 33.6 GF (`124.2 ms`) | **49.9 GF (`83.6 ms`)** | — | 0.10× (`1.49×` vs Vk) | `1.34e-15` → **`4.82e-16`** |
 
@@ -118,6 +125,8 @@ RTX 4070 Ti SUPER, matrices with known eigenvalues of magnitude up to 1:
 | `10^-25` to 1, log-spaced | 1024 | **0.49 s** | 0.23 s | 0.10 s | 0.16 s | `5.8e-16` → **`1.9e-34`** |
 | `10^-25` to 1, log-spaced | 2048 | **1.90 s** | 0.71 s | 0.56 s | 0.64 s | `5.1e-16` → **`9.6e-35`** |
 | `10^-25` to 1, log-spaced | 4096 | **7.47 s** | 2.79 s | 2.09 s | 2.59 s | `4.4e-16` → **`1.9e-34`** |
+
+On the **GTX 1080**, the `crtblas_qgemm` refinement portion takes **0.20 s** (`N = 1024`, random) to **1.14 s** (`N = 2048`, random; **2.96 s** for `10^-25` to 1), and **0.46 s** for the `1024×1024` double-well tunneling Hamiltonian below, reaching the same `1.9e-34` / `9.6e-35` eigenvalue errors.
 
 **Example: quantum tunnelling.** The two lowest energy levels of a particle in a double well differ by a tiny amount that FP64 cannot see. For a dense `1024×1024` Hamiltonian with $g = 0.003$ (0.37 s on the RTX 4070 Ti SUPER):
 
