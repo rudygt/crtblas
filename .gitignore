@@ -7,3 +7,7 @@ third_party/
 *.csv
 __pycache__/
 .pytest_cache/
+.venv/
+dist/
+*.egg-info/
+uv.lock

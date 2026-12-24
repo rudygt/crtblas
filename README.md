@@ -199,7 +199,23 @@ Build outputs in `build/`:
 
 ## Usage
 
-### 1. C/C++ API for IEEE-754 `FP128` (`QGEMM`)
+### 1. Python: `FP128` Matrix Products and Eigenvalues
+
+```bash
+sudo apt install build-essential glslang-tools libvulkan-dev   # needed to compile the library
+uv add "crtblas @ git+https://github.com/rudygt/crtblas"
+# or: pip install "git+https://github.com/rudygt/crtblas"
+```
+
+```python
+with crtblas.Device() as gpu:
+    c = gpu.matmul(a, b)     # FP128 or FP64 NumPy arrays
+    w, v = gpu.eigh(a)       # all eigenvalues and eigenvectors in FP128
+```
+
+From a checkout, `uv run examples/quickstart.py` builds everything and runs a first example; `uv run examples/tunnel.py` is the tunnelling example above. See the [Python API](docs/python.md) for installation, `FP128` arrays and limits. Linux x86-64, Python 3.12+.
+
+### 2. C/C++ API for IEEE-754 `FP128` (`QGEMM`)
 
 `crtblas_f128_t` is a 16-byte struct `{ uint64_t lo, hi; }` bit-identical in memory to GCC/Clang `__float128` / `_Float128` and Fortran `REAL(16)` on little-endian systems:
 
@@ -214,7 +230,7 @@ crtblas_qgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
 crtblas_destroy(ctx);
 ```
 
-### 2. FlexiBLAS Hook Plugin (`FLEXIBLAS_HOOK=CRTBLAS`)
+### 3. FlexiBLAS Hook Plugin (`FLEXIBLAS_HOOK=CRTBLAS`)
 
 Install `build/libflexiblas_hook_crtblas.so` and `build/libcrtblas.so` into your FlexiBLAS hook directory (e.g. `/usr/lib64/flexiblas/` or `$(flexiblas-config --libdir)/flexiblas/`), then enable with an environment variable or `~/.flexiblasrc`:
 
@@ -239,7 +255,7 @@ verbose = 1
 
 To run from the build tree without installing, set `FLEXIBLAS_LIBRARY_PATH=$PWD/build` (`FLEXIBLAS64_LIBRARY_PATH` for ILP64).
 
-### 3. Drop-in NumPy / SciPy / PySCF FP64 Acceleration (`LD_PRELOAD`)
+### 4. Drop-in NumPy / SciPy / PySCF FP64 Acceleration (`LD_PRELOAD`)
 
 ```bash
 LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
@@ -261,9 +277,9 @@ Environment variables:
 
 Tested with NumPy 1.19 to 2.5 and SciPy 1.5 to 1.18. NumPy computes `A @ A.T` and `A.T @ A` with `DSYRK` instead of `DGEMM`, so those products stay on the CPU. The names without a `64_` suffix are assumed to take 32-bit integers, so a BLAS that uses them with 64-bit integers (such as MKL's ILP64 interface) is not supported.
 
-### 4. Verify & Benchmark Across GPUs
+### 5. Verify & Benchmark Across GPUs
 
-`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety and eigensolver tests. It needs NumPy (and LAPACK for the eigensolver test, which is skipped without it) but no GPU: by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
+`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety, eigensolver and Python package tests. It needs NumPy but no GPU (the eigensolver test also needs LAPACK and the Python package test needs `uv` or `numpy-quaddtype`; each is skipped without it): by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
 
 ```bash
 make -j check                      # CPU Vulkan driver

@@ -9,7 +9,8 @@
 // projected onto the group, shifted, and that small problem is solved in FP64. This resolves gaps
 // far below FP64 precision.
 //
-// Needs LAPACK (dsyevd) and libquadmath. The crtblas library itself needs neither.
+// Needs libquadmath, and LAPACK (dsyevd) unless another FP64 eigensolver is passed to eigh().
+// The crtblas library itself needs neither.
 
 #ifndef CRTBLAS_EXAMPLE_FP128_EIGEN_HPP
 #define CRTBLAS_EXAMPLE_FP128_EIGEN_HPP
@@ -22,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -38,7 +40,7 @@ static_assert(sizeof(quad) == sizeof(crtblas_f128_t), "binary128 layout mismatch
 enum class Status {
     Ok,
     InvalidInput, // n out of range, or NaN/Inf in A
-    LapackError,  // dsyevd failed
+    LapackError,  // the FP64 eigensolver failed
     GemmError,    // crtblas_qgemm refused the call (usually: too large for this device)
     NotConverged
 };
@@ -65,10 +67,14 @@ inline bool eigh_fp64(int n, std::vector<double> &a, std::vector<double> &w) {
     return info == 0;
 }
 
+// Same contract as eigh_fp64: overwrite a with the eigenvectors, fill w, return false on failure.
+typedef std::function<bool(int, std::vector<double> &, std::vector<double> &)> Fp64Eigh;
+
 // A: n x n, both triangles filled. w: n eigenvalues, ascending. Z: n x n row-major, eigenvector j in
 // column j. The context must be in CRTBLAS_ACCURACY_FAST mode (the default for crtblas_create).
 inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
-                   Stats *stats = nullptr, bool verbose = false) {
+                   Stats *stats = nullptr, bool verbose = false,
+                   const Fp64Eigh &fp64_solver = eigh_fp64) {
     const int kMaxSteps = 12;
     const double kConverged = 1e-17; // the update then leaves an error of about 1e-34
     const double kResolved = 1e-6;   // largest rotation treated as a small correction
@@ -94,7 +100,7 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
     };
     auto fp64 = [&](int m, std::vector<double> &a, std::vector<double> &vals) {
         const double t = now_s();
-        bool ok = eigh_fp64(m, a, vals);
+        bool ok = fp64_solver(m, a, vals);
         st.fp64_s += now_s() - t;
         return ok;
     };
