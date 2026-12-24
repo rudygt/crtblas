@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Tests for the crtblas Python package.
+
+Results are compared with numpy_quaddtype's own CPU arithmetic, which does not use crtblas.
+Run through `make check-python`, or with pytest once the package is installed.
+"""
+
+import concurrent.futures
+import multiprocessing
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+import crtblas
+from crtblas import CrtblasError, Device, quad
+
+REPO = Path(__file__).resolve().parent.parent
+RNG = np.random.default_rng(1)
+
+
+def random_quad(rows, cols):
+    """Random entries that need all 113 bits."""
+    return (RNG.uniform(-1, 1, (rows, cols)).astype(quad) + RNG.uniform(-1, 1, (rows, cols)).astype(quad) * 2.0**-55) / 3
+
+
+def error(a, b):
+    return float(np.abs(a - b).max())
+
+
+def raises(kind, text, function, *args):
+    try:
+        function(*args)
+    except kind as e:
+        assert text in str(e), f"expected {text!r} in error message {str(e)!r}"
+    else:
+        raise AssertionError(f"expected {kind.__name__}")
+
+
+def test_matmul_fp128():
+    a, b = random_quad(67, 90), random_quad(90, 53)
+    want = a @ b
+    got = crtblas.matmul(a, b)
+    assert got.dtype == quad and got.shape == (67, 53)
+    assert error(got, want) < 1e-32
+    assert error((a.astype(np.float64) @ b.astype(np.float64)).astype(quad), want) > 1e-17  # FP64 is not enough
+
+
+def test_matmul_layouts():
+    a, b = random_quad(40, 60), random_quad(60, 50)
+    want = a @ b
+    assert error(crtblas.matmul(b.T, a.T), want.T) < 1e-32
+    assert error(crtblas.matmul(np.asfortranarray(a), b), want) < 1e-32
+    assert error(crtblas.matmul(a, np.asfortranarray(b)), want) < 1e-32
+    assert error(crtblas.matmul(a[::3, ::-1], b[::-1, 1::2]), want[::3, 1::2]) < 1e-32
+    assert error(crtblas.matmul(a[5:20], b[:, 7:9]), want[5:20, 7:9]) < 1e-32
+    assert error(crtblas.matmul(a[:1], b[:, :1]), want[:1, :1]) < 1e-32
+    assert error(crtblas.matmul(a[:, :1], b[:1]), a[:, :1] * b[:1]) < 1e-32
+
+
+def test_matmul_dtypes():
+    a, b = RNG.uniform(1, 2, (30, 40)), RNG.uniform(1, 2, (40, 20))
+    got = crtblas.matmul(a, b)
+    assert got.dtype == np.float64 and np.abs(got - a @ b).max() < 1e-12
+    mixed = crtblas.matmul(a, b.astype(quad))
+    assert mixed.dtype == quad and error(mixed, a.astype(quad) @ b.astype(quad)) < 1e-31
+    assert crtblas.matmul(a.astype(np.float32), b).dtype == np.float64
+    big = np.array([[2**62 + 1]])
+    assert int(crtblas.matmul(big, np.ones((1, 1), dtype=quad))[0, 0]) == 2**62 + 1  # no detour through FP64
+    assert crtblas.matmul([[1, 2]], [[3], [4]])[0, 0] == 11
+
+
+def test_matmul_empty():
+    assert crtblas.matmul(np.zeros((0, 3)), np.zeros((3, 2))).shape == (0, 2)
+    c = crtblas.matmul(np.zeros((2, 0), dtype=quad), np.zeros((0, 3)))
+    assert c.shape == (2, 3) and c.dtype == quad and (c == 0).all()
+
+
+def test_matmul_errors():
+    a = np.ones((3, 3))
+    raises(ValueError, "do not match", crtblas.matmul, a, np.ones((2, 3)))
+    raises(ValueError, "2-dimensional", crtblas.matmul, a, np.ones(3))
+    raises(TypeError, "complex", crtblas.matmul, a, a.astype(complex))
+    if np.finfo(np.longdouble).nmant > 52:  # on some platforms it is the same as float64
+        raises(TypeError, "unsupported dtype", crtblas.matmul, a, a.astype(np.longdouble))
+    for dtype in (np.float64, quad):
+        bad = a.astype(dtype)
+        bad[1, 1] = np.nan
+        raises(CrtblasError, "NaN", crtblas.matmul, bad, a)
+    raises(ValueError, "accuracy", Device, None, "exact")
+    raises(CrtblasError, "no-such-gpu", Device, "no-such-gpu")
+    raises(CrtblasError, "could not open device 256", Device, 256)  # not a part of the name
+
+
+def test_devices():
+    device = Device()
+    assert device.info == crtblas.list_devices()[device.info.index] == Device(device.info.index).info
+    assert device.info.usable and str(device.info.name) in repr(device)
+
+
+def test_accuracy_modes():
+    a = np.eye(40).astype(quad)
+    a[0, 0] = np.array(["1.1"], dtype=quad)[0]
+    a[0, 1] = np.array(["1.1e-40"], dtype=quad)[0]
+    crtblas.matmul(a, a)
+    raises(CrtblasError, "differ too much", Device(accuracy="accurate").matmul, a, a)
+    a[0, 1] = np.array(["1.1e-3"], dtype=quad)[0]
+    Device(accuracy="accurate").matmul(a, a)
+    strict = Device(accuracy="strict")
+    raises(CrtblasError, "differ too much", strict.matmul, a, a)
+    assert float(strict.eigh(a).eigenvalues[-1]) == 1.1  # eigh always uses "fast"
+
+
+def test_eigh():
+    n = 90
+    a = random_quad(n, n)
+    a = a + a.T
+    w, v = crtblas.eigh(a)
+    assert w.dtype == v.dtype == quad and (np.diff(w) >= 0).all()
+    top = float(np.abs(w).max())
+    assert error(a @ v, v * w) < 1e-32 * top
+    assert error(v.T @ v, np.eye(n)) < 1e-32
+    assert np.abs(w.astype(np.float64) - np.linalg.eigvalsh(a.astype(np.float64))).max() < 1e-13 * top
+
+    lower = a.copy()
+    lower[np.triu_indices(n, 1)] = 99  # only the lower triangle may be used
+    assert (crtblas.eigh(lower).eigenvalues == w).all()
+    assert (crtblas.eigh(np.asfortranarray(lower)).eigenvalues == w).all()
+    padded = np.full((2 * n, 3 * n), 99, dtype=quad)
+    padded[::2, ::3] = lower
+    assert (crtblas.eigh(padded[::2, ::3]).eigenvalues == w).all()
+
+
+def test_eigh_close_eigenvalues():
+    n = 60
+    gap = np.array(["1e-25"], dtype=quad)[0]
+    q, _ = np.linalg.qr(RNG.normal(size=(n, n)))
+    q = q.astype(quad)
+    for _ in range(3):
+        q = q @ (3 * np.eye(n).astype(quad) - q.T @ q) / 2  # orthogonal to FP128 accuracy
+    want = np.repeat(np.arange(1, n // 2 + 1), 2).astype(quad)
+    want[1::2] += gap
+    a = (q * want) @ q.T
+    w, _ = crtblas.eigh((a + a.T) / 2)
+    assert error(w, want) < 1e-31
+    assert abs(float((w[1] - w[0]) / gap) - 1) < 1e-5
+
+
+def test_eigh_special():
+    w, v = crtblas.eigh(np.array([[2.0]]))
+    assert w[0] == 2 and abs(v[0, 0]) == 1
+    assert crtblas.eigh(np.zeros((0, 0))).eigenvectors.shape == (0, 0)
+    assert (crtblas.eigh(np.zeros((4, 4))).eigenvalues == 0).all()
+    raises(ValueError, "square", crtblas.eigh, np.ones((2, 3)))
+    raises(CrtblasError, "NaN", crtblas.eigh, np.full((3, 3), np.nan))
+
+
+def test_eigh_error_in_callback():
+    original = np.linalg.eigh
+
+    def failing(_):
+        raise np.linalg.LinAlgError("injected")
+
+    np.linalg.eigh = failing
+    try:
+        raises(np.linalg.LinAlgError, "injected", crtblas.eigh, np.eye(5))
+    finally:
+        np.linalg.eigh = original
+    assert (crtblas.eigh(np.eye(5)).eigenvalues == 1).all()  # the device still works
+
+
+def test_threads():
+    jobs = [(random_quad(50, 50), random_quad(50, 50)) for _ in range(8)]
+    device = Device()
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda ab: device.matmul(*ab), jobs))
+    assert all(error(got, a @ b) < 1e-32 for got, (a, b) in zip(results, jobs))
+
+
+def _use_in_child(inherited):
+    raises(CrtblasError, "fork", inherited.matmul, np.eye(2), np.eye(2))
+    inherited.close()
+    raises(CrtblasError, "fork", Device().eigh, np.eye(2))
+
+
+def test_fork():
+    device = Device()
+    device.eigh(np.eye(2))
+    context = multiprocessing.get_context("fork")
+    with device._lock:  # as if another thread were in the middle of a call
+        child = context.Process(target=_use_in_child, args=(device,))
+        child.start()
+    child.join(timeout=20)
+    assert child.exitcode == 0
+
+
+def test_interrupt():
+    # Ctrl-C that arrives just before the FP64 callback starts: ctypes drops the exception.
+    original, crtblas._FP64_EIGH = crtblas._FP64_EIGH, lambda _: original(lambda *_: None)
+    try:
+        raises(KeyboardInterrupt, "", crtblas.eigh, np.eye(5))
+    finally:
+        crtblas._FP64_EIGH = original
+
+
+def test_close():
+    with Device() as device:
+        assert device.matmul(np.eye(2), np.eye(2))[0, 0] == 1
+    device.close()
+    raises(CrtblasError, "closed", device.matmul, np.eye(2), np.eye(2))
+    raises(CrtblasError, "closed", device.eigh, np.eye(2))
+
+
+def test_examples():
+    # Both scripts end with their own assertions.
+    subprocess.run([sys.executable, REPO / "examples/quickstart.py"], check=True, timeout=60, capture_output=True)
+    subprocess.run([sys.executable, REPO / "examples/tunnel.py", "384"], check=True, timeout=60, capture_output=True)
+
+
+def test_docs_show_the_real_quickstart():
+    assert (REPO / "examples/quickstart.py").read_text() in (REPO / "docs/python.md").read_text()
+
+
+def main():
+    print(f"Device: {Device().info.name}")
+    tests = [(name, f) for name, f in globals().items() if name.startswith("test_")]
+    for name, function in tests:
+        function()
+        print(f"PASS {name}")
+    print("ALL PYTHON PACKAGE TESTS PASS")
+
+
+if __name__ == "__main__":
+    main()

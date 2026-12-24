@@ -44,7 +44,12 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen
+CHECKS := check-edge check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen check-python
+
+# Python with numpy-quaddtype, for check-python: python3 if it has it, else a temporary uv environment.
+# Without either, `make check` skips check-python.
+QUAD_PYTHON = $(shell for p in "python3" "uv run -q --no-project --python >=3.12 --with numpy-quaddtype python"; do \
+  $$p -c 'import numpy_quaddtype' 2>/dev/null && echo "$$p" && break; done)
 
 # Only the FP128 eigensolver example needs LAPACK. Without it, `make check` skips check-eigen.
 LAPACK_LIBS ?= -llapack
@@ -97,8 +102,13 @@ build/test_shim_symbols: tests/test_shim_symbols.cpp build/libfake_blas.so
 build/fp128_eigen: examples/fp128_eigen.cpp examples/fp128_eigen.hpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ examples/fp128_eigen.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas $(LAPACK_LIBS) -lquadmath
 
+# Not part of `all`: crtblas plus the FP128 eigensolver, used by the Python package. It depends on the
+# Makefile because packages install whatever is in build/.
+build/libcrtblas_eigh.so: src/crtblas.cpp src/eigh_capi.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -fext-numeric-literals -fopenmp -shared -o $@ src/crtblas.cpp src/eigh_capi.cpp $(VK_LIB) -lquadmath -lpthread
+
 check: $(CHECKS)
-	@echo "ALL CHECKS PASS on '$(CHECK_DEVICE)'$(if $(HAVE_LAPACK),, (check-eigen SKIPPED: LAPACK not found))"
+	@echo "ALL CHECKS PASS on '$(CHECK_DEVICE)'$(if $(HAVE_LAPACK),, (check-eigen SKIPPED: LAPACK not found))$(if $(QUAD_PYTHON),, (check-python SKIPPED: numpy-quaddtype not found))"
 
 check-device: all
 	@$(CHECK_ENV) ./build/test_edge_cases "$(CHECK_DEVICE)" >/dev/null 2>build/check-device.log || \
@@ -147,6 +157,13 @@ check-eigen: check-device
 	  echo "SKIP check-eigen: LAPACK not found (install liblapack-dev or set LAPACK_LIBS)"; \
 	else \
 	  $(CHECK_ENV) ./build/fp128_eigen --device "$(CHECK_DEVICE)" check; \
+	fi
+
+check-python: check-device build/libcrtblas_eigh.so
+	@python="$(QUAD_PYTHON)"; if [ -z "$$python" ]; then \
+	  echo "SKIP check-python: needs uv, or Python 3.12+ with numpy-quaddtype"; \
+	else \
+	  $(CHECK_ENV) CRTBLAS_LIBRARY=$(CURDIR)/build/libcrtblas_eigh.so PYTHONPATH=python $$python tests/test_python.py; \
 	fi
 
 # Not part of `check`: needs a FlexiBLAS 3.x installation (LP64 and/or ILP64).

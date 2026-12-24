@@ -1,0 +1,6 @@
+include Makefile
+recursive-include include *.h
+recursive-include src *.cpp
+recursive-include shaders *.comp
+recursive-include tools *.py
+recursive-include examples *.hpp *.py

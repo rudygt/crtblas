@@ -1,0 +1,110 @@
+# Python API (experimental)
+
+`crtblas` multiplies matrices and computes symmetric eigendecompositions in FP128 (IEEE binary128,
+about 34 digits) on the GPU, using ordinary NumPy arrays. It also offers FP64 products. The package
+ships a PEP 561 `py.typed` marker. The interface may still change before 1.0.
+
+## Install into a Python environment
+
+It runs on Linux x86-64 with Python 3.12 or later and a Vulkan 1.3 GPU driver. There are no prebuilt
+packages yet, so installing compiles the library, which needs a few system packages:
+
+```sh
+sudo apt install build-essential glslang-tools libvulkan-dev
+
+uv add "crtblas @ git+https://github.com/rudygt/crtblas"
+# or: pip install "git+https://github.com/rudygt/crtblas"
+
+# From a local checkout:
+uv add --editable /path/to/crtblas
+# or: pip install /path/to/crtblas
+```
+
+## Quick start
+
+From a checkout, `uv run examples/quickstart.py` builds the library, installs it into a local
+`.venv` and runs [examples/quickstart.py](../examples/quickstart.py):
+
+```python
+import math
+
+import numpy as np
+
+import crtblas
+
+# The 16 x 16 Hilbert matrix, computed in FP128 from the start.
+n = 16
+i = np.arange(n).astype(crtblas.quad)
+a = 1 / (i[:, None] + i + 1)
+
+with crtblas.Device() as gpu:
+    print("Device:", gpu.info.name)
+    w, v = gpu.eigh(a)
+    residual = np.abs(gpu.matmul(a, v) - v * w).max()
+
+w64 = np.linalg.eigvalsh(a.astype(np.float64))
+print("smallest eigenvalue, FP128:", w[0])
+print("smallest eigenvalue, FP64: ", w64[0])
+
+# The product of the eigenvalues is the determinant, which is exactly 1 / (a known integer).
+factorials = [math.factorial(k) for k in range(2 * n)]
+inverse_det = math.prod(factorials) // math.prod(factorials[:n]) ** 4
+error = abs(np.prod(w) * np.array([str(inverse_det)], dtype=crtblas.quad)[0] - 1)
+print("determinant, relative error:", float(error))
+assert error < 1e-9 and residual < 1e-32
+```
+
+[examples/tunnel.py](../examples/tunnel.py) is a larger example: a quantum tunnelling gap of 1.5e-23
+that FP64 cannot see, checked against theory.
+
+## FP128 arrays
+
+FP128 arrays use the dtype `crtblas.quad`, which is `QuadPrecDType()` from NumPy's
+[`numpy-quaddtype`](https://pypi.org/project/numpy-quaddtype/) package. NumPy arithmetic and functions
+such as `np.sqrt` and `np.exp` work on them, on the CPU.
+
+- Write decimal constants as strings: `np.array(["0.1"], dtype=crtblas.quad)`. The Python literal
+  `0.1` is already rounded to FP64.
+- `x.astype(crtblas.quad)` converts integers and FP64 values exactly. It cannot bring back digits that
+  were already lost, so compute the matrix entries in FP128 from the start.
+
+## `Device`
+
+```python
+with crtblas.Device("4070") as gpu:
+    ...
+```
+
+`Device(spec=None, accuracy="fast")` opens one GPU. `spec` is a device index or part of its name; by
+default the `CRTBLAS_DEVICE` environment variable or the best available GPU is used.
+`crtblas.list_devices()` shows what is available. `crtblas.matmul` and `crtblas.eigh` are shortcuts that
+use one shared default device.
+
+- **`matmul(a, b)`**: product of two 2-D arrays. The result is FP128 if either input is, otherwise FP64.
+- **`eigh(a)`**: all eigenvalues (ascending) and eigenvectors of a real symmetric matrix, in FP128. Like
+  `numpy.linalg.eigh`, it uses the lower triangle and returns eigenvectors in columns. Errors are about
+  1e-34 times the largest eigenvalue, so eigenvalues much smaller than that have fewer correct digits.
+- **`close()`**: frees the GPU memory. Leaving the `with` block does this.
+
+`accuracy="fast"` is accurate relative to the largest entries of each row of `a` and column of `b`.
+`"accurate"` raises an error if those entries differ so much in size that small ones would lose many
+digits. `"strict"` raises one if any input digit would be lost.
+
+## Errors and limits
+
+`CrtblasError` means the GPU could not do the computation: NaN or infinity in the input, a matrix too
+large for the device, or inputs refused by the accuracy mode. There is no silent fallback to the CPU.
+
+- Matrix size is limited by GPU memory and by the driver's buffer limits, and the inner dimension of a
+  product by 131071. The largest size tested is 4096 x 4096, on a 16 GB card.
+- Calls from several threads are safe and run one after another.
+- crtblas cannot be used in a process forked from one that already used it. Use the "spawn" start
+  method of `multiprocessing`.
+
+## Development
+
+```sh
+make check-python     # also part of `make check`
+# or, against the installed package:
+uv run --with pytest python -m pytest tests/test_python.py
+```
