@@ -9,13 +9,13 @@ make -j
 ```
 
 Build outputs in `build/`:
-- `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (`crtblas_dgemm`, `crtblas_zgemm`, `crtblas_qgemm`, and GPU-resident `crtblas_buf_*` / `*_dev`, SPIR-V shaders embedded).
+- `build/libcrtblas.so` — Core C-API Vulkan Ozaki-II library (`crtblas_dgemm`, `crtblas_dsyrk`, `crtblas_zgemm`, `crtblas_qgemm`, and GPU-resident `crtblas_buf_*` / `*_dev`, SPIR-V shaders embedded).
 - `build/libflexiblas_hook_crtblas.so` / `build/libflexiblas_hook_crtblas64.so` — Official FlexiBLAS 3.x hook plugins (LP64 & ILP64, zero build-time FlexiBLAS header dependency).
 - `build/libcrtblas_shim.so` — Drop-in `LD_PRELOAD` BLAS interceptor (LP64 & ILP64).
 - `build/test_crtblas` — Device lister, FP64 verifier, and multi-GPU FP64 benchmark CLI.
 - `build/test_edge_cases` — Adversarial FP64 edge-case suite (partial tiles, strides/canaries, subnormals, limit guard, accuracy modes).
 - `build/test_buffers` — GPU-resident buffer & `crtblas_dgemm_dev` / `crtblas_qgemm_dev` verification suite.
-- `build/test_split` — Checks that products too large for the GPU, which run in blocks, give the same bits as in one piece. It sets `CRTBLAS_MAX_BUFFER_MB`, which lowers the buffer limit so that small products are split.
+- `build/test_split` — Checks that products too large for the GPU, which run in blocks, give the same bits as in one piece. It sets `CRTBLAS_MAX_BUFFER_MB`, which lowers the buffer limit so that small products are split. Also tests `crtblas_dsyrk`, and `crtblas_dgemm` with the same matrix as `A` and `B`.
 - `build/test_zgemm` — Complex FP64 (`ZGEMM`) verifier and benchmark CLI.
 - `build/test_qgemm` — FP128 (`binary128`) edge-case verifier and GPU vs. multi-threaded CPU `__float128` benchmark CLI.
 - `build/fp128_eigen` — `FP128` symmetric eigensolver example. Not built by default: run `make build/fp128_eigen` (needs LAPACK, e.g. `liblapack-dev`, or set `LAPACK_LIBS`).

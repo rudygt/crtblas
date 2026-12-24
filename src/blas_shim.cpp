@@ -1,7 +1,7 @@
 // Drop-in BLAS / LD_PRELOAD interceptor for crtblas.
 // Intercepts LP64 (dgemm_, cblas_dgemm) and ILP64 (dgemm_64_, cblas_dgemm64_) calls, with or
 // without the "scipy_" prefix used by the OpenBLAS builds inside NumPy and SciPy wheels.
-// Large dense DGEMMs and ZGEMMs go to Vulkan Ozaki-II; small shapes, non-finite inputs and safety-guard
+// Large dense DGEMMs, DSYRKs and ZGEMMs go to Vulkan Ozaki-II; small shapes, non-finite inputs and safety-guard
 // triggers transparently fall back to the underlying CPU BLAS.
 
 #include "crtblas.h"
@@ -39,6 +39,14 @@ using cblas_dgemm_fn = void (*)(int, int, int,
                                 double, const double *, Int,
                                 const double *, Int,
                                 double, double *, Int);
+
+template <typename Int>
+using fortran_dsyrk_fn = void (*)(const char *, const char *, const Int *, const Int *,
+                                  const double *, const double *, const Int *,
+                                  const double *, double *, const Int *, size_t, size_t);
+
+template <typename Int>
+using cblas_dsyrk_fn = void (*)(int, int, int, Int, Int, double, const double *, Int, double, double *, Int);
 
 template <typename Int>
 using fortran_zgemm_fn = void (*)(const char *, const char *,
@@ -253,10 +261,83 @@ static bool parse_trans_char(char c, crtblas_trans_t *out) {
     return false;
 }
 
+static bool parse_uplo_char(char c, crtblas_uplo_t *out) {
+    if (c == 'U' || c == 'u') { *out = CRTBLAS_UPPER; return true; }
+    if (c == 'L' || c == 'l') { *out = CRTBLAS_LOWER; return true; }
+    return false;
+}
+
 static bool parse_cblas_trans(int t, crtblas_trans_t *out) {
     if (t == 111) { *out = CRTBLAS_NO_TRANS; return true; }
     if (t == 112) { *out = CRTBLAS_TRANS; return true; }
     if (t == 113) { *out = CRTBLAS_CONJ_TRANS; return true; }
+    return false;
+}
+
+// Runs `call(ctx, timing)` on the GPU if the product is large enough, and returns whether that worked.
+// `macs` counts real multiply-adds, `bytes` the size of all matrices.
+template <typename Call>
+static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool valid, double macs, double bytes, Call call) {
+    if (tl_in_fallback) return false;
+    any_call_intercepted.store(true, std::memory_order_relaxed);
+    register_atfork_once();
+
+    auto &st = state();
+    if (M <= 0 || N <= 0 || K <= 0 || K > 131071 || !valid) {
+        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    pthread_mutex_lock(&st.mu);
+    st.ensure_init_locked();
+    if (!st.enabled) {
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    if (macs < static_cast<double>(st.min_ops) || 2.0 * macs / bytes < st.min_ai) {
+        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    st.ensure_ctx_locked();
+    if (!st.ctx) {
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    if (st.refusals.skip()) {
+        st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
+        pthread_mutex_unlock(&st.mu);
+        return false;
+    }
+
+    crtblas_timing_t timing{};
+    const crtblas_status_t rc = call(st.ctx, &timing);
+    if (rc == CRTBLAS_OK) {
+        st.refusals.accepted();
+        st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
+        st.offloaded_gflops += 2.0 * macs * 1e-9;
+        if (st.verbose) {
+            std::fprintf(stderr,
+                         "[crtblas] %s(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
+                         name, static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
+                         timing.total_gpu_ms, timing.total_wall_ms,
+                         timing.split_ms, timing.gemm_ms, timing.reconstruct_ms);
+        }
+        pthread_mutex_unlock(&st.mu);
+        return true;
+    }
+
+    st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    if (st.verbose) {
+        std::fprintf(stderr,
+                     "[crtblas] Fallback to CPU BLAS (%s, rc=%d, flags=0x%x, spread=%u)\n",
+                     name, static_cast<int>(rc), timing.flags, timing.max_spread);
+    }
+    st.refusals.refused(rc, timing.flags, st.accuracy, "crtblas");
+    pthread_mutex_unlock(&st.mu);
     return false;
 }
 
@@ -265,74 +346,22 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
                         double alpha, const double *A, int64_t lda,
                         const double *B, int64_t ldb,
                         double beta, double *C, int64_t ldc) {
-    if (tl_in_fallback) return false;
-    any_call_intercepted.store(true, std::memory_order_relaxed);
-    register_atfork_once();
+    const double m = static_cast<double>(M), n = static_cast<double>(N), k = static_cast<double>(K);
+    return offload("dgemm", M, N, K, alpha != 0.0 && std::isfinite(alpha) && std::isfinite(beta),
+                   m * n * k, 8.0 * (m * k + k * n + m * n), [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
+                       return crtblas_dgemm(ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, t);
+                   });
+}
 
-    auto &st = state();
-    if (M <= 0 || N <= 0 || K <= 0 || alpha == 0.0 || K > 131071 ||
-        !std::isfinite(alpha) || !std::isfinite(beta)) {
-        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-
-    pthread_mutex_lock(&st.mu);
-    st.ensure_init_locked();
-    if (!st.enabled) {
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    double bytes = 8.0 * (static_cast<double>(M) * static_cast<double>(K) +
-                          static_cast<double>(K) * static_cast<double>(N) +
-                          static_cast<double>(M) * static_cast<double>(N));
-    double ai = (bytes > 0.0) ? (2.0 * ops / bytes) : 0.0;
-    if (ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
-        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    st.ensure_ctx_locked();
-    if (!st.ctx) {
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    if (st.refusals.skip()) {
-        st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    crtblas_timing_t timing{};
-    crtblas_status_t rc = crtblas_dgemm(
-        st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
-    if (rc == CRTBLAS_OK) {
-        st.refusals.accepted();
-        st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
-        st.offloaded_gflops += (2.0 * ops * 1e-9);
-        if (st.verbose) {
-            std::fprintf(stderr,
-                         "[crtblas] dgemm(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
-                         static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
-                         timing.total_gpu_ms, timing.total_wall_ms,
-                         timing.split_ms, timing.gemm_ms, timing.reconstruct_ms);
-        }
-        pthread_mutex_unlock(&st.mu);
-        return true;
-    }
-
-    st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
-    if (st.verbose) {
-        std::fprintf(stderr,
-                     "[crtblas] Fallback to CPU BLAS (rc=%d, flags=0x%x, spread=%u)\n",
-                     static_cast<int>(rc), timing.flags, timing.max_spread);
-    }
-    st.refusals.refused(rc, timing.flags, st.accuracy, "crtblas");
-    pthread_mutex_unlock(&st.mu);
-    return false;
+// The CPU computes only one triangle, which takes half as many multiply-adds as DGEMM.
+static bool try_offload_dsyrk(crtblas_layout_t layout, crtblas_uplo_t uplo, crtblas_trans_t trans,
+                              int64_t N, int64_t K, double alpha, const double *A, int64_t lda,
+                              double beta, double *C, int64_t ldc) {
+    const double n = static_cast<double>(N), k = static_cast<double>(K);
+    return offload("dsyrk", N, N, K, alpha != 0.0 && std::isfinite(alpha) && std::isfinite(beta),
+                   0.5 * n * n * k, 8.0 * (n * k + n * n), [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
+                       return crtblas_dsyrk(ctx, layout, uplo, trans, N, K, alpha, A, lda, beta, C, ldc, t);
+                   });
 }
 
 static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_trans_t tb,
@@ -340,76 +369,13 @@ static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtbl
                               crtblas_c128_t alpha, const crtblas_c128_t *A, int64_t lda,
                               const crtblas_c128_t *B, int64_t ldb,
                               crtblas_c128_t beta, crtblas_c128_t *C, int64_t ldc) {
-    if (tl_in_fallback) return false;
-    any_call_intercepted.store(true, std::memory_order_relaxed);
-    register_atfork_once();
-
-    auto &st = state();
-    if (M <= 0 || N <= 0 || K <= 0 || (alpha.re == 0.0 && alpha.im == 0.0) || K > 131071 ||
-        !std::isfinite(alpha.re) || !std::isfinite(alpha.im) ||
-        !std::isfinite(beta.re)  || !std::isfinite(beta.im)) {
-        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-
-    pthread_mutex_lock(&st.mu);
-    st.ensure_init_locked();
-    if (!st.enabled) {
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    // 1 complex MAC = 4 real MACs (8 real FLOPs), 16 bytes/element
-    double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    double bytes = 16.0 * (static_cast<double>(M) * static_cast<double>(K) +
-                           static_cast<double>(K) * static_cast<double>(N) +
-                           static_cast<double>(M) * static_cast<double>(N));
-    double ai = (bytes > 0.0) ? (8.0 * ops / bytes) : 0.0;
-    if (4.0 * ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
-        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    st.ensure_ctx_locked();
-    if (!st.ctx) {
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    if (st.refusals.skip()) {
-        st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    crtblas_timing_t timing{};
-    crtblas_status_t rc = crtblas_zgemm(
-        st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
-    if (rc == CRTBLAS_OK) {
-        st.refusals.accepted();
-        st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
-        st.offloaded_gflops += (8.0 * ops * 1e-9);
-        if (st.verbose) {
-            std::fprintf(stderr,
-                         "[crtblas] zgemm(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
-                         static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
-                         timing.total_gpu_ms, timing.total_wall_ms,
-                         timing.split_ms, timing.gemm_ms, timing.reconstruct_ms);
-        }
-        pthread_mutex_unlock(&st.mu);
-        return true;
-    }
-
-    st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
-    if (st.verbose) {
-        std::fprintf(stderr,
-                     "[crtblas] Fallback zgemm to CPU BLAS (rc=%d, flags=0x%x, spread=%u)\n",
-                     static_cast<int>(rc), timing.flags, timing.max_spread);
-    }
-    st.refusals.refused(rc, timing.flags, st.accuracy, "crtblas");
-    pthread_mutex_unlock(&st.mu);
-    return false;
+    const double m = static_cast<double>(M), n = static_cast<double>(N), k = static_cast<double>(K);
+    const bool valid = (alpha.re != 0.0 || alpha.im != 0.0) && std::isfinite(alpha.re) && std::isfinite(alpha.im) &&
+                       std::isfinite(beta.re) && std::isfinite(beta.im);
+    return offload("zgemm", M, N, K, valid,
+                   4.0 * m * n * k, 16.0 * (m * k + k * n + m * n), [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
+                       return crtblas_zgemm(ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, t);
+                   });
 }
 
 template <typename Int>
@@ -500,6 +466,37 @@ static void c_dgemm(std::atomic<void *> &cache, const char *name, const void *se
     real_fn(Order, TransA, TransB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
 }
 
+template <typename Int>
+static void fortran_dsyrk(std::atomic<void *> &cache, const char *name, const void *self_addr,
+                          const char *uplo, const char *trans, const Int *n, const Int *k,
+                          const double *alpha, const double *a, const Int *lda,
+                          const double *beta, double *c, const Int *ldc, size_t len_u, size_t len_t) {
+    crtblas_uplo_t ul{};
+    crtblas_trans_t tr{};
+    if (uplo && trans && parse_uplo_char(*uplo, &ul) && parse_trans_char(*trans, &tr)) {
+        if (try_offload_dsyrk(CRTBLAS_COL_MAJOR, ul, tr, *n, *k, *alpha, a, *lda, *beta, c, *ldc)) return;
+    }
+    auto real_fn = resolve_cached_blas<fortran_dsyrk_fn<Int>>(cache, name, self_addr);
+    FallbackScope guard;
+    real_fn(uplo, trans, n, k, alpha, a, lda, beta, c, ldc, len_u, len_t);
+}
+
+template <typename Int>
+static void c_dsyrk(std::atomic<void *> &cache, const char *name, const void *self_addr,
+                    int Order, int Uplo, int Trans, Int N, Int K, double alpha, const double *A, Int lda,
+                    double beta, double *C, Int ldc) {
+    crtblas_trans_t tr{};
+    if ((Order == 101 || Order == 102) && (Uplo == 121 || Uplo == 122) && parse_cblas_trans(Trans, &tr)) {
+        if (try_offload_dsyrk(static_cast<crtblas_layout_t>(Order), static_cast<crtblas_uplo_t>(Uplo), tr,
+                              N, K, alpha, A, lda, beta, C, ldc)) {
+            return;
+        }
+    }
+    auto real_fn = resolve_cached_blas<cblas_dsyrk_fn<Int>>(cache, name, self_addr);
+    FallbackScope guard;
+    real_fn(Order, Uplo, Trans, N, K, alpha, A, lda, beta, C, ldc);
+}
+
 // Without this notice, a program whose BLAS uses other names would run entirely on the CPU with no
 // sign that the shim did nothing. Programs that load no BLAS, such as subprocesses, stay silent.
 struct UnusedNotice {
@@ -514,7 +511,7 @@ struct UnusedNotice {
             const char *file = std::strrchr(path.c_str(), '/');
             file = file ? file + 1 : path.c_str();
             if (std::strstr(file, "blas") || std::strstr(file, "mkl")) {
-                std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM or ZGEMM call was intercepted\n",
+                std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM, DSYRK or ZGEMM call was intercepted\n",
                              program_invocation_short_name, file);
                 return;
             }
@@ -542,6 +539,23 @@ struct UnusedNotice {
                      M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);                                \
     }
 
+#define DEFINE_FORTRAN_DSYRK(name, Int)                                                            \
+    void name(const char *uplo, const char *trans, const Int *n, const Int *k, const double *alpha, \
+              const double *a, const Int *lda, const double *beta, double *c, const Int *ldc,      \
+              size_t len_u, size_t len_t) {                                                        \
+        static std::atomic<void *> cache{nullptr};                                                 \
+        fortran_dsyrk<Int>(cache, #name, reinterpret_cast<const void *>(&name), uplo, trans,       \
+                           n, k, alpha, a, lda, beta, c, ldc, len_u, len_t);                       \
+    }
+
+#define DEFINE_CBLAS_DSYRK(name, Int)                                                              \
+    void name(int Order, int Uplo, int Trans, Int N, Int K, double alpha, const double *A,         \
+              Int lda, double beta, double *C, Int ldc) {                                          \
+        static std::atomic<void *> cache{nullptr};                                                 \
+        c_dsyrk<Int>(cache, #name, reinterpret_cast<const void *>(&name), Order, Uplo, Trans,      \
+                     N, K, alpha, A, lda, beta, C, ldc);                                           \
+    }
+
 #define DEFINE_FORTRAN_ZGEMM(name, Int)                                                            \
     void name(const char *transa, const char *transb, const Int *m, const Int *n, const Int *k,    \
               const crtblas_c128_t *alpha, const crtblas_c128_t *a, const Int *lda,                \
@@ -567,6 +581,10 @@ DEFINE_FORTRAN_DGEMM(dgemm_, int)
 DEFINE_CBLAS_DGEMM(cblas_dgemm, int)
 DEFINE_FORTRAN_DGEMM(dgemm_64_, int64_t)
 DEFINE_CBLAS_DGEMM(cblas_dgemm64_, int64_t)
+DEFINE_FORTRAN_DSYRK(dsyrk_, int)
+DEFINE_CBLAS_DSYRK(cblas_dsyrk, int)
+DEFINE_FORTRAN_DSYRK(dsyrk_64_, int64_t)
+DEFINE_CBLAS_DSYRK(cblas_dsyrk64_, int64_t)
 DEFINE_FORTRAN_ZGEMM(zgemm_, int)
 DEFINE_CBLAS_ZGEMM(cblas_zgemm, int)
 DEFINE_FORTRAN_ZGEMM(zgemm_64_, int64_t)
@@ -577,6 +595,10 @@ DEFINE_FORTRAN_DGEMM(scipy_dgemm_, int)
 DEFINE_CBLAS_DGEMM(scipy_cblas_dgemm, int)
 DEFINE_FORTRAN_DGEMM(scipy_dgemm_64_, int64_t)
 DEFINE_CBLAS_DGEMM(scipy_cblas_dgemm64_, int64_t)
+DEFINE_FORTRAN_DSYRK(scipy_dsyrk_, int)
+DEFINE_CBLAS_DSYRK(scipy_cblas_dsyrk, int)
+DEFINE_FORTRAN_DSYRK(scipy_dsyrk_64_, int64_t)
+DEFINE_CBLAS_DSYRK(scipy_cblas_dsyrk64_, int64_t)
 DEFINE_FORTRAN_ZGEMM(scipy_zgemm_, int)
 DEFINE_CBLAS_ZGEMM(scipy_cblas_zgemm, int)
 DEFINE_FORTRAN_ZGEMM(scipy_zgemm_64_, int64_t)

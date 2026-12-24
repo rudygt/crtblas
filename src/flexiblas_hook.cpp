@@ -61,7 +61,7 @@ typedef struct _flexiblas_option_t {
 flexiblas_option_t flexiblas_options[] = {
     {"device",     "Vulkan device index or name substring (default: auto)",          FLEXIBLAS_OPTIONS_STRING, ""},
     {"accuracy",   "Accuracy mode: fast, accurate, or strict (default: accurate)",   FLEXIBLAS_OPTIONS_STRING, "accurate"},
-    {"min_ops",    "Minimum M*N*K (ZGEMM: 4*M*N*K) to offload (default: 134217728)", FLEXIBLAS_OPTIONS_INT,    "134217728"},
+    {"min_ops",    "Minimum number of real multiply-adds to offload (default: 134217728)", FLEXIBLAS_OPTIONS_INT,    "134217728"},
     {"min_ai",     "Minimum arithmetic intensity FLOPs/byte (default: 32)",          FLEXIBLAS_OPTIONS_INT,    "32"},
     {"max_spread", "Optional explicit max row/col exponent spread (-1 = adaptive)",  FLEXIBLAS_OPTIONS_INT,    "-1"},
     {"verbose",    "Print offload timings and exit summary (0 or 1)",                FLEXIBLAS_OPTIONS_INT,    "0"},
@@ -71,7 +71,7 @@ flexiblas_option_t flexiblas_options[] = {
 flexiblas_hook_register_t flexiblas_register = {
     HOOK_NAME_STR,
     HOOK_CFG_STR,
-    "Vulkan 1.3 Ozaki Scheme II FP64 DGEMM and ZGEMM offload hook (CRTBLAS)",
+    "Vulkan 1.3 Ozaki Scheme II FP64 DGEMM, DSYRK and ZGEMM offload hook (CRTBLAS)",
     "Rudy Alvarez"
 };
 
@@ -82,6 +82,9 @@ namespace {
 using chain_dgemm_fn = void (*)(void *, void *, void *, void *, void *,
                                 void *, void *, void *, void *, void *,
                                 void *, void *, void *, size_t, size_t);
+
+using chain_dsyrk_fn = void (*)(void *, void *, void *, void *, void *, void *,
+                                void *, void *, void *, void *, size_t, size_t);
 
 using fb_mgmt_fn = void *(*)(void);
 using fb_opt_int_fn = int (*)(void *, const char *, const char *, int *);
@@ -242,17 +245,21 @@ static bool parse_trans_char(char c, crtblas_trans_t *out) {
     return false;
 }
 
-static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_trans_t tb,
-                        int64_t M, int64_t N, int64_t K,
-                        double alpha, const double *A, int64_t lda,
-                        const double *B, int64_t ldb,
-                        double beta, double *C, int64_t ldc) {
+static bool parse_uplo_char(char c, crtblas_uplo_t *out) {
+    if (c == 'U' || c == 'u') { *out = CRTBLAS_UPPER; return true; }
+    if (c == 'L' || c == 'l') { *out = CRTBLAS_LOWER; return true; }
+    return false;
+}
+
+// Runs `call(ctx, timing)` on the GPU if the product is large enough, and returns whether that worked.
+// `macs` counts real multiply-adds, `bytes` the size of all matrices.
+template <typename Call>
+static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool valid, double macs, double bytes, Call call) {
     if (tl_in_chain) return false;
     register_atfork_once();
 
     auto &st = state();
-    if (M <= 0 || N <= 0 || K <= 0 || alpha == 0.0 || K > 131071 ||
-        !std::isfinite(alpha) || !std::isfinite(beta)) {
+    if (M <= 0 || N <= 0 || K <= 0 || K > 131071 || !valid) {
         st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -264,12 +271,7 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
         return false;
     }
 
-    double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    double bytes = 8.0 * (static_cast<double>(M) * static_cast<double>(K) +
-                          static_cast<double>(K) * static_cast<double>(N) +
-                          static_cast<double>(M) * static_cast<double>(N));
-    double ai = (bytes > 0.0) ? (2.0 * ops / bytes) : 0.0;
-    if (ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
+    if (macs < static_cast<double>(st.min_ops) || 2.0 * macs / bytes < st.min_ai) {
         st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&st.mu);
         return false;
@@ -282,16 +284,15 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     }
 
     crtblas_timing_t timing{};
-    crtblas_status_t rc = crtblas_dgemm(
-        st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
+    const crtblas_status_t rc = call(st.ctx, &timing);
     if (rc == CRTBLAS_OK) {
         st.refusals.accepted();
         st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
-        st.offloaded_gflops += (2.0 * ops * 1e-9);
+        st.offloaded_gflops += 2.0 * macs * 1e-9;
         if (st.verbose) {
             std::fprintf(stderr,
-                         "[flexiblas-crtblas] dgemm(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
-                         static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
+                         "[flexiblas-crtblas] %s(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
+                         name, static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
                          timing.total_gpu_ms, timing.total_wall_ms,
                          timing.split_ms, timing.gemm_ms, timing.reconstruct_ms);
         }
@@ -302,12 +303,35 @@ static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_tra
     st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
     if (st.verbose) {
         std::fprintf(stderr,
-                     "[flexiblas-crtblas] Chain fallback to FlexiBLAS backend (rc=%d, flags=0x%x, spread=%u)\n",
-                     static_cast<int>(rc), timing.flags, timing.max_spread);
+                     "[flexiblas-crtblas] Chain fallback to FlexiBLAS backend (%s, rc=%d, flags=0x%x, spread=%u)\n",
+                     name, static_cast<int>(rc), timing.flags, timing.max_spread);
     }
     st.refusals.refused(rc, timing.flags, st.accuracy, "flexiblas-crtblas");
     pthread_mutex_unlock(&st.mu);
     return false;
+}
+
+static bool try_offload(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_trans_t tb,
+                        int64_t M, int64_t N, int64_t K,
+                        double alpha, const double *A, int64_t lda,
+                        const double *B, int64_t ldb,
+                        double beta, double *C, int64_t ldc) {
+    const double m = static_cast<double>(M), n = static_cast<double>(N), k = static_cast<double>(K);
+    return offload("dgemm", M, N, K, alpha != 0.0 && std::isfinite(alpha) && std::isfinite(beta),
+                   m * n * k, 8.0 * (m * k + k * n + m * n), [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
+                       return crtblas_dgemm(ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, t);
+                   });
+}
+
+// The CPU computes only one triangle, which takes half as many multiply-adds as DGEMM.
+static bool try_offload_dsyrk(crtblas_layout_t layout, crtblas_uplo_t uplo, crtblas_trans_t trans,
+                              int64_t N, int64_t K, double alpha, const double *A, int64_t lda,
+                              double beta, double *C, int64_t ldc) {
+    const double n = static_cast<double>(N), k = static_cast<double>(K);
+    return offload("dsyrk", N, N, K, alpha != 0.0 && std::isfinite(alpha) && std::isfinite(beta),
+                   0.5 * n * n * k, 8.0 * (n * k + n * n), [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
+                       return crtblas_dsyrk(ctx, layout, uplo, trans, N, K, alpha, A, lda, beta, C, ldc, t);
+                   });
 }
 
 static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtblas_trans_t tb,
@@ -315,68 +339,13 @@ static bool try_offload_zgemm(crtblas_layout_t layout, crtblas_trans_t ta, crtbl
                               crtblas_c128_t alpha, const crtblas_c128_t *A, int64_t lda,
                               const crtblas_c128_t *B, int64_t ldb,
                               crtblas_c128_t beta, crtblas_c128_t *C, int64_t ldc) {
-    if (tl_in_chain) return false;
-    register_atfork_once();
-
-    auto &st = state();
-    if (M <= 0 || N <= 0 || K <= 0 || (alpha.re == 0.0 && alpha.im == 0.0) || K > 131071 ||
-        !std::isfinite(alpha.re) || !std::isfinite(alpha.im) ||
-        !std::isfinite(beta.re)  || !std::isfinite(beta.im)) {
-        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-
-    pthread_mutex_lock(&st.mu);
-    st.ensure_init_locked();
-    if (!st.enabled || !st.ctx) {
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    double ops = static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    double bytes = 16.0 * (static_cast<double>(M) * static_cast<double>(K) +
-                           static_cast<double>(K) * static_cast<double>(N) +
-                           static_cast<double>(M) * static_cast<double>(N));
-    double ai = (bytes > 0.0) ? (8.0 * ops / bytes) : 0.0;
-    if (4.0 * ops < static_cast<double>(st.min_ops) || ai < st.min_ai) {
-        st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    if (st.refusals.skip()) {
-        st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
-        pthread_mutex_unlock(&st.mu);
-        return false;
-    }
-
-    crtblas_timing_t timing{};
-    crtblas_status_t rc = crtblas_zgemm(
-        st.ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, &timing);
-    if (rc == CRTBLAS_OK) {
-        st.refusals.accepted();
-        st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
-        st.offloaded_gflops += (8.0 * ops * 1e-9);
-        if (st.verbose) {
-            std::fprintf(stderr,
-                         "[flexiblas-crtblas] zgemm(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
-                         static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
-                         timing.total_gpu_ms, timing.total_wall_ms,
-                         timing.split_ms, timing.gemm_ms, timing.reconstruct_ms);
-        }
-        pthread_mutex_unlock(&st.mu);
-        return true;
-    }
-
-    st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
-    if (st.verbose) {
-        std::fprintf(stderr,
-                     "[flexiblas-crtblas] Chain fallback zgemm to FlexiBLAS backend (rc=%d, flags=0x%x, spread=%u)\n",
-                     static_cast<int>(rc), timing.flags, timing.max_spread);
-    }
-    st.refusals.refused(rc, timing.flags, st.accuracy, "flexiblas-crtblas");
-    pthread_mutex_unlock(&st.mu);
-    return false;
+    const double m = static_cast<double>(M), n = static_cast<double>(N), k = static_cast<double>(K);
+    const bool valid = (alpha.re != 0.0 || alpha.im != 0.0) && std::isfinite(alpha.re) && std::isfinite(alpha.im) &&
+                       std::isfinite(beta.re) && std::isfinite(beta.im);
+    return offload("zgemm", M, N, K, valid,
+                   4.0 * m * n * k, 16.0 * (m * k + k * n + m * n), [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
+                       return crtblas_zgemm(ctx, layout, ta, tb, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, t);
+                   });
 }
 
 template <typename Fn>
@@ -442,6 +411,21 @@ void hook_dgemm(char *transa, char *transb,
     auto chain_fn = resolve_chain<chain_dgemm_fn>(cache, "flexiblas_chain_dgemm_", "flexiblas_chain_dgemm");
     ChainGuard guard;
     chain_fn(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, len_a, len_b);
+}
+
+void hook_dsyrk(char *uplo, char *trans, fb_int *n, fb_int *k,
+                double *alpha, double *a, fb_int *lda,
+                double *beta, double *c, fb_int *ldc,
+                size_t len_u, size_t len_t) {
+    crtblas_uplo_t ul{};
+    crtblas_trans_t tr{};
+    if (uplo && trans && parse_uplo_char(*uplo, &ul) && parse_trans_char(*trans, &tr)) {
+        if (try_offload_dsyrk(CRTBLAS_COL_MAJOR, ul, tr, *n, *k, *alpha, a, *lda, *beta, c, *ldc)) return;
+    }
+    static std::atomic<void *> cache{nullptr};
+    auto chain_fn = resolve_chain<chain_dsyrk_fn>(cache, "flexiblas_chain_dsyrk_", "flexiblas_chain_dsyrk");
+    ChainGuard guard;
+    chain_fn(uplo, trans, n, k, alpha, a, lda, beta, c, ldc, len_u, len_t);
 }
 
 void hook_zgemm(char *transa, char *transb,

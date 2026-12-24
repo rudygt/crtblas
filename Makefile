@@ -173,7 +173,7 @@ check-shim-symbols: check-device build/test_shim_symbols
 	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 ./build/test_shim_symbols --hook build/libflexiblas_hook_crtblas.so
 	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 ./build/test_shim_symbols --hook64 build/libflexiblas_hook_crtblas64.so
 	@notice() { CRTBLAS_VERBOSE=1 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so "$$@" 2>&1; }; \
-	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM or ZGEMM call was intercepted" && \
+	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM, DSYRK or ZGEMM call was intercepted" && \
 	test -z "$$(notice /bin/true)" || { echo "FAIL: wrong notice about unused shim"; exit 1; }
 	$(CHECK_ENV) python3 tests/check_refused.py
 
@@ -187,6 +187,7 @@ endef
 
 check-shim: check-device
 	$(call run_shim,tests/test_numpy_shim.py,)
+	@grep -q "dsyrk(" build/$@.log || { echo "FAIL $@: no DSYRK was offloaded"; exit 1; }
 
 check-fork: check-device
 	$(call run_shim,tests/test_fork_shim.py,CRTBLAS_ACCURACY=fast)

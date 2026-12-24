@@ -95,6 +95,7 @@ def test_matmul_errors():
     with Device() as gpu:
         for dtype in (np.float64, quad):
             raises(TypeError, "not complex", gpu.empty((3, 3), dtype).upload, a * 1j)
+        raises(TypeError, "would round it", gpu.empty((3, 3)).upload, a.astype(quad))
     if np.finfo(np.longdouble).nmant > 52:  # on some platforms it is the same as float64
         raises(TypeError, "unsupported dtype", crtblas.matmul, a, a.astype(np.longdouble))
     for dtype in (np.float64, quad):

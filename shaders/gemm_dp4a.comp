@@ -27,6 +27,7 @@ layout(push_constant) uniform PC {
     uint N_pad;
     uint K_words; // multiple of 8 (BK = 32 INT8 elements)
     uint sum_stride; // INT32 row stride of C: N rounded up to a multiple of 4
+    uint symmetric;  // 1 = A and B are the same, so skip the tiles above the diagonal
 } pc;
 
 // 64x64 output tile, BK=32 (8 uint words), +1 padding avoids shared-memory bank conflicts.
@@ -34,6 +35,8 @@ shared int As[8][65];
 shared int Bs[8][65];
 
 void main() {
+    if (pc.symmetric != 0u && gl_WorkGroupID.x > gl_WorkGroupID.y) return;
+
     uint tx = gl_LocalInvocationID.x;
     uint ty = gl_LocalInvocationID.y;
     uint tid = ty * 16u + tx; // 0..255

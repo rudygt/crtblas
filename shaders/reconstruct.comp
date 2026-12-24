@@ -33,6 +33,7 @@ layout(push_constant) uniform PC {
     double alpha;
     double beta;
     uint   check;     // 1 = compare the error bound of each element with sum |a||b|
+    uint   symmetric; // 1 = the sums are symmetric, and only those up to the diagonal are there
 } pc;
 
 const int MODULI[16] = int[16](
@@ -174,7 +175,7 @@ void main() {
     if (row >= pc.M || col >= pc.N) return;
 
     uint stride_ch = pc.M * pc.sum_stride;
-    uint idx = row * pc.sum_stride + col;
+    uint idx = (pc.symmetric != 0u && col > row) ? col * pc.sum_stride + row : row * pc.sum_stride + col;
 
     int a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0;
     double q_over_m = 0.0lf;

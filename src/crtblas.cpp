@@ -14,6 +14,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -41,6 +42,7 @@ struct GemmDp4aPC {
     uint32_t N_pad;
     uint32_t K_words;
     uint32_t sum_stride;
+    uint32_t symmetric;
 };
 
 struct ReconstructPC {
@@ -53,8 +55,11 @@ struct ReconstructPC {
     double   alpha;
     double   beta;
     uint32_t check;
-    uint32_t _pad;
+    uint32_t symmetric;
 };
+
+// The part of C that a product writes, seen as `outer` rows of `inner` elements in memory
+enum class Triangle { None, InnerUpToOuter, InnerFromOuter };
 
 struct ReconstructF128PC {
     uint32_t M;
@@ -330,9 +335,12 @@ struct crtblas_ctx {
     bool splitting = false;
     uint32_t split_channels = 0;       // FP64 channels of every block, or 0
     bool reuse_a = false, reuse_b = false; // the residues of A or B are still there from the previous block
+    bool keep_a = false;               // the blocks are ordered so that A is reused
     uint32_t split_flags = 0;          // flags of the previous blocks
     bool out_of_memory = false;        // the last call failed because it could not allocate its buffers
     uint64_t device_heap_bytes = 0;    // largest device-local memory heap
+
+    Triangle triangle = Triangle::None; // set by crtblas_dsyrk
 
     // Reusable buffers
     VkBuf d_A, d_B, d_C;
@@ -584,11 +592,13 @@ struct crtblas_ctx {
 
     // Whether a host product fits in the GPU's buffer limits and, leaving some room, in its memory.
     // `io_factor` is the size of all input and output buffers relative to one A, B and C of `elem_bytes`.
-    bool fits(int64_t M, int64_t N, int64_t K, uint32_t num_ch, uint64_t elem_bytes, double io_factor = 1.0) const {
+    // A `symmetric` product needs no buffers for B.
+    bool fits(int64_t M, int64_t N, int64_t K, uint32_t num_ch, uint64_t elem_bytes, double io_factor = 1.0,
+              bool symmetric = false) const {
         if (!check_limits_n(M, N, K, true, num_ch, elem_bytes)) return false;
         double m = static_cast<double>(M), n = static_cast<double>(N), k = static_cast<double>(K);
-        double bytes = io_factor * static_cast<double>(elem_bytes) * (m * k + n * k + m * n) +
-                       num_ch * (m * k + n * k + 4.0 * m * n);
+        double inputs = symmetric ? m * k : m * k + n * k;
+        double bytes = io_factor * static_cast<double>(elem_bytes) * (inputs + m * n) + num_ch * (inputs + 4.0 * m * n);
         return bytes <= 0.85 * static_cast<double>(device_heap_bytes);
     }
 
@@ -645,7 +655,7 @@ struct crtblas_ctx {
     }
 
     bool allocate_ozaki_scratch(uint32_t M, uint32_t N, uint32_t K, uint32_t num_ch,
-                                bool can_release_cached = false) {
+                                bool can_release_cached = false, bool symmetric = false) {
         VkBufferUsageFlags dev_usage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -664,9 +674,9 @@ struct crtblas_ctx {
 
         auto try_alloc = [&]() -> bool {
             return ensure_buf(d_expA, szExpA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-                   ensure_buf(d_expB, szExpB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   (symmetric || ensure_buf(d_expB, szExpB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) &&
                    ensure_buf(d_packA, szPackA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-                   ensure_buf(d_packB, szPackB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   (symmetric || ensure_buf(d_packB, szPackB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) &&
                    ensure_buf(d_sums, szSums, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
                    ensure_buf(d_flags, 64, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         };
@@ -678,21 +688,25 @@ struct crtblas_ctx {
         return false;
     }
 
-    void bind_ozaki_buffers(uint32_t num_ch, VkBuffer bufA, VkBuffer bufB, VkBuffer bufC) {
+    // In a symmetric product, B is the transpose of A. It has the same residues, so it needs no split.
+    void bind_ozaki_buffers(uint32_t num_ch, VkBuffer bufA, VkBuffer bufB, VkBuffer bufC, bool symmetric = false) {
         if (num_ch != kNumModuliF128) {
             bind_buffers(ds_split_a, {bufA, d_expA.buffer, d_packA.buffer, d_flags.buffer});
-            bind_buffers(ds_split_b, {bufB, d_expB.buffer, d_packB.buffer, d_flags.buffer});
-            bind_buffers(ds_recon, {d_sums.buffer, d_expA.buffer, d_expB.buffer, bufC, d_flags.buffer});
+            if (!symmetric) bind_buffers(ds_split_b, {bufB, d_expB.buffer, d_packB.buffer, d_flags.buffer});
+            bind_buffers(ds_recon, {d_sums.buffer, d_expA.buffer, symmetric ? d_expA.buffer : d_expB.buffer, bufC,
+                                    d_flags.buffer});
         } else {
             bind_buffers(ds_split_f128_a, {bufA, d_expA.buffer, d_packA.buffer, d_flags.buffer});
             bind_buffers(ds_split_f128_b, {bufB, d_expB.buffer, d_packB.buffer, d_flags.buffer});
             bind_buffers(ds_recon_f128, {d_sums.buffer, d_expA.buffer, d_expB.buffer, bufC});
         }
-        bind_buffers(ds_gemm, {d_packA.buffer, d_packB.buffer, d_sums.buffer});
+        bind_buffers(ds_gemm, {d_packA.buffer, symmetric ? d_packA.buffer : d_packB.buffer, d_sums.buffer});
     }
 
     bool allocate_workspace_n(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki,
-                              uint32_t num_ch, uint64_t elem_bytes) {
+                              uint32_t num_ch, uint64_t elem_bytes, bool symmetric = false) {
+        // A later block of a large product may need the buffers for B
+        const bool no_b = symmetric && !splitting;
         VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * elem_bytes;
         VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * elem_bytes;
         VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * elem_bytes;
@@ -700,20 +714,21 @@ struct crtblas_ctx {
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
         if (!ensure_buf(d_A, szA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!ensure_buf(d_B, szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
+        if (!no_b && !ensure_buf(d_B, szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
         if (!ensure_buf(d_C, szC, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
 
         if (need_ozaki) {
-            if (!allocate_ozaki_scratch(M, N, K, num_ch)) return false;
-            bind_ozaki_buffers(num_ch, d_A.buffer, d_B.buffer, d_C.buffer);
+            if (!allocate_ozaki_scratch(M, N, K, num_ch, false, no_b)) return false;
+            bind_ozaki_buffers(num_ch, d_A.buffer, d_B.buffer, d_C.buffer, symmetric);
+        } else {
+            bind_buffers(ds_native, {d_A.buffer, d_B.buffer, d_C.buffer});
         }
-        bind_buffers(ds_native, {d_A.buffer, d_B.buffer, d_C.buffer});
         return true;
     }
 
-    bool allocate_workspace(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki) {
+    bool allocate_workspace(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki, bool symmetric = false) {
         return allocate_workspace_n(M, N, K, need_ozaki, need_ozaki ? fp64_channels(M, N, K) : kNumModuli,
-                                    sizeof(double));
+                                    sizeof(double), symmetric);
     }
 
     void record_ozaki_f128_compute(VkCommandBuffer cb,
@@ -762,7 +777,7 @@ struct crtblas_ctx {
         // 2. 34-channel INT8 GEMM (reuses exact same CoopMat / DP4A shader!)
         PipelineObj &gemm_pipe = use_coopmat ? pipe_coopmat : pipe_gemm;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.pipeline);
-        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N)};
+        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N), 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
         vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
         vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, kNumModuliF128);
@@ -792,7 +807,7 @@ struct crtblas_ctx {
                               uint32_t b_sr, uint32_t b_sk,
                               uint32_t c_sr, uint32_t c_sc,
                               double alpha, double beta,
-                              int32_t P, bool with_timestamps) {
+                              int32_t P, bool with_timestamps, bool symmetric = false) {
         uint32_t tile_mn = use_coopmat ? 128u : 64u;
         uint32_t tile_k  = use_coopmat ? 64u  : 32u;
         uint32_t M_pad = round_up(M, tile_mn);
@@ -822,7 +837,7 @@ struct crtblas_ctx {
         SplitPC pcb{N, K, N_pad, K_words, b_sr, b_sk, P, eff_spread, check};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_split.layout, 0, 1, &ds_split_b, 0, nullptr);
         vkCmdPushConstants(cb, pipe_split.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcb), &pcb);
-        if (!reuse_b) vkCmdDispatch(cb, N_pad, 1, 1);
+        if (!reuse_b && !symmetric) vkCmdDispatch(cb, N_pad, 1, 1);
 
         mem_barrier(cb);
         if (do_ts) {
@@ -832,7 +847,7 @@ struct crtblas_ctx {
         // 2. 16-channel INT8 GEMM in one single grid (Tensor Core coopmat or DP4A)
         PipelineObj &gemm_pipe = use_coopmat ? pipe_coopmat : pipe_gemm;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.pipeline);
-        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N)};
+        GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N), symmetric ? 1u : 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
         vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
         vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, num_ch);
@@ -844,7 +859,7 @@ struct crtblas_ctx {
 
         // 3. Exact CRT reconstruction
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.pipeline);
-        ReconstructPC pcr{M, N, c_sr, c_sc, P, sums_row_stride(N), alpha, beta, check, 0u};
+        ReconstructPC pcr{M, N, c_sr, c_sc, P, sums_row_stride(N), alpha, beta, check, symmetric ? 1u : 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.layout, 0, 1, &ds_recon, 0, nullptr);
         vkCmdPushConstants(cb, pipe_recon.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
         vkCmdDispatch(cb, (N + 15u) / 16u, (M + 15u) / 16u, 1);
@@ -1263,6 +1278,11 @@ static void pack_2d_to_contig(const double *src, int64_t outer, int64_t inner, i
     }
 }
 
+// The elements [first, last) of row `outer` that belong to a triangle
+static std::pair<int64_t, int64_t> triangle_row(Triangle t, int64_t outer, int64_t inner_size) {
+    return {t == Triangle::InnerFromOuter ? outer : 0, t == Triangle::InnerUpToOuter ? outer + 1 : inner_size};
+}
+
 static void unpack_contig_to_2d(const double *src, int64_t outer, int64_t inner, int64_t ld, double *dst) {
     if (ld == inner) {
         std::memcpy(dst, src, static_cast<size_t>(outer * inner) * sizeof(double));
@@ -1315,6 +1335,9 @@ static crtblas_status_t split_gemm(crtblas_ctx_t *ctx, const HostGemm<T> &g, boo
     if (!fits(std::min(g.M, kTile), std::min(g.N, kTile))) return CRTBLAS_ERR_FALLBACK;
 
     const bool row_major = g.layout == CRTBLAS_ROW_MAJOR;
+    // For a triangle, blocks are square, and only those that contain a part of it are computed
+    const Triangle triangle = ctx->triangle;
+    const bool upper = (triangle == Triangle::InnerFromOuter) == row_major;
     const int64_t c_outer = row_major ? g.M : g.N, c_inner = row_major ? g.N : g.M;
     // Blocks are written to C right away, unless a later block still needs the old values: as an input,
     // or to leave C as it was if that block is refused. With beta = 0 there is nothing to preserve.
@@ -1334,6 +1357,11 @@ static crtblas_status_t split_gemm(crtblas_ctx_t *ctx, const HostGemm<T> &g, boo
     };
     auto shrink = [&]() -> bool {
         if (m <= kTile && n <= kTile) return false;
+        if (triangle != Triangle::None) {
+            for (const int64_t old_m = m; m == old_m;) m = n = part(g.M, ++rows);
+            cols = rows;
+            return true;
+        }
         const bool only_rows = n <= kTile || !fits(m, std::min(n, kTile));
         const bool only_cols = m <= kTile || !fits(std::min(m, kTile), n);
         int64_t &parts = (only_rows && m > kTile) || (!only_cols && m >= n) ? rows : cols;
@@ -1357,9 +1385,14 @@ static crtblas_status_t split_gemm(crtblas_ctx_t *ctx, const HostGemm<T> &g, boo
         rows = (g.M + m - 1) / m;
         cols = (g.N + n - 1) / n;
         // Keep the operand in GPU memory for which that saves more
-        const bool keep_a = g.M * g.K + rows * g.N * g.K <= cols * g.M * g.K + g.N * g.K;
+        const bool keep_a =
+            triangle != Triangle::None || g.M * g.K + rows * g.N * g.K <= cols * g.M * g.K + g.N * g.K;
+        ctx->keep_a = can_reuse && keep_a;
         for (int64_t i = 0; i < rows * cols; ++i) {
             const int64_t row = keep_a ? i / cols : i % rows, col = keep_a ? i % cols : i / rows;
+            if (triangle != Triangle::None && (upper ? col < row : col > row)) continue;
+            const int64_t first_col = triangle != Triangle::None && upper ? row : 0;
+            ctx->triangle = row == col ? triangle : Triangle::None;
             const int64_t m0 = row * m, n0 = col * n;
             const int64_t bm = std::min(m, g.M - m0), bn = std::min(n, g.N - n0);
             const T *a = g.A + (row_major != g.ta ? m0 * g.lda : m0);
@@ -1372,7 +1405,7 @@ static crtblas_status_t split_gemm(crtblas_ctx_t *ctx, const HostGemm<T> &g, boo
                                 static_cast<size_t>(row_major ? bn : bm) * sizeof(T));
                 }
             }
-            ctx->reuse_a = can_reuse && keep_a && col > 0;
+            ctx->reuse_a = can_reuse && keep_a && col > first_col;
             ctx->reuse_b = can_reuse && !keep_a && row > 0;
             crtblas_timing_t t{};
             const crtblas_status_t rc = block(a, b, c, ldo, bm, bn, &t);
@@ -1399,12 +1432,14 @@ static crtblas_status_t split_gemm(crtblas_ctx_t *ctx, const HostGemm<T> &g, boo
         if (rc != CRTBLAS_ERR_VULKAN || !ctx->out_of_memory) break;
         can_run = halve();
     }
-    ctx->splitting = ctx->reuse_a = ctx->reuse_b = false;
+    ctx->splitting = ctx->reuse_a = ctx->reuse_b = ctx->keep_a = false;
+    ctx->triangle = triangle;
     ctx->split_channels = ctx->split_flags = 0;
 
     if (rc == CRTBLAS_OK && result) {
         for (int64_t o = 0; o < c_outer; ++o) {
-            std::memcpy(g.C + o * g.ldc, out + o * ldo, static_cast<size_t>(c_inner) * sizeof(T));
+            const auto [first, last] = triangle_row(triangle, o, c_inner);
+            std::memcpy(g.C + o * g.ldc + first, out + o * ldo + first, static_cast<size_t>(last - first) * sizeof(T));
         }
     }
     if (g.timing) {
@@ -1468,10 +1503,11 @@ crtblas_status_t crtblas_dgemm(
     if (alpha == 0.0) {
         for (int64_t i = 0; i < c_outer; ++i) {
             double *row = C + i * ldc;
+            const auto [first, last] = triangle_row(ctx->triangle, i, c_inner);
             if (beta == 0.0) {
-                for (int64_t j = 0; j < c_inner; ++j) row[j] = 0.0;
+                for (int64_t j = first; j < last; ++j) row[j] = 0.0;
             } else if (beta != 1.0) {
-                for (int64_t j = 0; j < c_inner; ++j) row[j] *= beta;
+                for (int64_t j = first; j < last; ++j) row[j] *= beta;
             }
         }
         if (timing_out) {
@@ -1480,6 +1516,10 @@ crtblas_status_t crtblas_dgemm(
         }
         return CRTBLAS_OK;
     }
+
+    // A matrix times its own transpose: B needs no upload and no split, and the GPU computes only one
+    // triangle. While a large product is split, that needs the residues of A, not those of B.
+    const bool symmetric = A == B && lda == ldb && ta != tb && M == N && (!ctx->splitting || ctx->keep_a);
 
     auto split = [&]() -> crtblas_status_t {
         // Prefer blocks with room for the check of the ACCURATE mode
@@ -1501,7 +1541,7 @@ crtblas_status_t crtblas_dgemm(
     } else {
         ctx->out_of_memory = false;
         const bool want_check = ctx->accuracy == CRTBLAS_ACCURACY_ACCURATE && !ctx->has_explicit_spread;
-        if (!ctx->fits(M, N, K, want_check ? kNumChecked : kNumModuli, sizeof(double))) return split();
+        if (!ctx->fits(M, N, K, want_check ? kNumChecked : kNumModuli, sizeof(double), 1.0, symmetric)) return split();
     }
 
     // Strides inside packed contiguous buffers for op(A)[m, k], op(B)[k, n], C[m, n]:
@@ -1519,22 +1559,29 @@ crtblas_status_t crtblas_dgemm(
     int32_t P = choose_scale_bits(K);
 
     VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(double);
-    VkDeviceSize szB = static_cast<VkDeviceSize>(K) * N * sizeof(double);
+    VkDeviceSize szB = symmetric && !ctx->splitting ? 0 : static_cast<VkDeviceSize>(K) * N * sizeof(double);
     VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(double);
     VkDeviceSize up_total = szA + szB + (beta != 0.0 ? szC : 0);
     VkDeviceSize down_total = szC + 16;
 
-    if (!ctx->alloc_or_reclaim([&] {
-            return ctx->allocate_workspace(uM, uN, uK, true) &&
-                   ctx->ensure_staging(up_total, down_total);
-        })) {
+    auto alloc = [&] {
+        return ctx->allocate_workspace(uM, uN, uK, true, symmetric) && ctx->ensure_staging(up_total, down_total);
+    };
+    bool allocated;
+    if (ctx->reuse_a || ctx->reuse_b) { // reclaiming memory would also free the residues to reuse
+        allocated = alloc();
+        ctx->out_of_memory = !allocated;
+    } else {
+        allocated = ctx->alloc_or_reclaim(alloc);
+    }
+    if (!allocated) {
         return ctx->splitting ? CRTBLAS_ERR_VULKAN : split();
     }
 
     // Copy A, B (and C if beta != 0) into staging upload buffer
     auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
     if (!ctx->reuse_a) pack_2d_to_contig(A, a_outer, a_inner, lda, reinterpret_cast<double *>(up_ptr));
-    if (!ctx->reuse_b) pack_2d_to_contig(B, b_outer, b_inner, ldb, reinterpret_cast<double *>(up_ptr + szA));
+    if (!ctx->reuse_b && !symmetric) pack_2d_to_contig(B, b_outer, b_inner, ldb, reinterpret_cast<double *>(up_ptr + szA));
     if (beta != 0.0) {
         pack_2d_to_contig(C, c_outer, c_inner, ldc, reinterpret_cast<double *>(up_ptr + szA + szB));
     }
@@ -1548,7 +1595,7 @@ crtblas_status_t crtblas_dgemm(
     VkBufferCopy cA{0, 0, szA};
     VkBufferCopy cB{szA, 0, szB};
     if (!ctx->reuse_a) vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_A.buffer, 1, &cA);
-    if (!ctx->reuse_b) vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
+    if (!ctx->reuse_b && !symmetric) vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
     if (beta != 0.0) {
         VkBufferCopy cC{szA + szB, 0, szC};
         vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_C.buffer, 1, &cC);
@@ -1556,7 +1603,7 @@ crtblas_status_t crtblas_dgemm(
     ctx->mem_barrier(ctx->cmd);
 
     ctx->record_ozaki_compute(ctx->cmd, uM, uN, uK, a_sr, a_sk, b_sr, b_sk, c_sr, c_sc,
-                              alpha, beta, P, true);
+                              alpha, beta, P, true, symmetric);
 
     VkBufferCopy rC{0, 0, szC};
     VkBufferCopy rF{0, szC, 16};
@@ -1587,13 +1634,43 @@ crtblas_status_t crtblas_dgemm(
         return CRTBLAS_ERR_FALLBACK;
     }
 
-    unpack_contig_to_2d(reinterpret_cast<const double *>(down_ptr), c_outer, c_inner, ldc, C);
+    if (ctx->triangle == Triangle::None) {
+        unpack_contig_to_2d(reinterpret_cast<const double *>(down_ptr), c_outer, c_inner, ldc, C);
+    } else {
+        for (int64_t i = 0; i < c_outer; ++i) {
+            const auto [first, last] = triangle_row(ctx->triangle, i, c_inner);
+            std::memcpy(C + i * ldc + first, reinterpret_cast<const double *>(down_ptr) + i * c_inner + first,
+                        static_cast<size_t>(last - first) * sizeof(double));
+        }
+    }
 
     if (timing_out) {
         auto t_end = std::chrono::steady_clock::now();
         timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
     }
     return CRTBLAS_OK;
+}
+
+crtblas_status_t crtblas_dsyrk(
+    crtblas_ctx_t *ctx,
+    crtblas_layout_t layout,
+    crtblas_uplo_t uplo,
+    crtblas_trans_t trans,
+    int64_t N, int64_t K,
+    double alpha,
+    const double *A, int64_t lda,
+    double beta,
+    double *C, int64_t ldc,
+    crtblas_timing_t *timing_out)
+{
+    if (!ctx || (uplo != CRTBLAS_UPPER && uplo != CRTBLAS_LOWER) || ldc < N) return CRTBLAS_ERR_INVALID_ARG;
+    const bool row_major = layout == CRTBLAS_ROW_MAJOR;
+    ctx->triangle = row_major == (uplo == CRTBLAS_UPPER) ? Triangle::InnerFromOuter : Triangle::InnerUpToOuter;
+    const crtblas_status_t rc =
+        crtblas_dgemm(ctx, layout, trans, trans == CRTBLAS_NO_TRANS ? CRTBLAS_TRANS : CRTBLAS_NO_TRANS, N, N, K, alpha,
+                      A, lda, A, lda, beta, C, ldc, timing_out);
+    ctx->triangle = Triangle::None;
+    return rc;
 }
 
 crtblas_status_t crtblas_dgemm_debug_sums(
@@ -2310,10 +2387,11 @@ crtblas_status_t crtblas_dgemm_dev(
     uint32_t uK = static_cast<uint32_t>(K);
     int32_t P = choose_scale_bits(K);
 
-    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, ctx->fp64_channels(M, N, K), true)) {
+    const bool symmetric = A == B && lda == ldb && ta != tb && M == N; // see crtblas_dgemm
+    if (!ctx->allocate_ozaki_scratch(uM, uN, uK, ctx->fp64_channels(M, N, K), true, symmetric)) {
         return CRTBLAS_ERR_VULKAN;
     }
-    ctx->bind_ozaki_buffers(kNumModuli, A->vk.buffer, B->vk.buffer, C->vk.buffer);
+    ctx->bind_ozaki_buffers(kNumModuli, A->vk.buffer, B->vk.buffer, C->vk.buffer, symmetric);
 
     if (!ctx->ensure_buf(ctx->h_stage_down, 16, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -2328,7 +2406,7 @@ crtblas_status_t crtblas_dgemm_dev(
     vkBeginCommandBuffer(ctx->cmd, &bi);
 
     ctx->record_ozaki_compute(ctx->cmd, uM, uN, uK, a_sr, a_sk, b_sr, b_sk, c_sr, c_sc,
-                              alpha, beta, P, true);
+                              alpha, beta, P, true, symmetric);
 
     VkBufferCopy rF{0, 0, 16};
     vkCmdCopyBuffer(ctx->cmd, ctx->d_flags.buffer, ctx->h_stage_down.buffer, 1, &rF);
