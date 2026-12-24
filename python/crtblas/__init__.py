@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import os
+import sys
 import threading
 from collections.abc import Iterator
 from typing import Any, NamedTuple, Self
@@ -96,9 +97,16 @@ _FP64_EIGH = ctypes.CFUNCTYPE(
 
 def _load_library() -> ctypes.CDLL:
     path = os.environ.get("CRTBLAS_LIBRARY") or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "libcrtblas_eigh.so"
+        os.path.dirname(os.path.abspath(__file__)),
+        "crtblas_eigh.dll" if sys.platform == "win32" else "libcrtblas_eigh.so",
     )
-    lib = ctypes.CDLL(path)
+    try:
+        lib = ctypes.CDLL(path)
+    except OSError as error:
+        raise ImportError(
+            f"could not load {path}: {error}. crtblas needs the Vulkan loader, which comes with the GPU "
+            "driver on Windows and with a package such as libvulkan1 on Linux"
+        ) from error
     ptr, i64, integer = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int
     lib.crtblas_list_devices.argtypes = [ctypes.POINTER(_Info), integer]
     lib.crtblas_create.argtypes = [ctypes.c_char_p]

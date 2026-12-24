@@ -1,4 +1,4 @@
-# Python API (experimental)
+# crtblas for Python (experimental)
 
 `crtblas` multiplies matrices and computes symmetric eigendecompositions in FP128 (IEEE binary128,
 about 34 digits) on the GPU, using ordinary NumPy arrays. It also offers FP64 products. The package
@@ -6,24 +6,29 @@ ships a PEP 561 `py.typed` marker. The interface may still change before 1.0.
 
 ## Install into a Python environment
 
-It runs on Linux x86-64 with Python 3.12 or later and a Vulkan 1.3 GPU driver. There are no prebuilt
-packages yet, so installing compiles the library, which needs a few system packages:
+```sh
+uv add crtblas
+# or: pip install crtblas
+```
+
+There are prebuilt packages for Linux and Windows on x86-64, for Python 3.12 or later. They need only a
+GPU driver with Vulkan 1.3. On Linux, also install the Vulkan loader if it is missing (`libvulkan1` on
+Debian and Ubuntu).
+
+To install the development version, compile it. This works on Linux only:
 
 ```sh
 sudo apt install build-essential glslang-tools libvulkan-dev
 
 uv add "crtblas @ git+https://github.com/rudygt/crtblas"
-# or: pip install "git+https://github.com/rudygt/crtblas"
-
-# From a local checkout:
+# or, from a local checkout:
 uv add --editable /path/to/crtblas
-# or: pip install /path/to/crtblas
 ```
 
 ## Quick start
 
-From a checkout, `uv run examples/quickstart.py` builds the library, installs it into a local
-`.venv` and runs [examples/quickstart.py](../examples/quickstart.py):
+Run [examples/quickstart.py](https://github.com/rudygt/crtblas/blob/main/examples/quickstart.py). In a checkout on Linux,
+`uv run examples/quickstart.py` also builds the library and installs it into a local `.venv`:
 
 ```python
 import math
@@ -54,7 +59,7 @@ print("determinant, relative error:", float(error))
 assert error < 1e-9 and residual < 1e-32
 ```
 
-[examples/tunnel.py](../examples/tunnel.py) is a larger example: a quantum tunnelling gap of 1.5e-23
+[examples/tunnel.py](https://github.com/rudygt/crtblas/blob/main/examples/tunnel.py) is a larger example: a quantum tunnelling gap of 1.5e-23
 that FP64 cannot see, checked against theory.
 
 ## FP128 arrays
@@ -107,4 +112,10 @@ large for the device, or inputs refused by the accuracy mode. There is no silent
 make check-python     # also part of `make check`
 # or, against the installed package:
 uv run --with pytest python -m pytest tests/test_python.py
+
+make packages         # build the source, Linux and Windows packages in dist/ (needs Docker)
+packaging/test.sh     # test the Linux package in a clean container
 ```
+
+To publish a release, set `__version__` in `python/crtblas/__init__.py` and push a matching tag, such as
+`v0.1.0`. GitHub Actions then builds, tests and publishes the packages.
