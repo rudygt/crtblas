@@ -156,6 +156,50 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) X[N * i + j] = a64[N * j + i];
     }
+
+    // Keep As, X, Y, and output scratch resident on the GPU across refinement steps so As is
+    // uploaded once, X is uploaded once per step instead of 4x, and Y = As * X never crosses PCIe.
+    // Falls back to host-bounced crtblas_qgemm if VRAM is tight.
+    struct DevBuf {
+        crtblas_ctx_t *c = nullptr;
+        crtblas_buf_t *b = nullptr;
+        DevBuf() = default;
+        DevBuf(crtblas_ctx_t *ctx_, size_t bytes) : c(ctx_), b(crtblas_buf_alloc(ctx_, bytes)) {}
+        ~DevBuf() { if (b) crtblas_buf_free(c, b); }
+        DevBuf(const DevBuf &) = delete;
+        DevBuf &operator=(const DevBuf &) = delete;
+    };
+    const size_t mat_bytes = NN * sizeof(quad);
+    DevBuf d_As(ctx, mat_bytes), d_X(ctx, mat_bytes), d_Y(ctx, mat_bytes), d_tmp(ctx, mat_bytes);
+    bool resident = (d_As.b && d_X.b && d_Y.b && d_tmp.b);
+    if (resident) {
+        const double t = now_s();
+        if (crtblas_buf_upload(ctx, d_As.b, 0, As.data(), mat_bytes) != CRTBLAS_OK) resident = false;
+        st.gemm_s += now_s() - t;
+    }
+
+    auto dev_upload = [&](crtblas_buf_t *dst, const quad *src) {
+        const double t = now_s();
+        crtblas_status_t rc = crtblas_buf_upload(ctx, dst, 0, src, mat_bytes);
+        st.gemm_s += now_s() - t;
+        return rc == CRTBLAS_OK;
+    };
+    auto dev_download = [&](const crtblas_buf_t *src, quad *dst) {
+        const double t = now_s();
+        crtblas_status_t rc = crtblas_buf_download(ctx, src, 0, dst, mat_bytes);
+        st.gemm_s += now_s() - t;
+        return rc == CRTBLAS_OK;
+    };
+    auto dev_gemm = [&](bool transpose_left, const crtblas_buf_t *L, const crtblas_buf_t *Rt, crtblas_buf_t *out) {
+        const crtblas_f128_t one{0ull, 0x3FFF000000000000ull}, zero{0ull, 0ull};
+        const double t = now_s();
+        crtblas_status_t rc = crtblas_qgemm_dev(
+            ctx, CRTBLAS_ROW_MAJOR, transpose_left ? CRTBLAS_TRANS : CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            n, n, n, one, L, n, Rt, n, zero, out, n, nullptr);
+        st.gemm_s += now_s() - t;
+        ++st.gemm_calls;
+        return rc == CRTBLAS_OK;
+    };
     // Couplings below this are FP128 rounding noise.
     const double noise = 2.0 * std::ldexp(1.0, -112) *
                          std::max(std::fabs(w64.front()), std::fabs(w64.back()));
@@ -170,10 +214,19 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
     while (!converged) {
         if (st.steps == kMaxSteps) return Status::NotConverged;
         ++st.steps;
-        if (!gemm(true, n, n, n, X.data(), n, X.data(), n, G.data(), n) ||  // G = X'X
-            !gemm(false, n, n, n, As.data(), n, X.data(), n, Y.data(), n) ||
-            !gemm(true, n, n, n, X.data(), n, Y.data(), n, S.data(), n)) {  // S = X'AX
-            return Status::GemmError;
+        if (resident) {
+            if (!dev_upload(d_X.b, X.data()) ||
+                !dev_gemm(true, d_X.b, d_X.b, d_tmp.b) || !dev_download(d_tmp.b, G.data()) || // G = X'X
+                !dev_gemm(false, d_As.b, d_X.b, d_Y.b) ||                                      // Y = As*X (stays on GPU)
+                !dev_gemm(true, d_X.b, d_Y.b, d_tmp.b) || !dev_download(d_tmp.b, S.data())) {  // S = X'AX
+                return Status::GemmError;
+            }
+        } else {
+            if (!gemm(true, n, n, n, X.data(), n, X.data(), n, G.data(), n) ||  // G = X'X
+                !gemm(false, n, n, n, As.data(), n, X.data(), n, Y.data(), n) ||
+                !gemm(true, n, n, n, X.data(), n, Y.data(), n, S.data(), n)) {  // S = X'AX
+                return Status::GemmError;
+            }
         }
         for (size_t i = 0; i < N; ++i) lam[i] = S[i * (N + 1)] / G[i * (N + 1)];
 
@@ -245,7 +298,14 @@ inline Status eigh(crtblas_ctx_t *ctx, int n, const quad *A, quad *w, quad *Z,
             rotations.push_back(std::move(t64));
         }
 
-        if (!gemm(false, n, n, n, X.data(), n, Y.data(), n, S.data(), n)) return Status::GemmError;
+        if (resident) {
+            if (!dev_upload(d_Y.b, Y.data()) ||
+                !dev_gemm(false, d_X.b, d_Y.b, d_tmp.b) || !dev_download(d_tmp.b, S.data())) {
+                return Status::GemmError;
+            }
+        } else {
+            if (!gemm(false, n, n, n, X.data(), n, Y.data(), n, S.data(), n)) return Status::GemmError;
+        }
 #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; ++i) {
             for (size_t p = N * i; p < N * (i + 1); ++p) X[p] += S[p];

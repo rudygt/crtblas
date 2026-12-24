@@ -18,7 +18,7 @@ using Libdl: dlopen, dlsym
 using LinearAlgebra
 using Quadmath: Float128
 
-export CrtblasError, Device, eigh, list_devices, matmul, matmul!
+export CrtblasError, Device, DeviceMatrix, download, eigh, list_devices, matmul, matmul!, upload, upload!
 
 "The GPU could not do the computation. The message says why."
 struct CrtblasError <: Exception
@@ -107,6 +107,14 @@ for (name, T, Scalar) in ((:crtblas_dgemm, Float64, Cdouble), (:crtblas_qgemm, F
             timing::Ptr{Timing})::Cint
 end
 
+for (name, T, Scalar) in ((:crtblas_dgemm_dev, Float64, Cdouble), (:crtblas_qgemm_dev, Float128, F128))
+    @eval gemm_dev(ctx, transA, transB, m, n, k, α::$T, A::Ptr{Cvoid}, lda, B::Ptr{Cvoid}, ldb, β::$T, C::Ptr{Cvoid}, ldc, timing) =
+        @slow_ccall $(Expr(:$, :(symbol($(QuoteNode(name))))))(
+            ctx::Ptr{Cvoid}, COL_MAJOR::Cint, transA::Cint, transB::Cint, m::Int64, n::Int64, k::Int64,
+            α::$Scalar, A::Ptr{Cvoid}, lda::Int64, B::Ptr{Cvoid}, ldb::Int64, β::$Scalar, C::Ptr{Cvoid}, ldc::Int64,
+            timing::Ptr{Timing})::Cint
+end
+
 # --- Devices ---
 
 "A Vulkan device: `index` (from 0), `name`, `usable` (supports everything crtblas needs) and
@@ -160,6 +168,7 @@ mutable struct Device
     const lock::ReentrantLock
     const accuracy::Cint
     const info::DeviceInfo
+    const buffers::WeakKeyDict{Any,Nothing}
 
     function Device(spec::Union{Nothing,Integer,AbstractString} = nothing; accuracy::Symbol = :fast)
         haskey(ACCURACY, accuracy) ||
@@ -176,7 +185,7 @@ mutable struct Device
             throw(CrtblasError("could not open $which. Vulkan devices: $(isempty(found) ? "none" : join(found, ", "))"))
         end
         info = @ccall $(symbol(:crtblas_device_info))(ctx::Ptr{Cvoid})::Ptr{Info}
-        return finalizer(destroy, new(ctx, ReentrantLock(), ACCURACY[accuracy], DeviceInfo(unsafe_load(info))))
+        return finalizer(destroy, new(ctx, ReentrantLock(), ACCURACY[accuracy], DeviceInfo(unsafe_load(info)), WeakKeyDict{Any,Nothing}()))
     end
 end
 
@@ -193,7 +202,13 @@ end
 # that is in use out of the Device.
 function destroy(device::Device)
     ctx = @atomicswap device.ctx = C_NULL
-    ctx == C_NULL || @ccall $(symbol(:crtblas_destroy))(ctx::Ptr{Cvoid})::Cvoid
+    if ctx != C_NULL
+        for dm in collect(keys(device.buffers))
+            free_buf!(dm, ctx)
+        end
+        empty!(device.buffers)
+        @ccall $(symbol(:crtblas_destroy))(ctx::Ptr{Cvoid})::Cvoid
+    end
     return nothing
 end
 
@@ -328,6 +343,185 @@ function gemm_error(device::Device, status, flags, size)
         return "entries within a row of A or a column of B differ too much in size for this accuracy mode"
     return "a product of size $(join(size, " x ")) is too large for $(device.info.name)"
 end
+
+# --- GPU-resident device matrices ---
+
+"""
+    DeviceMatrix{T}(undef, device, m, n)
+
+A column-major `m × n` matrix of `Float64` or `Float128` kept in GPU memory.
+Create one with [`upload`](@ref) or the `undef` constructor, pass it to [`matmul`](@ref) /
+[`matmul!`](@ref) (or its zero-copy `transpose` / adjoint `'`), and retrieve the result with
+[`download`](@ref) or `Array(dA)`.
+"""
+mutable struct DeviceMatrix{T<:Union{Float64,Float128}}
+    const device::Device
+    @atomic buf::Ptr{Cvoid}
+    const nrows::Int
+    const ncols::Int
+
+    function DeviceMatrix{T}(::UndefInitializer, device::Device, m::Integer, n::Integer) where {T<:Union{Float64,Float128}}
+        m >= 0 && n >= 0 || throw(ArgumentError("dimensions must be non-negative, got ($m, $n)"))
+        nbytes = Csize_t(Int(m) * Int(n) * sizeof(T))
+        buf = C_NULL
+        if nbytes > 0
+            buf = with_context(device, device.accuracy) do ctx
+                @slow_ccall $(symbol(:crtblas_buf_alloc))(ctx::Ptr{Cvoid}, nbytes::Csize_t)::Ptr{Cvoid}
+            end
+            buf == C_NULL && throw(CrtblasError("failed to allocate $nbytes bytes on $(device.info.name)"))
+        end
+        dm = new{T}(device, buf, Int(m), Int(n))
+        @lock device.lock (device.buffers[dm] = nothing)
+        return finalizer(close_finalizer, dm)
+    end
+end
+
+struct DeviceTranspose{T<:Union{Float64,Float128}}
+    parent::DeviceMatrix{T}
+end
+
+const DeviceOperand{T} = Union{DeviceMatrix{T},DeviceTranspose{T}}
+
+function free_buf!(dm::DeviceMatrix, ctx::Ptr{Cvoid})
+    buf = @atomicswap dm.buf = C_NULL
+    buf == C_NULL || @ccall $(symbol(:crtblas_buf_free))(ctx::Ptr{Cvoid}, buf::Ptr{Cvoid})::Cvoid
+    return nothing
+end
+
+function close_finalizer(dm::DeviceMatrix)
+    (@atomic dm.buf) == C_NULL && return nothing
+    if trylock(dm.device.lock)
+        try
+            ctx = @atomic dm.device.ctx
+            if ctx != C_NULL
+                free_buf!(dm, ctx)
+            else
+                @atomic dm.buf = C_NULL
+            end
+            delete!(dm.device.buffers, dm)
+        finally
+            unlock(dm.device.lock)
+        end
+    else
+        @async close(dm)
+    end
+    return nothing
+end
+
+function Base.close(dm::DeviceMatrix)
+    @lock dm.device.lock begin
+        ctx = @atomic dm.device.ctx
+        if ctx != C_NULL
+            free_buf!(dm, ctx)
+        else
+            @atomic dm.buf = C_NULL
+        end
+        delete!(dm.device.buffers, dm)
+    end
+    return nothing
+end
+
+Base.size(dm::DeviceMatrix) = (dm.nrows, dm.ncols)
+Base.size(dm::DeviceMatrix, d::Integer) = d == 1 ? dm.nrows : d == 2 ? dm.ncols : 1
+Base.size(dt::DeviceTranspose) = (dt.parent.ncols, dt.parent.nrows)
+Base.size(dt::DeviceTranspose, d::Integer) = d == 1 ? dt.parent.ncols : d == 2 ? dt.parent.nrows : 1
+Base.eltype(::Type{DeviceMatrix{T}}) where {T} = T
+Base.eltype(::DeviceMatrix{T}) where {T} = T
+Base.eltype(::Type{DeviceTranspose{T}}) where {T} = T
+Base.eltype(::DeviceTranspose{T}) where {T} = T
+Base.ndims(::DeviceOperand) = 2
+Base.isopen(dm::DeviceMatrix) = (dm.nrows == 0 || dm.ncols == 0) || (@atomic dm.buf) != C_NULL
+Base.transpose(dm::DeviceMatrix) = DeviceTranspose(dm)
+Base.adjoint(dm::DeviceMatrix) = DeviceTranspose(dm)
+Base.transpose(dt::DeviceTranspose) = dt.parent
+Base.adjoint(dt::DeviceTranspose) = dt.parent
+Base.show(io::IO, dm::DeviceMatrix{T}) where {T} =
+    print(io, "DeviceMatrix{$T}($(dm.nrows)×$(dm.ncols), ", isopen(dm) ? "open" : "closed", ")")
+
+dev_parent(dm::DeviceMatrix) = dm
+dev_parent(dt::DeviceTranspose) = dt.parent
+dev_trans(::DeviceMatrix) = NO_TRANS
+dev_trans(::DeviceTranspose) = TRANS
+
+"Overwrite GPU matrix `dst` in-place from host matrix `src`."
+function upload!(dst::DeviceMatrix{T}, src::AbstractMatrix) where {T}
+    Base.require_one_based_indexing(src)
+    size(src) == size(dst) || throw(DimensionMismatch("expected size $(size(dst)), got $(size(src))"))
+    isempty(src) && return dst
+    host = src isa Matrix{T} ? src : dense(T, src)
+    nbytes = Csize_t(length(host) * sizeof(T))
+    status = with_context(dst.device, dst.device.accuracy) do ctx
+        buf = @atomic dst.buf
+        buf == C_NULL && throw(CrtblasError("this DeviceMatrix is closed"))
+        @slow_ccall $(symbol(:crtblas_buf_upload))(
+            ctx::Ptr{Cvoid}, buf::Ptr{Cvoid}, Csize_t(0)::Csize_t, host::Ptr{T}, nbytes::Csize_t)::Cint
+    end
+    status == 0 || throw(CrtblasError("GPU upload failed (status $status)"))
+    return dst
+end
+
+"Copy host matrix `A` to GPU memory and return a [`DeviceMatrix`](@ref)."
+function upload(device::Device, A::AbstractMatrix)
+    Base.require_one_based_indexing(A)
+    T = worktype(promote_type(eltype(A), Float64))
+    dm = DeviceMatrix{T}(undef, device, size(A, 1), size(A, 2))
+    return upload!(dm, A)
+end
+upload(A::AbstractMatrix) = upload(default_device(), A)
+
+"Copy a [`DeviceMatrix`](@ref) (or its transpose) back from GPU memory to a Julia `Matrix`."
+function download(dm::DeviceMatrix{T}) where {T}
+    out = Matrix{T}(undef, dm.nrows, dm.ncols)
+    isempty(out) && return out
+    nbytes = Csize_t(length(out) * sizeof(T))
+    status = with_context(dm.device, dm.device.accuracy) do ctx
+        buf = @atomic dm.buf
+        buf == C_NULL && throw(CrtblasError("this DeviceMatrix is closed"))
+        @slow_ccall $(symbol(:crtblas_buf_download))(
+            ctx::Ptr{Cvoid}, buf::Ptr{Cvoid}, Csize_t(0)::Csize_t, out::Ptr{T}, nbytes::Csize_t)::Cint
+    end
+    status == 0 || throw(CrtblasError("GPU download failed (status $status)"))
+    return out
+end
+download(dt::DeviceTranspose) = Matrix(transpose(download(dt.parent)))
+Base.Array(d::DeviceOperand) = download(d)
+
+function matmul(device::Device, A::DeviceOperand{T}, B::DeviceOperand{T}) where {T}
+    return matmul!(device, DeviceMatrix{T}(undef, device, size(A, 1), size(B, 2)), A, B)
+end
+matmul(A::DeviceOperand{T}, B::DeviceOperand{T}) where {T} = matmul(dev_parent(A).device, A, B)
+
+function matmul!(device::Device, C::DeviceMatrix{T}, A::DeviceOperand{T}, B::DeviceOperand{T},
+                 α::Number = true, β::Number = false) where {T}
+    pA, pB = dev_parent(A), dev_parent(B)
+    (pA.device === device && pB.device === device && C.device === device) ||
+        throw(ArgumentError("all DeviceMatrix operands must belong to the same Device"))
+    (C === pA || C === pB) && throw(ArgumentError("C must not alias A or B"))
+    (m, k), n = size(A), size(B, 2)
+    size(B, 1) == k || throw(DimensionMismatch("sizes $(size(A)) and $(size(B)) do not match"))
+    size(C) == (m, n) || throw(DimensionMismatch("C has size $(size(C)), but the product has size $((m, n))"))
+    a, b = to(T, α), to(T, β)
+    isfinite(a) && isfinite(b) || throw(ArgumentError("α and β must be finite"))
+    (m == 0 || n == 0) && return C
+    if k == 0
+        if iszero(b)
+            upload!(C, zeros(T, m, n))
+        elseif b != one(T)
+            upload!(C, b .* download(C))
+        end
+        return C
+    end
+    timing = Ref(Timing(0, 0, 0, 0, 0, 0, 0))
+    status = with_context(device, device.accuracy) do ctx
+        bA, bB, bC = (@atomic pA.buf), (@atomic pB.buf), (@atomic C.buf)
+        (bA != C_NULL && bB != C_NULL && bC != C_NULL) || throw(CrtblasError("DeviceMatrix is closed"))
+        gemm_dev(ctx, dev_trans(A), dev_trans(B), m, n, k, a, bA, pA.nrows, bB, pB.nrows, b, bC, C.nrows, timing)
+    end
+    status == 0 || throw(CrtblasError(gemm_error(device, status, timing[].flags, (m, k, n))))
+    return C
+end
+matmul!(C::DeviceMatrix{T}, A::DeviceOperand{T}, B::DeviceOperand{T}, α::Number = true, β::Number = false) where {T} =
+    matmul!(C.device, C, A, B, α, β)
 
 # --- Eigenvalues ---
 

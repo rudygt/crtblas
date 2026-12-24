@@ -19,14 +19,25 @@ import ctypes
 import os
 import sys
 import threading
+import weakref
 from collections.abc import Iterator
-from typing import Any, NamedTuple, Self
+from typing import Any, NamedTuple, Self, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from numpy_quaddtype import QuadPrecDType
 
-__all__ = ["CrtblasError", "Device", "DeviceInfo", "EighResult", "eigh", "list_devices", "matmul", "quad"]
+__all__ = [
+    "CrtblasError",
+    "Device",
+    "DeviceArray",
+    "DeviceInfo",
+    "EighResult",
+    "eigh",
+    "list_devices",
+    "matmul",
+    "quad",
+]
 __version__ = "0.1.0"
 
 #: NumPy dtype of FP128 arrays (IEEE binary128).
@@ -117,11 +128,24 @@ def _load_library() -> ctypes.CDLL:
     lib.crtblas_device_info.restype = ctypes.POINTER(_Info)
     lib.crtblas_set_accuracy.argtypes = [ptr, integer]
     lib.crtblas_set_accuracy.restype = None
-    for function, scalar in ((lib.crtblas_dgemm, ctypes.c_double), (lib.crtblas_qgemm, _F128)):
+    for function, scalar in (
+        (lib.crtblas_dgemm, ctypes.c_double),
+        (lib.crtblas_qgemm, _F128),
+        (lib.crtblas_dgemm_dev, ctypes.c_double),
+        (lib.crtblas_qgemm_dev, _F128),
+    ):
         function.argtypes = [
             ptr, integer, integer, integer, i64, i64, i64, scalar, ptr, i64, ptr, i64, scalar, ptr, i64,
             ctypes.POINTER(_Timing),
         ]  # fmt: skip
+    lib.crtblas_buf_alloc.argtypes = [ptr, ctypes.c_size_t]
+    lib.crtblas_buf_alloc.restype = ptr
+    lib.crtblas_buf_free.argtypes = [ptr, ptr]
+    lib.crtblas_buf_free.restype = None
+    lib.crtblas_buf_size.argtypes = [ptr]
+    lib.crtblas_buf_size.restype = ctypes.c_size_t
+    lib.crtblas_buf_upload.argtypes = [ptr, ptr, ctypes.c_size_t, ptr, ctypes.c_size_t]
+    lib.crtblas_buf_download.argtypes = [ptr, ptr, ctypes.c_size_t, ptr, ctypes.c_size_t]
     lib.crtblas_eigh_f128.argtypes = [ptr, integer, ptr, ptr, ptr, _FP64_EIGH]
     return lib
 
@@ -171,6 +195,141 @@ def _blas_layout(x: NDArray[Any]) -> tuple[NDArray[Any], int, int]:
     return x, _NO_TRANS, x.shape[1]
 
 
+class DeviceArray:
+    """A 2-D float64 or FP128 matrix kept in GPU memory.
+
+    Create one with :meth:`Device.upload` or :meth:`Device.empty`, pass it to :meth:`Device.matmul`
+    to run matrix products without copying back and forth over PCIe, and call :meth:`to_numpy` when
+    you need the data on the CPU. ``.T`` returns a zero-copy transposed view.
+    """
+
+    def __init__(
+        self,
+        device: Device,
+        buf: int | None,
+        shape: tuple[int, int],
+        dtype: np.dtype[Any],
+        *,
+        transposed: bool = False,
+        owner: DeviceArray | None = None,
+    ) -> None:
+        self._device = device
+        self._buf = buf
+        self._shape = shape
+        self._dtype = dtype
+        self._transposed = transposed
+        self._owner = owner
+        if owner is None and buf is not None:
+            device._buffers.add(self)
+
+    @property
+    def device(self) -> Device:
+        return self._device
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self._shape
+
+    @property
+    def dtype(self) -> np.dtype[Any]:
+        return self._dtype
+
+    @property
+    def ndim(self) -> int:
+        return 2
+
+    @property
+    def T(self) -> DeviceArray:
+        """Zero-copy transposed view sharing the same GPU buffer."""
+        root = self._owner or self
+        return DeviceArray(
+            self._device,
+            root._buf,
+            (self._shape[1], self._shape[0]),
+            self._dtype,
+            transposed=not self._transposed,
+            owner=root,
+        )
+
+    def _raw_buf(self) -> int | None:
+        root = self._owner or self
+        if 0 in self._shape:
+            return None
+        if root._buf is None:
+            raise CrtblasError("this DeviceArray is closed")
+        return root._buf
+
+    def _blas_args(self) -> tuple[int | None, int, int]:
+        """Return (buf_handle, trans_flag, ld) for a row-major BLAS call."""
+        buf = self._raw_buf()
+        if self._transposed:
+            return buf, _TRANS, self._shape[0]
+        return buf, _NO_TRANS, self._shape[1]
+
+    def upload(self, a: ArrayLike) -> None:
+        """Overwrite this GPU matrix in-place from a host 2-D array of matching shape."""
+        if self._owner is not None:
+            raise CrtblasError("cannot upload into a transposed view; upload into the original DeviceArray")
+        x = _as_matrix(a, "a")
+        if x.shape != self._shape:
+            raise ValueError(f"expected shape {self._shape}, got {x.shape}")
+        if 0 in self._shape:
+            return
+        buf = self._raw_buf()
+        x = np.require(x.astype(self._dtype, copy=False), requirements=["C", "A"])
+        with self._device._context() as ctx:
+            status = _lib.crtblas_buf_upload(ctx, buf, 0, x.ctypes.data, x.nbytes)
+        if status != 0:
+            raise CrtblasError(f"GPU upload failed (status {status})")
+
+    def to_numpy(self) -> NDArray[Any]:
+        """Download this matrix from the GPU into a NumPy array."""
+        if 0 in self._shape:
+            return np.empty(self._shape, dtype=self._dtype)
+        buf = self._raw_buf()
+        phys_shape = (self._shape[1], self._shape[0]) if self._transposed else self._shape
+        out = np.empty(phys_shape, dtype=self._dtype)
+        with self._device._context() as ctx:
+            status = _lib.crtblas_buf_download(ctx, buf, 0, out.ctypes.data, out.nbytes)
+        if status != 0:
+            raise CrtblasError(f"GPU download failed (status {status})")
+        return np.ascontiguousarray(out.T) if self._transposed else out
+
+    def _free_locked(self, ctx: int) -> None:
+        buf, self._buf = self._buf, None
+        if buf:
+            _lib.crtblas_buf_free(ctx, buf)
+
+    def close(self) -> None:
+        """Free the GPU buffer. Views do not free their owner's buffer. Repeated calls are harmless."""
+        if self._owner is not None or self._buf is None:
+            return
+        dev = self._device
+        if dev._pid != os.getpid():
+            self._buf = None
+            return
+        with dev._lock:
+            if dev._ctx and self._buf:
+                self._free_locked(dev._ctx)
+            else:
+                self._buf = None
+            dev._buffers.discard(self)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        if getattr(self, "_owner", None) is None and getattr(self, "_buf", None):
+            self.close()
+
+    def __repr__(self) -> str:
+        state = "closed" if (self._owner or self)._buf is None and 0 not in self._shape else "open"
+        return f"<crtblas.DeviceArray shape={self._shape} dtype={self._dtype} {state}>"
+
+
 class Device:
     """One GPU.
 
@@ -194,6 +353,7 @@ class Device:
         self._accuracy = _ACCURACY[accuracy]
         self._lock = threading.Lock()
         self._pid = os.getpid()
+        self._buffers: weakref.WeakSet[DeviceArray] = weakref.WeakSet()
         if isinstance(spec, int) and not 0 <= spec < len(list_devices()):
             raise CrtblasError(self._no_device(spec))
         self._ctx = _lib.crtblas_create(None if spec is None else str(spec).encode())
@@ -214,6 +374,9 @@ class Device:
         with self._lock:
             ctx, self._ctx = self._ctx, None
             if ctx:
+                for buf in list(self._buffers):
+                    buf._free_locked(ctx)
+                self._buffers.clear()
                 _lib.crtblas_destroy(ctx)
 
     def __enter__(self) -> Self:
@@ -239,11 +402,57 @@ class Device:
                 raise CrtblasError("this Device is closed")
             yield self._ctx
 
-    def matmul(self, a: ArrayLike, b: ArrayLike) -> NDArray[Any]:
-        """Matrix product of two 2-D arrays.
+    def empty(self, shape: tuple[int, int], dtype: Any = np.float64) -> DeviceArray:
+        """Allocate an uninitialized 2-D GPU matrix (float64 or crtblas.quad)."""
+        if len(shape) != 2 or shape[0] < 0 or shape[1] < 0:
+            raise ValueError(f"shape must be two non-negative integers, got {shape!r}")
+        rows, cols = int(shape[0]), int(shape[1])
+        dt = quad if (dtype is quad or isinstance(dtype, QuadPrecDType)) else np.dtype(dtype)
+        if dt != quad and dt != np.dtype(np.float64):
+            raise TypeError(f"unsupported dtype {dtype!r}; use float64 or crtblas.quad")
+        if 0 in (rows, cols):
+            return DeviceArray(self, None, (rows, cols), dt)
+        nbytes = rows * cols * dt.itemsize
+        with self._context() as ctx:
+            buf = _lib.crtblas_buf_alloc(ctx, nbytes)
+        if not buf:
+            raise CrtblasError(f"failed to allocate {nbytes} bytes on {self.info.name}")
+        return DeviceArray(self, buf, (rows, cols), dt)
 
-        If either array is FP128, the result is FP128. Otherwise both are treated as float64.
+    def upload(self, a: ArrayLike) -> DeviceArray:
+        """Copy a 2-D host matrix to GPU memory and return a :class:`DeviceArray`."""
+        x = _as_matrix(a, "a")
+        dt = quad if isinstance(x.dtype, QuadPrecDType) else np.dtype(np.float64)
+        da = self.empty(x.shape, dtype=dt)
+        da.upload(x)
+        return da
+
+    @overload
+    def matmul(self, a: DeviceArray, b: DeviceArray, *, out: DeviceArray | None = None) -> DeviceArray: ...
+
+    @overload
+    def matmul(self, a: ArrayLike, b: ArrayLike, *, out: None = None) -> NDArray[Any]: ...
+
+    def matmul(
+        self,
+        a: ArrayLike | DeviceArray,
+        b: ArrayLike | DeviceArray,
+        *,
+        out: DeviceArray | None = None,
+    ) -> NDArray[Any] | DeviceArray:
+        """Matrix product of two 2-D arrays (either both on CPU or both :class:`DeviceArray` on this GPU).
+
+        When ``a`` and ``b`` are :class:`DeviceArray` instances on this device, the product runs
+        entirely on the GPU and returns a :class:`DeviceArray` (writing into ``out`` if provided).
+        Otherwise both are treated as host arrays and a NumPy array is returned.
         """
+        a_dev, b_dev = isinstance(a, DeviceArray), isinstance(b, DeviceArray)
+        if a_dev or b_dev or out is not None:
+            if not (a_dev and b_dev):
+                raise TypeError("for GPU-resident matmul, both a and b must be DeviceArray instances")
+            assert isinstance(a, DeviceArray) and isinstance(b, DeviceArray)
+            return self._matmul_dev(a, b, out=out)
+
         x, y = _as_matrix(a, "a"), _as_matrix(b, "b")
         if x.shape[1] != y.shape[0]:
             raise ValueError(f"shapes {x.shape} and {y.shape} do not match")
@@ -254,7 +463,7 @@ class Device:
             return np.zeros((rows, cols), dtype=dtype)
         x, trans_x, ldx = _blas_layout(x.astype(dtype, copy=False))
         y, trans_y, ldy = _blas_layout(y.astype(dtype, copy=False))
-        out = np.empty((rows, cols), dtype=dtype)
+        res = np.empty((rows, cols), dtype=dtype)
         one, zero = (_F128(0, 0x3FFF << 48), _F128(0, 0)) if is_quad else (1.0, 0.0)
         gemm = _lib.crtblas_qgemm if is_quad else _lib.crtblas_dgemm
         timing = _Timing()
@@ -262,11 +471,55 @@ class Device:
             _lib.crtblas_set_accuracy(ctx, self._accuracy)
             status = gemm(
                 ctx, _ROW_MAJOR, trans_x, trans_y, rows, cols, inner, one, x.ctypes.data, ldx,
-                y.ctypes.data, ldy, zero, out.ctypes.data, cols, ctypes.byref(timing),
+                y.ctypes.data, ldy, zero, res.ctypes.data, cols, ctypes.byref(timing),
             )  # fmt: skip
         if status != 0:
             raise CrtblasError(self._gemm_error(status, timing.flags, (rows, inner, cols)))
-        return out
+        return res
+
+    def _matmul_dev(self, a: DeviceArray, b: DeviceArray, *, out: DeviceArray | None = None) -> DeviceArray:
+        if a.device is not self or b.device is not self:
+            raise ValueError("DeviceArray operands must belong to this Device")
+        if a.dtype != b.dtype:
+            raise TypeError(f"DeviceArray dtypes must match, got {a.dtype} and {b.dtype}")
+        if a.shape[1] != b.shape[0]:
+            raise ValueError(f"shapes {a.shape} and {b.shape} do not match")
+        rows, cols, inner = a.shape[0], b.shape[1], a.shape[1]
+        is_quad = a.dtype == quad
+        if out is not None:
+            if not isinstance(out, DeviceArray) or out.device is not self:
+                raise ValueError("out must be a DeviceArray on this Device")
+            if out._owner is not None:
+                raise ValueError("out cannot be a transposed view")
+            if out.shape != (rows, cols) or out.dtype != a.dtype:
+                raise ValueError(f"out must have shape {(rows, cols)} and dtype {a.dtype}")
+            if out._raw_buf() is not None and out._raw_buf() in (a._raw_buf(), b._raw_buf()):
+                raise ValueError("out must not alias a or b")
+            dst = out
+        else:
+            dst = self.empty((rows, cols), dtype=a.dtype)
+        if 0 in (rows, cols):
+            return dst
+        if inner == 0:
+            dst.upload(np.zeros((rows, cols), dtype=a.dtype))
+            return dst
+        buf_a, trans_a, lda = a._blas_args()
+        buf_b, trans_b, ldb = b._blas_args()
+        buf_c = dst._raw_buf()
+        one, zero = (_F128(0, 0x3FFF << 48), _F128(0, 0)) if is_quad else (1.0, 0.0)
+        gemm = _lib.crtblas_qgemm_dev if is_quad else _lib.crtblas_dgemm_dev
+        timing = _Timing()
+        with self._context() as ctx:
+            _lib.crtblas_set_accuracy(ctx, self._accuracy)
+            status = gemm(
+                ctx, _ROW_MAJOR, trans_a, trans_b, rows, cols, inner, one, buf_a, lda,
+                buf_b, ldb, zero, buf_c, cols, ctypes.byref(timing),
+            )  # fmt: skip
+        if status != 0:
+            if out is None:
+                dst.close()
+            raise CrtblasError(self._gemm_error(status, timing.flags, (rows, inner, cols)))
+        return dst
 
     def _gemm_error(self, status: int, flags: int, shape: tuple[int, ...]) -> str:
         if status == _ERR_FALLBACK:
