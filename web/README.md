@@ -8,7 +8,7 @@ The second demo calculates how a flat ice crystal scatters light: [open it](http
 - `quad.cpp`, `quad.wasm` — prepares the matrices in `FP128` on the CPU. After a change, run `make web/quad.wasm` (needs [Zig](https://ziglang.org)).
 - `demo.js`, `index.html` — the page.
 
-The pages are published from the `gh-pages` branch, which holds the contents of this folder. To update it: `git push origin "$(git subtree split --prefix web main)":gh-pages`.
+The pages are published from the `gh-pages` branch, which holds the contents of this folder. To update it: `git fetch origin && git push origin "$(git commit-tree origin/main:web -p origin/gh-pages -m "Update the pages")":refs/heads/gh-pages`.
 
 To try it locally, run `python3 -m http.server -d web` and open `http://localhost:8000`.
 
