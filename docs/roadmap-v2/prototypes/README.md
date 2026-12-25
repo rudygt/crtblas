@@ -45,7 +45,7 @@ python3 docs/roadmap-v2/prototypes/bigint_check.py flint 2048 1024 16      # N, 
 python3 docs/roadmap-v2/prototypes/solve_check.py 1080 conditioned         # or named, scaled, singular. Needs python-flint
 ```
 
-`solve_check.py` needs the Python package from the branch `python-solve` ([pull request #22](https://github.com/rudygt/crtblas/pull/22)).
+`solve_check.py` needs version 0.3.0 or later of the Python package. This branch still has an older one, so install it with `pip install crtblas`.
 
 `cpu_qgemm` works with the OpenBLAS file from the folder `numpy.libs` next to an installed NumPy. On Linux, add this folder to `LD_LIBRARY_PATH`, because the file can need others from there.
 
@@ -71,7 +71,8 @@ cd build/roadmap-v2
 | `particle.jl` | Calculates one particle with 320 bits, in FP64, in FP128 and with `crtblas` |
 | `solver_bench.jl` | Compares `refine.jl` with LU in FP128 on the CPU |
 | `other_methods.jl` | Compares the methods of the package that need more digits with those that don't |
-| `spheroid.jl` | Calculates the [flat particles](../users.md#fp128-doubles-the-size) that don't work in pytmatrix |
+| `spheroid.jl` | Calculates the [flat particles](../users.md#how-far-fp64-and-fp128-reach) that don't work in pytmatrix |
+| `stable.jl` | Calculates spheroids in FP64 with the better method of the package, `stable = true` |
 | `many_particles.jl` | Calculates such particles in several processes at the same time |
 | `rustmatrix_test.py` | The same particles in rustmatrix, a port of pytmatrix to Rust |
 | `make_nasa.py` | Builds [NASA's Fortran programs](../users.md#how-fast-it-is) in FP64 and FP128 as command line tools |
@@ -90,6 +91,7 @@ julia -t 16 --project=../../../../build/light particle.jl 1080 20 40 60 400     
 julia -t 16 --project=../../../../build/light solver_bench.jl 1080 100 640        # GPU, order, points
 julia -t 16 --project=../../../../build/light other_methods.jl 10 60 400 320 50,60,72 60
 julia -t 16 --project=../../../../build/light spheroid.jl 1080 64,128 20:44:200    # GPU, number types, size:order:points
+julia -t 4 --project=../../../../build/light stable.jl 30:3:68:272                 # size:axis ratio:order:points
 julia --project=../../../../build/light many_particles.jl 1080 8 2 2 30:61:246     # GPU or cpu, processes, then threads and particles for each
 python3 rustmatrix_test.py                                                         # after pip install rustmatrix
 ```
@@ -110,7 +112,7 @@ ulimit -s unlimited
 | `patches/no-float128.patch` | Builds the library with compilers that have no `__float128` | Tested on a Mac. For ARM64 Linux it uses `long double`, which is not tested |
 | `patches/dp4a-tile-128.patch` | [128 × 128 tiles](../library.md#choose-the-tile-size) for the dot product | Experiment, not ready: faster for large products, slower for small ones, and two tests with very large K fail if a buffer can only have 128 MB |
 
-These patches are for the library. They apply to `main` at `26f90d4`, alone or together, in any order:
+These patches are for the library. They apply to version 0.3.0 and to `main` at `26f90d4`, alone or together, in any order:
 
 ```bash
 git apply docs/roadmap-v2/prototypes/patches/fp128-without-fp64.patch
@@ -159,7 +161,7 @@ python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.dylib M
 | `results/fp128-exact-check.txt` | Exact check of FP128, with and without FP64 |
 | `results/moduli.txt` | Output of `moduli.py` |
 | `results/bigint.txt` | Products of big integers on two GPUs and with FLINT |
-| `results/light-scattering.txt` | Everything that was measured with TransitionMatrices.jl, rustmatrix and NASA's programs |
+| `results/light-scattering.txt` | Everything that was measured with TransitionMatrices.jl, rustmatrix, NASA's programs and the new program in Python |
 | `results/solve.txt` | Accuracy and speed of `crtblas.solve` |
 
 ## Test system

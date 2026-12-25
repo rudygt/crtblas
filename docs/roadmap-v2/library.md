@@ -1,6 +1,6 @@
 # Improvements that need no new hardware
 
-Names of functions refer to `src/crtblas.cpp` on `main` at `26f90d4`.
+Names of functions refer to `src/crtblas.cpp` in version 0.3.0.
 
 ## Limit the time of one GPU job
 
@@ -66,8 +66,9 @@ So the matrix product step could get up to 1.8 times faster. A complex product i
 
 - **alpha and beta:** `crtblas_qgemm` handles values other than alpha = ±1 and beta = 0 on the CPU, with one thread. `crtblas_qgemm_dev` refuses them. Solvers need C − A × B all the time, so this should run on the GPU.
 - **A × Aᵀ:** `crtblas_dsyrk` saves almost half of the work in FP64. FP128 has no such function.
-- **Linear solver** (Cholesky or LU): both existing roadmaps have it. It needs the two points above. A [simpler way](#linear-systems-in-fp128) needs only the products of today, and is finished for Python.
+- **Linear solver** (Cholesky or LU): both existing roadmaps have it. It needs the two points above. A [simpler way](#linear-systems-in-fp128) needs only the products of today, and has been part of the Python package since version 0.3.0.
 - **Numbers of very different size:** `accurate` mode refuses a row or column whose numbers differ by more than 32 bits in size. In FP64, a second check then decides whether the result is good enough. FP128 has no such check, so it refuses the matrices of a [real program](users.md#light-scattering-by-small-particles), for which `fast` mode is exact enough.
+- **Powers of two against such differences:** often, one matrix has its large numbers where the other one has its small ones. Then multiply each column of A by a power of two and divide the matching row of B by it. This is exact, so the product stays the same, but `fast` mode loses fewer digits. The [light scattering program](users.md#the-program-in-python) gets its full accuracy back in this way. The library could choose such factors on its own. This is only an idea.
 - **[numpy-quaddtype](https://github.com/numpy/numpy-quaddtype)** is the FP128 type that the Python package uses. Its own fast matrix product is switched off on Windows. It could call `crtblas`, or the [CPU backend](cpu.md).
 
 ## Linear systems in FP128
@@ -78,7 +79,7 @@ They need no new GPU code. FP64 gives a rough solution, an FP128 product shows w
 
 ### In Python
 
-`crtblas.solve(a, b)` works like `numpy.linalg.solve`, but in FP128. It is finished, with tests and documentation, and waits in [pull request #22](https://github.com/rudygt/crtblas/pull/22).
+`crtblas.solve(a, b)` works like `numpy.linalg.solve`, but in FP128. It has been part of the Python package since version 0.3.0 ([documentation](https://github.com/rudygt/crtblas/blob/main/docs/python.md#linear-systems)).
 
 - **All digits are right.** An ordinary solver loses more digits the closer a matrix is to a singular one (the higher its condition number). This one doesn't, because it knows exactly what is still missing. Most digits cancel in `b - a @ x`, so FP128 would normally be too short for that. But the library adds up exactly and rounds only once, so it is enough to compute the difference as one product: `[a, b] @ [-x, 1]`.
 - **FP64 may fail completely.** Above a condition number of about 10¹⁶, no digit of the FP64 inverse is right. But multiplying the matrix by it makes the condition number up to 10¹⁶ times smaller, and this can be repeated ([Rump 2009](https://doi.org/10.1007/BF03186534)). `solve` works up to a condition number of about 10³⁰ and reports an error above that.
@@ -98,7 +99,7 @@ Time for one system with a condition number of 10²⁰, including transfers. FLI
 
 Most of this time is spent on the CPU. NumPy computes in FP128 on one core only, so `solve` does these steps in threads, which made it about twice as fast as the first version. With 4000 unknowns on the RTX 4070 Ti SUPER, the products take 0.2 seconds, and the FP64 inverses on the CPU 1.6. For even larger systems, the GPU could help with these inverses too, but this is only an idea.
 
-It takes only real matrices, because there are no complex FP128 numbers for NumPy. A complex system can be written as a real one of twice the size.
+It takes only real matrices, because there are no complex FP128 numbers for NumPy. A complex system can be written as a real one of twice the size. The [light scattering program](users.md#the-program-in-python) does this for the systems that FP64 can't solve.
 
 ### In Julia
 

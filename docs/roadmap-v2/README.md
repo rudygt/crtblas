@@ -2,7 +2,7 @@
 
 How `crtblas` could run on older GPUs, on GPUs without FP64, on plain CPUs, on Macs and on some unusual chips, and which programs it could help. It is written so that the work can continue on another computer. Nothing here is decided or promised.
 
-State: 25 December 2026, `main` at `26f90d4`. This branch changes no library code. It adds these documents, the prototypes behind them, three patches for the library and the raw results.
+State: 25 December 2026, version 0.3.0 (`main` at `548112c`). This branch changes no library code. It adds these documents, the prototypes behind them, three patches for the library and the raw results.
 
 | Document | Content |
 | --- | --- |
@@ -30,7 +30,9 @@ New GPUs are well served, because NVIDIA and AMD now have their own FP64 emulati
 - **Long products may be stopped by the operating system.** Windows and Linux from 6.19 on (with AMD GPUs) allow 2 seconds per GPU job by default, and `crtblas` sends a whole product as one job. Slow GPUs reach this limit, and those are the ones to add.
 
 - **Small scientific programs need this.** One that calculates how ice crystals scatter light is wrong by many orders of magnitude in FP64 for some shapes, and right in FP128. For such a shape, `crtblas` and a simple solver shorten the FP128 calculation from 5.7 to 2.4 seconds. Two programs for this in Python, pytmatrix and rustmatrix, only compute in FP64. For flat particles of ice, they stop at about half the size that FP128 can reach. NASA has a Fortran program in FP128 that needs no GPU. With a GPU, `crtblas` is about 3 to 4.5 times faster than this program on all CPU cores. [users.md](users.md) has the details and the limits.
-- **Linear systems in FP128 need no new GPU code.** `crtblas.solve` for Python is finished and waits in [pull request #22](https://github.com/rudygt/crtblas/pull/22). Its errors are about 10⁻³⁴, even for matrices for which FP64 gets no digit right. From about 150 unknowns on, a GTX 1080 is faster than the CPU library FLINT on 16 threads, and for 2000 unknowns about 10 times faster. A maintainer of SciPy has publicly asked for such a function. See [Linear systems in FP128](library.md#linear-systems-in-fp128).
+- **A first light scattering program in Python works.** For a flat ice crystal that rustmatrix can't calculate, it needs 0.4 seconds on a GTX 1080. NASA's FP128 program needs 20 on one core. The two agree on all 11 particles that were compared. The program is not on GitHub yet. See [The program in Python](users.md#the-program-in-python).
+- **FP128 is not always the only way.** For spheroids, TransitionMatrices.jl also has a better method that needs only FP64. It gets almost as far, and for very flat particles even further. It does not work for cylinders. See [How far FP64 and FP128 reach](users.md#how-far-fp64-and-fp128-reach).
+- **Linear systems in FP128 need no new GPU code.** `crtblas.solve` has been part of the Python package since version 0.3.0. Its errors are about 10⁻³⁴, even for matrices for which FP64 gets no digit right. From about 150 unknowns on, a GTX 1080 is faster than the CPU library FLINT on 16 threads, and for 2000 unknowns about 10 times faster. A maintainer of SciPy has publicly asked for such a function. See [Linear systems in FP128](library.md#linear-systems-in-fp128).
 - **The method also works for much longer numbers.** A prototype multiplies matrices of 1024-bit numbers exactly. At N = 2048, a GTX 1080 is more than 3 times faster than a CPU library for such numbers. See [More digits than FP128](library.md#more-digits-than-fp128).
 
 ## Proposed order
@@ -40,7 +42,7 @@ New GPUs are well served, because NVIDIA and AMD now have their own FP64 emulati
 | 1 | [FP128 without FP64](gpus.md#fp128-without-fp64), together with a [time limit per GPU job](library.md#limit-the-time-of-one-gpu-job) | Intel Iris Xe, UHD 7xx, Arc A-series, Meteor Lake and Arrow Lake. With an ARM64 build also Snapdragon X, and on Linux boards with an RK3588 | Patch works, also on an Apple M2, whose GPU has no FP64. Needs a test with Intel's Windows driver |
 | 2 | [FP128 with an emulated dot product](gpus.md#fp128-with-an-emulated-dot-product) | Radeon RX 400 to RX 5700, Vega, GeForce GTX 750 to 900, Intel graphics before Iris Xe | All tests pass on an Iris Plus 655 and an Apple M2. Needs a few lines |
 | 3 | [CPU backend](cpu.md) | Every PC and every Mac, also as a fallback, for CI, and to check GPU results | Prototype has the same bits. Measured on three processors |
-| 4 | Publish [`crtblas.solve`](library.md#linear-systems-in-fp128) for Python, then write a [small light scattering program](users.md#the-plan) with it | Small scientific programs that need more digits than FP64 | The solver is finished ([pull request #22](https://github.com/rudygt/crtblas/pull/22)), but not published. The program doesn't exist yet |
+| 4 | Finish the [light scattering program](users.md#the-plan) in Python, which uses [`crtblas.solve`](library.md#linear-systems-in-fp128) | Small scientific programs that need more digits than FP64 | `crtblas.solve` is published in version 0.3.0. A first version of the program works, but is not on GitHub yet |
 | 5 | [13-bit channels](gpus.md#13-bit-channels) | More speed on older discrete cards, and the Radeon HD 7000 on Windows | Kernels measured. First run them on a real card of this kind, then write the rest |
 | 6 | [More digits than FP128](library.md#more-digits-than-fp128), with the kernels of step 5 | Programs for which FP128 is not enough | Prototype is exact up to 5760 bits. The GPU should do more of the work |
 | 7 | [Metal version](other-hardware.md#macs) | The GPUs of large Macs, and the INT8 units of the M5 | One kernel measured on an M2 |

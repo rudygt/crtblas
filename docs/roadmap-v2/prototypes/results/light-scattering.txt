@@ -206,3 +206,148 @@ All results have the same digits as those of NASA's program.
 == One large product for comparison: FP128 with N = 4096, without transfers
 RTX 4070 Ti SUPER: 38 ms, 3.59 TFLOPS
 GTX 1080:         537 ms, 0.26 TFLOPS, same bits
+
+== stable.jl: spheroids of ice in FP64 with "stable = true", 4 or 5 threads, several of these at the same time
+size  10, ratio 3, order  26,  104 points, FP64 stable      0.03 s. Scattered: 1205.737291     differs from removed light by 4e-11. S_vv -10.139+25.727i
+size  20, ratio 3, order  44,  176 points, FP64 stable      0.12 s. Scattered: 3315.677076     differs from removed light by 4e-09. S_vv 13.915+175.384i
+size  20, ratio 3, order  60,  240 points, FP64 stable      0.23 s. Scattered: 3315.680097     differs from removed light by 3e-11. S_vv 13.915+175.384i
+size  30, ratio 3, order  61,  246 points, FP64 stable      0.32 s. Scattered: 695512.8375     differs from removed light by 1e+02. S_vv -120.755+346.249i
+size  30, ratio 3, order  68,  272 points, FP64 stable      0.44 s. Scattered: 8045.105354     differs from removed light by 1e-06. S_vv -57.058+412.810i
+size  30, ratio 3, order  80,  320 points, FP64 stable      0.56 s. Scattered: 8045.095586     differs from removed light by 2e-06. S_vv -57.037+412.786i
+size  40, ratio 3, order  72,  288 points, FP64 stable      0.61 s. Scattered: 551215687.3     differs from removed light by 2e+05. S_vv -211.477+564.309i
+size  40, ratio 3, order  84,  336 points, FP64 stable      0.83 s. Scattered: 38149784.09     differs from removed light by 3e+03. S_vv -90.478+890.640i
+size  40, ratio 3, order  92,  368 points, FP64 stable      0.91 s. Scattered: 47824410.71     differs from removed light by 4e+03. S_vv -90.003+639.252i
+size  32, ratio 3, order  70,  280 points, FP64 stable      0.46 s. Scattered: 9191.12246      differs from removed light by 2e-04. S_vv -84.399+450.360i
+size  34, ratio 3, order  74,  296 points, FP64 stable      0.56 s. Scattered: 10488.24652     differs from removed light by 2e-02. S_vv -90.428+483.779i
+size  36, ratio 3, order  78,  312 points, FP64 stable      0.71 s. Scattered: 69971.67537     differs from removed light by 5e+00. S_vv -97.766+526.791i
+size  36, ratio 3, order  90,  360 points, FP64 stable      0.89 s. Scattered: 67640.16238     differs from removed light by 5e+00. S_vv -97.942+497.009i
+size  38, ratio 3, order  80,  320 points, FP64 stable      0.74 s. Scattered: 2127202.354     differs from removed light by 2e+02. S_vv 19.527+588.734i
+size  38, ratio 3, order 100,  400 points, FP64 stable      1.32 s. Scattered: 432572.6233     differs from removed light by 4e+01. S_vv -17.105+636.850i
+size  40, ratio 3, order 110,  440 points, FP64 stable      1.64 s. Scattered: 8942552.872     differs from removed light by 7e+02. S_vv -56.789+698.591i
+size  40, ratio 3, order 120,  480 points, FP64 stable      1.85 s. Scattered: 12106844.76     differs from removed light by 9e+02. S_vv -6.309+672.234i
+size  20, ratio 10, order  70,  560 points, FP64 stable      0.54 s. Scattered: 8592.731732     differs from removed light by 1e-06. S_vv -43.662+141.917i
+size  30, ratio 10, order  90,  720 points, FP64 stable      1.41 s. Scattered: 1.539565925e+11 differs from removed light by 7e+06. S_vv -290.710+284.895i
+size  15, ratio 0.1, order  75,  600 points, FP64 stable      0.95 s. Scattered: 4.098085169e+20 differs from removed light by 2e+17. S_vv -286465103.343-459339168.537i
+size  20, ratio 0.1, order  95,  760 points, FP64 stable      2.18 s. Scattered: 5.41700925e+18  differs from removed light by 1e+11. S_vv -30468866.299-5240630.464i
+size  10, ratio 0.05, order  80,  900 points, FP64 stable      1.26 s. Scattered: 3.510157697e+17 differs from removed light by 2e+14. S_vv 20586580.131+27559574.366i
+size  10, ratio 20, order  50,  600 points, FP64 stable      0.20 s. Scattered: 1009.171376     differs from removed light by 6e-07. S_vv -59.293+129.583i
+size  40, ratio 1.5, order  70,  280 points, FP64 stable      0.53 s. Scattered: 10995.3328      differs from removed light by 8e-05. S_vv 14.339+789.360i
+size  60, ratio 1.5, order  95,  380 points, FP64 stable      1.40 s. Scattered: 1.678777017e+14 differs from removed light by 7e+09. S_vv -255.368+2362.512i
+
+== The first version of the program in Python (scattering.py on the branch light-scattering, not on GitHub yet), GTX 1080
+Python 3.13, NumPy 2.5.5, numpy-quaddtype 1.1.0 and crtblas 0.3.0 from PyPI, 8 threads
+shape:axis ratio:size:refractive index:wanted accuracy, time with the search for the order, order (largest radius), points on half of the particle
+spheroid:3:30:1.311:1e-3             0.34 s, order 63 (43.3), 134 points, error 3e-04, removed 8045.045869, scattered 8045.045933
+spheroid:3:30:1.311:1e-5             0.43 s, order 69 (43.3), 146 points, error 2e-06, removed 8045.068121, scattered 8045.068121
+spheroid:3:40:1.311:1e-3             0.64 s, order 82 (57.7), 168 points, error 7e-04, removed 13336.29209, scattered 13336.29243
+spheroid:3:10:1.311:1e-3             0.07 s, order 24 (14.4), 64 points, error 3e-04, removed 1205.73693, scattered 1205.736934
+cylinder:1:10:1.311:1e-3             0.07 s, order 25 (12.4), 58 points, error 7e-04, removed 790.9647672, scattered 790.9649692
+spheroid:2:8:7.99+2.21j:1e-3         0.62 s, order 64 (10.1), 128 points, error 4e-04, removed 499.7194417, scattered 379.611187
+cylinder:4.198:0.2164:3.1+1.7j:1e-4  0.67 s, order 46 (0.3), 100 points, error 1e-04, removed 0.0583844599, scattered 0.001585613596
+spheroid:10:14:1.311:1e-3            0.71 s: FP128 is not enough: the smallest error is 7e-02, at order 40
+spheroid:10:11:1.311:1e-3            0.55 s: FP128 is not enough: the smallest error is 1e-03, at order 36
+spheroid:2:12:7.99+2.21j:1e-3        5.31 s, order 95 (15.1), 190 points, error 7e-04, removed 1098.116573, scattered 843.5771395
+spheroid:3:6:7.99+2.21j:1e-3         3.93 s, order 70 (8.7), 140 points, error 6e-04, removed 324.2061415, scattered 243.7233263
+cylinder:0.4:4:7.99+2.21j:1e-3       4.40 s: FP128 is not enough: the smallest error is 5e-03, at order 83
+cylinder:8:8:1.311:1e-3              0.08 s, order 30 (14.1), 64 points, error 1e-03, removed 659.733971, scattered 659.7342945
+In a new process, spheroid:3:30:1.311:1e-3:
+GTX 1080:                        order 63 in 0.41 s
+Graphics of the Ryzen 7 7800X3D: order 63 in 0.50 s
+
+== The same program and NASA's FP128 program (amplq, with absorption, shape and directions as further arguments), 11 particles
+Light from theta 50, phi 10 to theta 70, phi 80 degrees, particle turned by alpha 30, beta 40. S = amplitude matrix, the difference is relative
+to its largest entry. Orders and points for NASA's program were given, a + means that it uses a few more.
+shape, axis ratio, size, refractive index:
+flat ice, size 20:       spheroid, 3, 20, 1.311          very flat ice:           spheroid, 10, 5, 1.311
+needle of ice:           spheroid, 0.1, 3, 1.311         dust:                    spheroid, 1.7, 12, 1.5+0.05i
+water, size 8 and 12:    spheroid, 2, 7.99+2.21i         flat ice, size 30:       spheroid, 3, 30, 1.311
+cylinder:                cylinder, 1, 10, 1.311          long cylinder:           cylinder, 0.2, 6, 1.311
+spheroid, equal surface: spheroid, 2.5, 6, 1.78+0.003i   cylinder, equal surface: cylinder, 1.8, 5, 1.5+0.02i
+flat ice, size 20        S differs by 1e-07, removed light by 1e-13, scattered by 1e-13. Error estimate 1e-08, order 54 (NASA 52+), 0.30 s (NASA 9 s, 8 at once)
+very flat ice            S differs by 2e-04, removed light by 2e-07, scattered by 2e-07. Error estimate 2e-08, order 28 (NASA 30+), 0.09 s (NASA 3 s, 8 at once)
+    NASA with 10 instead of 6 points for each order: S differs by 3e-04, removed light by 4e-07. With 15: 2e-04 and 1e-07
+needle of ice            S differs by 2e-06, removed light by 5e-08. Accuracy 1e-06, order 31 (NASA 30+)
+dust                     S differs by 3e-08, removed light by 2e-14, scattered by 1e-15. Error estimate 5e-11, order 36 (NASA 34+), 0.15 s (NASA 2 s, 8 at once)
+water, size 8            S differs by 8e-08, removed light by 1e-11, scattered by 1e-09. Error estimate 6e-08, order 74 (NASA 76+), 2.45 s (NASA 47 s, 3 at once)
+water, size 12           S differs by 5e-07, removed light by 4e-08, scattered by 5e-08. Error estimate 4e-07, order 105 (NASA 98+), 23.81 s (NASA 123 s, 3 at once)
+flat ice, size 30        S differs by 3e-05, removed light by 6e-08, scattered by 6e-08. Error estimate 7e-07, order 70 (NASA 70+), 0.51 s (NASA 29 s, 3 at once)
+cylinder                 S differs by 1e-04, removed light by 9e-06, scattered by 9e-06. Error estimate 1e-04, order 46 (NASA 40+), 0.50 s (NASA 4 s, 8 at once)
+long cylinder            S differs by 6e-08, removed light by 3e-12. Accuracy 3e-04, order 41 (NASA 40+)
+    NASA with order 44+: S differs by 1e-04, removed light by 2e-05. With accuracy 1e-04, the new program stops: the smallest error is 2e-04, at order 47
+spheroid, equal surface  S differs by 2e-08, removed light by 2e-15, scattered by 1e-15. Error estimate 7e-11, order 28 (NASA 34+), 0.11 s (NASA 2 s, 8 at once)
+cylinder, equal surface  S differs by 8e-05, removed light by 2e-05, scattered by 2e-05. Error estimate 1e-04, order 33 (NASA 36+), 0.28 s (NASA 3 s, 8 at once)
+
+== The same program and rustmatrix 2.3.0
+Random particles that are easy for FP64 (radius 0.2 to 4, wavelength 4 to 8, axis ratio 0.45 to 2.2). Differences of S are relative to its largest
+entry or to the size of the forward amplitude, whichever is larger:
+180 spheroids, wanted accuracy 1e-6: largest difference 5e-06, median 1e-07 to 2e-07
+120 cylinders, wanted accuracy 1e-3: largest difference 7e-03, median 5e-04 to 1e-03
+Helper functions of rustmatrix with the new program and with rustmatrix itself (accuracy 1e-6, size distribution 1e-5):
+ext_xsect, horizontal     7.88695292    7.88694735    7e-07
+sca_xsect, horizontal     6.44509216    6.44508674    8e-07
+ext_xsect, vertical       7.94736157    7.94735497    8e-07
+sca_xsect, vertical       6.49813254    6.4981263     1e-06
+refl                      42380.6564    42380.6625    1e-07
+Zdr                       1.67434645    1.6743458     4e-07
+delta_hv                  0.107930981   0.107931022   4e-07
+rho_hv                    0.993552446   0.993552413   3e-08
+Kdp                       0.267016773   0.267016745   1e-07
+Ai                        0.0912727455  0.091272736   1e-07
+size distribution, one orientation:      39.19148436   39.19148483 dBZ, Zdr 1.53685191 and 1.53685174
+size distribution, average orientation:  39.00026211   39.00026267 dBZ, Zdr 1.34703755 and 1.34703744
+
+== The same program: error estimates and true errors for random particles, against a calculation with 3 to 10 times higher accuracy
+Size 0.1 to 12, axis ratio 0.22 to 4.5, refractive index from 1.1 to 7.99+2.21i, spheroids and cylinders
+57 particles (1 without a reference), accuracy 0.001. Estimate / wanted: median 0.25, largest 1.1. True error / estimate: median 0.01, 90 % 1.1, largest 2.7. S / wanted: median 0.00, 90 % 1.4, largest 3.1. Cross sections / wanted: median 0.000, largest 2.68. Time: median 0.03 s, largest 1.1 s
+49 particles (3 without a reference), accuracy 0.001. Estimate / wanted: median 0.19, largest 0.9. True error / estimate: median 0.02, 90 % 0.9, largest 3.0. S / wanted: median 0.00, 90 % 0.9, largest 3.2. Cross sections / wanted: median 0.000, largest 3.39. Time: median 0.02 s, largest 0.6 s
+23 particles (1 without a reference), accuracy 0.0001. Estimate / wanted: median 0.46, largest 1.0. True error / estimate: median 0.06, 90 % 2.1, largest 9.7. S / wanted: median 0.05, 90 % 3.5, largest 11.5. Cross sections / wanted: median 0.000, largest 19.71. Time: median 0.16 s, largest 2.4 s
+
+== What was learned: powers of two for each integration point (error of the scattered light, relative to 320 bits)
+cylinder 10 x 60, order 60: without 2e-11, with 2e-12, FP128 on the CPU 2e-12
+flat ice, size 40, order 84: without 8e-04, with 7e-08, FP128 on the CPU 3e-07
+
+== What was learned: points of integration. How much the T-matrix lacks to be symmetric, for m = 0, 1 and order / 2
+shape:axis ratio:size:refractive index:order. The first line has the usual variable, the cosine of the angle, the second one the new variable
+spheroid:0.05:1.5:1.311:26, largest radius 11.1. Points / order:     0.75        1     1.25      1.5        2        3        4
+   cosine                                                                2e-01    1e-01    1e-01    7e-02    2e-02    2e-03    8e-05
+   mapped                                                                1e+00    1e+00    1e+00    4e-06    2e-06    5e-06    3e-06
+spheroid:0.1:3:1.311:32, largest radius 13.9. Points / order:     0.75        1     1.25      1.5        2        3        4
+   cosine                                                             7e-02    3e-02    6e-03    1e-03    3e-05    8e-08    5e-08
+   mapped                                                             1e+00    1e+00    1e-03    4e-08    1e-07    2e-07    3e-07
+spheroid:3:20:1.311:50, largest radius 28.8. Points / order:     0.75        1     1.25      1.5        2        3        4
+   cosine                                                            4e-06    3e-07    3e-07    3e-07    3e-07    3e-07    3e-07
+   mapped                                                            1e+00    3e-07    3e-07    3e-07    3e-07    3e-07    3e-07
+spheroid:10:5:1.311:28, largest radius 10.8. Points / order:     0.75        1     1.25      1.5        2        3        4
+   cosine                                                            2e-01    6e-02    2e-02    4e-03    2e-04    2e-07    2e-07
+   mapped                                                            1e+00    1e+00    1e+00    3e-02    2e-07    2e-07    2e-07
+spheroid:20:3:1.5+0.01j:24, largest radius 8.1. Points / order:     0.75        1     1.25      1.5        2        3        4
+   cosine                                                               4e-01    5e-01    2e-01    2e-01    6e-02    6e-03    6e-04
+   mapped                                                               1e+00    1e+00    1e+00    1e+00    4e-06    4e-06    4e-06
+cylinder:0.05:1.5:1.311:26, largest radius 9.7. Points / order:     0.75        1     1.25      1.5        2        3        4
+   half, cosine                                                         1e+00    1e+00    1e+00    1e+00    1e+00    2e-01    8e-02
+   shared                                                               1e+00    1e+00    1e+00    1e+00    4e-03    4e-03    4e-03
+cylinder:0.2:6:1.311:36, largest radius 15.6. Points / order:     0.75        1     1.25      1.5        2        3        4
+   half, cosine                                                       1e+00    1e+00    1e+00    1e+00    5e-03    7e-04    7e-04
+   shared                                                             1e+00    1e+00    1e-02    7e-04    7e-04    7e-04    7e-04
+cylinder:1:15:1.311:40, largest radius 18.5. Points / order:     0.75        1     1.25      1.5        2        3        4
+   half, cosine                                                      2e-02    1e-03    1e-03    1e-03    1e-03    1e-03    1e-03
+   shared                                                            8e-02    1e-03    1e-03    1e-03    1e-03    1e-03    1e-03
+cylinder:20:3:1.311:26, largest radius 7.1. Points / order:     0.75        1     1.25      1.5        2        3        4
+   half, cosine                                                     1e+00    1e+00    1e+00    1e+00    1e+00    3e-03    3e-03
+   shared                                                           1e+00    1e+00    3e-03    3e-03    3e-03    3e-03    3e-03
+
+== What was learned: linear systems in FP64 after integrals in FP128. Relative difference from the T-matrix with crtblas.solve,
+for m = 0, 1, order / 3 and 2 / 3 order (in brackets: what this T-matrix lacks to be symmetric)
+spheroid:3:10:1.311:40           3e-15 (2e-14)   3e-15 (2e-14)   2e-16 (2e-14)   4e-16 (4e-09)
+spheroid:3:30:1.311:68           1e-09 (1e-06)   1e-09 (1e-06)   2e-10 (2e-06)   3e-13 (3e-06)
+spheroid:3:40:1.311:82           1e-06 (7e-04)   9e-07 (8e-04)   8e-08 (1e-04)   3e-11 (9e-05)
+spheroid:10:5:1.311:30           2e-15 (3e-08)   2e-15 (3e-08)   9e-16 (5e-10)   4e-16 (5e-06)
+spheroid:0.1:3:1.311:32          9e-15 (3e-08)   6e-15 (8e-08)   6e-17 (2e-10)   2e-17 (4e-07)
+spheroid:0.05:1.5:1.311:26       1e-15 (6e-06)   1e-15 (9e-06)   6e-17 (5e-09)   4e-16 (6e-06)
+spheroid:2:8:7.99+2.21j:74       6e-08 (5e-09)   3e-08 (5e-09)   2e-11 (4e-08)   1e-13 (3e-04)
+cylinder:5:10:1.78+0.003j:44     1e-10 (1e-03)   1e-10 (3e-03)   2e-11 (3e-03)   1e-15 (8e-03)
+cylinder:0.2:10:1.311:46         6e-11 (1e-03)   1e-10 (1e-03)   3e-14 (2e-03)   7e-16 (6e-02)
+Water, index 7.99+2.21i, m = 0. How much the T-matrix lacks to be symmetric, with FP64 and with crtblas.solve on the GTX 1080:
+spheroid, axis ratio 2, size 12: 1e+00 for orders from 70 to 130, and 4e-07 (order 100)
+spheroid, axis ratio 3, size 6:  1e+00 for orders from 60 to 100, and 2e-05 (order 70)
+spheroid, axis ratio 2, size 16: not tried in FP64, and 4e-07 (order 130)

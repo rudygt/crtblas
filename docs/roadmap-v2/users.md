@@ -44,6 +44,7 @@ So a large part of the gain comes from using all cores. The GPU helps more with 
 ### Limits
 
 - **There is another way.** Another method of the package, invariant imbedding, needs only FP64, but it approaches the correct value slowly. For the last three particles, it was 0.3 to 1.1% away after 3 to 17 seconds, and one of its settings failed for the flat one. More digits are for those who need a more exact result than that.
+- **For spheroids, FP64 is often enough.** The package has a better method for them that loses fewer digits ([How far FP64 and FP128 reach](#how-far-fp64-and-fp128-reach)). It does not work for the cylinders above.
 - **Few users.** The package has 22 stars on GitHub (December 2026).
 - **`accurate` mode refuses these products,** because numbers in the same row differ too much in size. The results above come from `fast` mode, the default of the Julia package. See [Gaps in FP128](library.md#gaps-in-fp128).
 
@@ -64,22 +65,28 @@ Its users run into two problems:
 
 More digits are a known remedy. NASA also offers its [Fortran programs](https://www.giss.nasa.gov/staff/mmishchenko/tmatrix/) in FP128, and says that these are 5 to 8 times slower and reach particles 2 to 3 times as large. pytmatrix and rustmatrix don't include them.
 
-### FP128 doubles the size
+### How far FP64 and FP128 reach
 
 How much light a flat particle of ice scatters. It is a spheroid with an axis ratio of 3, as in issue 28. Its size is the radius of a sphere with the same volume. All lengths are in units of wavelength / 2π, and correct results are bold:
 
-| Size | rustmatrix 2.3.0 | FP64 | FP128 |
-| --- | --- | --- | --- |
-| 10 | Works | **1205.7** | **1205.7** |
-| 20 | Stops with an error | **3315.0** | **3315.7** |
-| 30 | Stops with an error | 7426 | **8045.1** |
-| 40 | Stops with an error | 28,557 | **13,336.4** |
+| Size | rustmatrix 2.3.0 | FP64, ordinary method | FP64, `stable = true` | FP128, ordinary method |
+| --- | --- | --- | --- | --- |
+| 10 | Works | **1205.7** | **1205.7** | **1205.7** |
+| 20 | Stops with an error | **3315.0** | **3315.7** | **3315.7** |
+| 30 | Stops with an error | 7426 | **8045.1** | **8045.1** |
+| 40 | Stops with an error | 28,557 | 8.9 × 10⁶ | **13,336.4** |
 
-The values for FP64 and FP128 come from TransitionMatrices.jl. In FP64, a finer calculation (a higher order) can make the result worse, so 7 or 8 orders were tried for each size from 20 on, and the table shows the best one. rustmatrix works up to size 18, and at sizes 10, 15 and 18 it agrees with TransitionMatrices.jl to 0.4% or better.
+The values for FP64 and FP128 come from TransitionMatrices.jl. In FP64, a finer calculation (a higher order) can make the result worse. So several orders were tried for each size from 20 on, 7 or 8 for the ordinary method and 2 to 5 for `stable = true`, and the table shows the best one. rustmatrix works up to size 18, and at sizes 10, 15 and 18 it agrees with TransitionMatrices.jl to 0.4% or better.
 
-How the correct values are known: this ice absorbs nothing, so a particle has to scatter exactly as much light as it takes out of the beam. In FP128, the two values agree to 7 digits or more. This was also used to choose the best order in FP64, where they differ by 3% for size 30 and by 100% for size 40. A calculation with 320 bits confirms the value for size 40, which is about the limit of FP128.
+How the correct values are known: this ice absorbs nothing, so a particle has to scatter exactly as much light as it takes out of the beam. In FP128, the two values agree to 7 digits or more. This was also used to choose the best order in FP64. With the ordinary method, they differ there by 3% for size 30 and by 100% for size 40. A calculation with 320 bits confirms the value for size 40, which is about the limit of FP128.
 
 For the largest particle, FP128 takes 18 seconds, and 8 with `crtblas` and a GTX 1080.
+
+So FP128 doubles the size that pytmatrix and rustmatrix reach. But it is not the only way to do that. With the option `stable = true`, TransitionMatrices.jl calculates spheroids in a way that loses fewer digits:
+
+- **It gets almost as far in FP64.** It works up to a largest radius of about 45, which is size 31 for the particles in the table. The ordinary method in FP128 reaches about size 40.
+- **For very flat spheroids, it gets even further.** With an axis ratio of 10, it still works at size 20 in FP64. The ordinary method stops at about size 11 in FP128.
+- **It only works for spheroids,** not for cylinders. pytmatrix and rustmatrix don't have it.
 
 ### How fast it is
 
@@ -96,11 +103,42 @@ NASA's FP128 program needs no GPU. It was built with GCC's Fortran compiler and 
 - **With a GPU, `crtblas` is about 3 to 4.5 times faster** than NASA's program on all cores. At size 38, the RTX 4070 Ti SUPER needs 0.62 seconds for each particle, and NASA's program 2.84.
 - **The CPU is the limit, not the GPU.** Of the 2 seconds for one particle, the GPUs work for less than half a second. With 16 at once, the RTX 4070 Ti SUPER is still only about half busy. So a new program should prepare its matrices with as little work on the CPU as possible.
 
+### The program in Python
+
+A first version works. It is a single Python file of about 500 lines on the local branch `light-scattering`, which is not on GitHub yet.
+
+- **What it does:** it calculates spheroids and cylinders, also those that absorb light. It looks for the right order on its own and estimates the error.
+- **Same use as pytmatrix:** names, angles and signs are the same. So the helper functions of rustmatrix work with it: cross sections, radar values, averages over orientations and size distributions. They give the same results with both programs, to about 10⁻⁶.
+- **Checks:** it agrees with NASA's FP128 program on 11 particles, among them very flat and very long spheroids, cylinders, and water at radar wavelengths (refractive index 7.99 + 2.21i). The amplitude matrices agree to 3 × 10⁻⁴ or better, and the light that is removed and scattered to 2 × 10⁻⁵ or better. It was also compared with rustmatrix on 300 random particles that are easy for FP64. The amplitude matrices agree to 5 × 10⁻⁶ or better for spheroids, and to 7 × 10⁻³ or better for cylinders, for which only an accuracy of 10⁻³ was wanted.
+
+Time for one spheroid on a GTX 1080. This includes the search for the order:
+
+| Particle | Wanted accuracy | Time |
+| --- | --- | --- |
+| Ice, axis ratio 3, size 10 | 10⁻³ | 0.07 s |
+| Ice, axis ratio 3, size 30 | 10⁻³ | 0.4 s |
+| Ice, axis ratio 3, size 40 | 10⁻³ | 0.6 s |
+| Water at radar wavelengths, axis ratio 2, size 12 | 10⁻³ | 5.3 s |
+| Water at radar wavelengths, axis ratio 2, size 12 | 10⁻⁵ | 24 s |
+
+For ice of size 30 and the same setting for the accuracy, NASA's program needs 20 seconds on one core, 5 of them for the search. When all cores work on 16 particles at once, it needs 1.2 seconds for each, without the search. The new program has not been timed with several particles at once. On the graphics unit of the Ryzen, it needs 0.5 seconds, so the GPU is not the limit here either.
+
+What was learned from it:
+
+- **One power of two for each integration point** gives `fast` mode its full accuracy back, at no cost in speed. `fast` keeps 120 bits below the largest number of a row, but the numbers in one row differ by more than that here. The powers of two are multiplied into one matrix and divided out of the other, so the product stays the same. For ice of size 40, the error of the scattered light falls from 8 × 10⁻⁴ to 7 × 10⁻⁸.
+- **Few points are enough with another variable of integration.** 2 points for each order are enough for all tested particles, with axis ratios from 0.05 to 20. With the usual variable, the cosine of the angle, 4 are still too few for a spheroid with a ratio of 20.
+- **FP64 can solve most of the linear systems,** once the integrals are computed in FP128. For the ordinary particles that were tested, the result differs by 10⁻⁶ or less from the one in FP128. Particles that absorb light and have a high refractive index are the exception. For the water in the table, no digit is right in FP64, and [`crtblas.solve`](library.md#linear-systems-in-fp128) is needed.
+
+Its limits:
+
+- **FP128 has an end.** If the program can't reach the wanted accuracy, it stops with an error that names the best one it found. For an accuracy of 10⁻³, this happens for ice spheroids with an axis ratio of 10 from about size 11 on. A cylinder of ice that is five times as long as wide, with size 6, reaches 3 × 10⁻⁴, but not 10⁻⁴.
+- **The estimated error is not a guarantee.** For 106 random particles and a wanted accuracy of 10⁻³, the true error was at most 3.4 times as large as wanted. For 10⁻⁴, it was up to 20 times as large, for cylinders with a high refractive index.
+
 ### The plan
 
-1. **Publish the [solver](library.md#linear-systems-in-fp128)** with the next version of the Python package. It is finished and waits in [pull request #22](https://github.com/rudygt/crtblas/pull/22).
-2. **Write a small program in Python** that calculates spheroids and cylinders in FP128, with products and linear systems from `crtblas`. It should take the same inputs as pytmatrix, so that people can use it without learning anything new. The tables above, rustmatrix and NASA's program are there to check it.
-3. **Then show it** to the people in issues 10 and 28, and to the author of rustmatrix. That program could switch to FP128 for particles that don't work in FP64. For people without a GPU, mention NASA's FP128 program as well.
+1. **Done:** [`crtblas.solve`](library.md#linear-systems-in-fp128) is published in version 0.3.0 of the Python package.
+2. **Finish the program and put it on GitHub.** Still missing are a better error estimate for cylinders with a high refractive index and a test on Windows. The better method for spheroids could be computed in FP128 too, to reach larger ones. This is only an idea.
+3. **Then show it** to the people in issues 10 and 28, and to the author of rustmatrix. That program could switch to FP128 for particles that don't work in FP64. Mention the other ways as well: NASA's FP128 program for people without a GPU, and `stable = true` for spheroids.
 
 ## How many programs are there?
 
@@ -119,7 +157,7 @@ Two of them look suitable. Neither was tested:
 | [Loraine.jl](https://github.com/kocvara/Loraine.jl) | Semidefinite optimization | MultiFloats | FP128 products and a solver. The Julia package of `crtblas` already accepts these numbers |
 | [ClusteredLowRankSolver.jl](https://github.com/nanleij/ClusteredLowRankSolver.jl) | Semidefinite optimization | Arblib, with any number of digits | [Products with more digits than FP128](library.md#more-digits-than-fp128). A comment in its code says that less precise matrix products make it faster |
 
-Python has no such list. But NumPy has an FP128 type, [numpy-quaddtype](https://github.com/numpy/numpy-quaddtype), and the Python package of `crtblas` uses it too. NumPy's own linear algebra refuses this type. In February 2026, a maintainer of SciPy wrote there that a quad precision linear solver "would be very helpful" ([comment](https://github.com/numpy/numpy-quaddtype/issues/68#issuecomment-3850384267)). The answer was that NumPy itself needs a big change first. So this is a good place to show the [solver](library.md#linear-systems-in-fp128) once it is published.
+Python has no such list. But NumPy has an FP128 type, [numpy-quaddtype](https://github.com/numpy/numpy-quaddtype), and the Python package of `crtblas` uses it too. NumPy's own linear algebra refuses this type. In February 2026, a maintainer of SciPy wrote there that a quad precision linear solver "would be very helpful" ([comment](https://github.com/numpy/numpy-quaddtype/issues/68#issuecomment-3850384267)). The answer was that NumPy itself needs a big change first. [`crtblas.solve`](library.md#linear-systems-in-fp128) works without this change.
 
 ## Checked, but not a match
 
