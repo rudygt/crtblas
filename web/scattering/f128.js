@@ -7,8 +7,6 @@
 //   - e is a plain JS integer (no overflow/underflow for spherical Hankel functions!)
 
 const PREC = 128;
-const PREC_BI = 128n;
-const MIN_M = 1n << 127n;
 const MAX_M = 1n << 128n;
 const MASK_64 = (1n << 64n) - 1n;
 const MASK_112 = (1n << 112n) - 1n;
@@ -106,12 +104,8 @@ export function toNumber(x) {
 }
 
 export const ONE = fromInt(1);
-export const TWO = fromInt(2);
-export const HALF = norm(0, MIN_M, -PREC);
 
 export function neg(a) { return a.m === 0n ? ZERO : { s: a.s ^ 1, m: a.m, e: a.e }; }
-export function abs(a) { return a.m === 0n ? ZERO : { s: 0, m: a.m, e: a.e }; }
-
 export function add(a, b) {
   if (a.m === 0n) return b;
   if (b.m === 0n) return a;
@@ -147,6 +141,19 @@ export function add(a, b) {
   }
 }
 
+// Sum of a[i] * b[i], rounded once. It keeps 40 bits below the last bit of the largest product.
+export function dot(a, b) {
+  let top = -Infinity, sum = 0n;
+  a.forEach((x, i) => { if (x.m !== 0n && b[i].m !== 0n) top = Math.max(top, x.e + b[i].e); });
+  a.forEach((x, i) => {
+    const y = b[i], shift = top - x.e - y.e;
+    if (x.m === 0n || y.m === 0n || shift > 300) return;
+    const product = ((x.m * y.m) << 40n) >> BigInt(shift);
+    sum = x.s === y.s ? sum + product : sum - product;
+  });
+  return norm(sum < 0n ? 1 : 0, sum < 0n ? -sum : sum, top - 40);
+}
+
 export function sub(a, b) { return b.m === 0n ? a : add(a, neg(b)); }
 
 export function mul(a, b) {
@@ -164,12 +171,6 @@ export function ldexp(a, shift) {
   return { s: a.s, m: a.m, e: a.e + shift };
 }
 
-export function exponent(a) {
-  // Returns frexp-style unbiased exponent floor(log2(|a|)) + 1 (0 for zero).
-  if (a.m === 0n) return 0;
-  return a.e + PREC;
-}
-
 export function div(a, b) {
   if (b.m === 0n) throw new Error("f128 division by zero");
   if (a.m === 0n) return ZERO;
@@ -181,35 +182,12 @@ export function div(a, b) {
   return norm(a.s ^ b.s, rem !== 0n ? (q | 1n) : q, a.e - b.e - shift);
 }
 
-export function cmpAbs(a, b) {
-  if (a.m === 0n && b.m === 0n) return 0;
-  if (a.m === 0n) return -1;
-  if (b.m === 0n) return 1;
-  if (a.e !== b.e) return a.e < b.e ? -1 : 1;
-  return a.m < b.m ? -1 : a.m > b.m ? 1 : 0;
-}
-
-export function cmp(a, b) {
-  if (a.m === 0n && b.m === 0n) return 0;
-  if (a.m === 0n) return b.s ? 1 : -1;
-  if (b.m === 0n) return a.s ? -1 : 1;
-  if (a.s !== b.s) return a.s ? -1 : 1;
-  const c = cmpAbs(a, b);
-  return a.s ? -c : c;
-}
-
 export function sqrt(a) {
   if (a.m === 0n) return ZERO;
   if (a.s) throw new Error("f128 sqrt of negative");
-  // Make exponent even: m * 2^e = (m * 2^shift) * 2^(2k)
-  let e = a.e, m = a.m;
-  let shift = PREC + 2;
-  if ((e - shift) & 1) shift += 1;
-  const target = m << BigInt(shift);
-  // Newton's method for integer sqrt (seed from double)
+  // Newton's method, starting from FP64
   let x = fromNumber(Math.sqrt(toNumber(a)));
   for (let i = 0; i < 4; ++i) x = ldexp(add(x, div(a, x)), -1);
-  void target;
   return x;
 }
 
@@ -224,7 +202,6 @@ export function cbrt(a) {
 }
 
 export const PI = fromString("3.141592653589793238462643383279502884197169399375");
-export const TWO_PI = ldexp(PI, 1);
 export const HALF_PI = ldexp(PI, -1);
 
 function sincosReduced(t) {
@@ -256,28 +233,6 @@ export function sincos(x) {
   if (quad === 1) return [cr, neg(sr)];
   if (quad === 2) return [neg(sr), neg(cr)];
   return [neg(cr), sr];
-}
-
-export function sin(x) { return sincos(x)[0]; }
-export function cos(x) { return sincos(x)[1]; }
-
-// acos(x) for x in [-1, 1], via Newton on cos(theta) = x (4 iterations from double seed!).
-export function acos(x) {
-  const xd = toNumber(x);
-  if (xd >= 1.0 && cmp(x, ONE) >= 0) return ZERO;
-  if (xd <= -1.0 && cmp(x, neg(ONE)) <= 0) return PI;
-  // Near poles use sin(theta) = sqrt(1 - x^2) for full precision.
-  const oneMinusX2 = sub(ONE, mul(x, x));
-  const st0 = sqrt(oneMinusX2);
-  let t = fromNumber(Math.acos(xd));
-  for (let i = 0; i < 4; ++i) {
-    const [st, ct] = sincos(t);
-    const dt = div(sub(ct, x), st);
-    t = add(t, dt);
-    if (dt.m === 0n || dt.e < t.e - PREC - 2) break;
-  }
-  void st0;
-  return t;
 }
 
 // Pack f128 into IEEE-754 binary128 little-endian bytes at byteOffset.
@@ -334,16 +289,4 @@ export function readBytes16(bytes, byteOffset) {
   if (be === 0) return frac === 0n ? ZERO : norm(s, frac, -16494);
   if (be === 0x7fff) throw new Error("Non-finite binary128 read from GPU");
   return norm(s, (1n << 112n) | frac, be - 16383 - 112);
-}
-
-// Complex helpers (re, im)
-export const cZero = { r: ZERO, i: ZERO };
-export const cAdd = (a, b) => ({ r: add(a.r, b.r), i: add(a.i, b.i) });
-export const cSub = (a, b) => ({ r: sub(a.r, b.r), i: sub(a.i, b.i) });
-export const cMul = (a, b) => ({ r: sub(mul(a.r, b.r), mul(a.i, b.i)), i: add(mul(a.r, b.i), mul(a.i, b.r)) });
-export const cScale = (a, s) => ({ r: mul(a.r, s), i: mul(a.i, s) });
-export const cAbs2 = (a) => add(mul(a.r, a.r), mul(a.i, a.i));
-export function cDiv(a, b) {
-  const d = cAbs2(b);
-  return { r: div(add(mul(a.r, b.r), mul(a.i, b.i)), d), i: div(sub(mul(a.i, b.r), mul(a.r, b.i)), d) };
 }

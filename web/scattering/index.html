@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><ellipse cx='8' cy='8' rx='7' ry='3' fill='%23a8d672'/></svg>">
 <title>Flatten an ice crystal: FP64 vs FP128</title>
-<meta name="description" content="Sunlight hits a flat ice crystal. Standard double precision says millions of times more light came out than went in. Quad precision (FP128) keeps it exact, live on your GPU.">
-<meta property="og:title" content="Flatten an ice crystal. Standard math says it creates light out of thin air.">
+<meta name="description" content="How does a flat ice crystal scatter light? With 16 digits (FP64) the answer never settles, with 34 digits (FP128) it does. The same calculation twice, live on your GPU.">
+<meta property="og:title" content="Flatten an ice crystal. With 16 digits, light comes out of thin air.">
 <meta property="og:description" content="FP64 vs FP128, live on your own GPU in the browser.">
 <style>
 :root {
@@ -60,13 +60,13 @@ summary { cursor: pointer; font-weight: 600; font-size: 15px; color: var(--dim);
 summary:hover { color: var(--text); }
 .details-body { margin-top: 16px; display: grid; grid-template-columns: 1.2fr 1fr; gap: 20px; align-items: start; }
 #polar { aspect-ratio: 7 / 4; }
+#triesTitle { margin-top: 34px; }
+#tries { aspect-ratio: auto; height: 300px; touch-action: pan-y; }
+#tryText { margin: 8px 0 0; font-size: 15px; font-variant-numeric: tabular-nums; }
+.key { display: inline-block; width: 18px; height: 6px; border-radius: 3px; background: currentColor; margin: 0 6px 3px 2px; }
+.key.bad { height: 3px; }
 .tech-stats { font-size: 14px; color: var(--dim); font-variant-numeric: tabular-nums; line-height: 1.7; }
 .tech-stats strong { color: var(--text); }
-button {
-  margin-top: 12px; font: inherit; font-size: 14px; font-weight: 600; color: var(--text);
-  background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px; cursor: pointer;
-}
-button:hover { border-color: var(--good); color: var(--good); }
 #error { border-left: 3px solid var(--bad); padding: 4px 0 4px 14px; margin: 16px 0; }
 [hidden] { display: none !important; }
 
@@ -77,13 +77,13 @@ button:hover { border-color: var(--good); color: var(--good); }
 </head>
 <body>
 <main>
-  <h1>Flatten an ice crystal.<br>Standard math says it creates light out of thin air.</h1>
-  <p>Sunlight hits a pure ice crystal. Because clear ice absorbs no light, <strong>100% of the light it blocks must bounce back out</strong>. Flatten the crystal, and standard double precision (<code>FP64</code>) breaks that rule by millions of times. Quad precision (<code>FP128</code>) gets it right, live on your GPU.</p>
+  <h1>Flatten an ice crystal.<br>With 16 digits, light comes out of thin air.</h1>
+  <p>Clear ice absorbs no light, so <strong>all the light that a crystal takes out of a sunbeam must come out again</strong>. This page computes how a crystal scatters light, twice, with the same code: once with 16 digits (<code>FP64</code>) and once with 34 digits (<code>FP128</code>), live on your GPU. Both work for round crystals. Flatten it and see what happens.</p>
   <p id="error" hidden></p>
 
   <div class="slider-box">
-    <label><b>Flatness <output id="epsText"></output></b><input id="eps" type="range" min="1.0" max="6.0" step="0.25" value="5.0"></label>
-    <div class="slider-ends"><span>Round ice ball (1:1)</span><span>Thin flat plate (6:1)</span></div>
+    <label><b>Flatness <output id="epsText"></output></b><input id="eps" type="range" min="1.0" max="4.0" step="0.25" value="4.0"></label>
+    <div class="slider-ends"><span>Round ice ball (1:1)</span><span>Flat plate (4:1)</span></div>
   </div>
 
   <div class="grid">
@@ -91,7 +91,7 @@ button:hover { border-color: var(--good); color: var(--good); }
       <canvas id="crystal" width="520" height="390"></canvas>
       <figcaption>
         <div class="cap-label">The ice crystal</div>
-        <div class="cap-big" id="shapeLabel">5:1 flat plate</div>
+        <div class="cap-big" id="shapeLabel">4:1 flat plate</div>
         <div class="cap-sub">Sunlight arrives from the left</div>
       </figcaption>
     </figure>
@@ -99,8 +99,8 @@ button:hover { border-color: var(--good); color: var(--good); }
     <figure>
       <canvas id="view64" width="520" height="390"></canvas>
       <figcaption>
-        <div class="cap-label">Standard math (FP64, 16 digits)</div>
-        <div class="cap-big" id="val64">—</div>
+        <div class="cap-label">Double precision (FP64, 16 digits)</div>
+        <div class="cap-big" id="val64">…</div>
         <div class="cap-sub" id="sub64">Computing…</div>
       </figcaption>
     </figure>
@@ -109,26 +109,34 @@ button:hover { border-color: var(--good); color: var(--good); }
       <canvas id="view128" width="520" height="390" class="good-border"></canvas>
       <figcaption>
         <div class="cap-label">Quad precision (FP128, 34 digits)</div>
-        <div class="cap-big good" id="val128">—</div>
+        <div class="cap-big good" id="val128">…</div>
         <div class="cap-sub" id="sub128">Computing…</div>
       </figcaption>
     </figure>
   </div>
 
+  <h2 id="triesTitle">Every try, from few waves to many</h2>
+  <p>The answer is a sum of waves. With more of them, it should settle: the line should climb to 100% and stay there. <span class="key good"></span><b>FP128</b> does. <span class="key bad"></span><b>FP64</b> follows it at first, and then its rounding errors take over.</p>
+  <canvas id="tries" role="img"></canvas>
+  <p id="tryText" class="dim"></p>
   <p id="speed" aria-live="polite">Starting…</p>
 
   <div class="text">
     <section>
-      <h2>Why does standard math break?</h2>
-      <p>Computing how a flat plate scatters light requires solving a tightly coupled system of equations whose numbers span dozens of orders of magnitude. Once rounding error eats all 16 digits of a normal double-precision number, the answer explodes.</p>
+      <h2>Why are 16 digits not enough?</h2>
+      <p>Each wave needs integrals in which huge numbers almost cancel. The flatter the crystal, the more waves it needs, and the larger these numbers get. At some point, the small rest is lost in the rounding errors, and the answer flies apart. With 34 digits, it settles before that happens.</p>
+    </section>
+    <section>
+      <h2>Is this fair to FP64?</h2>
+      <p>We tried. Both sides use the same formulas, chosen because they lose few digits, and FP64 shows the best of all its tries. Up to about 2.5:1, it is all you need. There are also special FP64 methods for exactly this shape that work here, for example in <a href="https://github.com/JuliaRemoteSensing/TransitionMatrices.jl">TransitionMatrices.jl</a>. More digits make the usual method work without them.</p>
     </section>
     <section>
       <h2>Why does this matter?</h2>
-      <p>Weather and climate models rely on these ice-crystal calculations. Popular Python tools like <code>pytmatrix</code> wrap NASA's FP64 code and fail on large flat plates. On a consumer GPU, <a href="https://github.com/rudygt/crtblas">crtblas</a> (<code>pip install crtblas</code>) runs FP128 crystal batches 3–4.5&times; faster than NASA's CPU FP128 code.</p>
+      <p>Satellites, weather radars and climate models need to know how ice crystals scatter light. Popular tools like <code>pytmatrix</code> use NASA's FP64 code and <a href="https://github.com/jleinonen/pytmatrix/issues/28">fail on large flat crystals</a>. In our test with 16 crystals, FP128 with crtblas on a consumer GPU was 3 to 4.5 times faster than NASA's FP128 code on the CPU.</p>
     </section>
     <section>
       <h2>How can a GPU do 34-digit math?</h2>
-      <p>No GPU has quad-precision hardware. <a href="https://github.com/rudygt/crtblas">crtblas</a> splits every number into 34 small remainders, multiplies them with fast 8-bit integer units, and reconstructs the exact sum. Also try the <a href="../">fog demo</a>.</p>
+      <p>No GPU has quad-precision hardware. <a href="https://github.com/rudygt/crtblas">crtblas</a> splits every number into 34 small remainders, multiplies them with fast 8-bit integer units, and reconstructs the exact sum. It works from Python too: <code>pip install crtblas</code>. Also try the <a href="../">fog demo</a>.</p>
     </section>
   </div>
 
@@ -137,9 +145,7 @@ button:hover { border-color: var(--good); color: var(--good); }
     <div class="details-body">
       <canvas id="polar" width="700" height="400"></canvas>
       <div class="tech-stats">
-        <div id="techText">Open to inspect exact T-matrix diagnostics.</div>
-        <button id="issueBtn" type="button">Test pytmatrix issue #28 (x = 20, 3:1)</button>
-        <button id="resetBtn" type="button">Back to x = 12 slider</button>
+        <div id="techText"></div>
       </div>
     </div>
   </details>

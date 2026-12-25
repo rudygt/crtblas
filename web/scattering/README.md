@@ -1,16 +1,17 @@
-# Flat Ice Crystal Light Scattering (WebGPU `FP128` Demo)
+# Flat ice crystal demo
 
-Interactive browser demo of Waterman's Extended Boundary Condition Method (T-matrix) for face-on illumination of an oblate ice spheroid (refractive index `m = 1.311`, zero absorption, azimuthal mode `m = 1`).
+How does a flat ice crystal scatter light? The page runs the same calculation in `FP64` and in `FP128`. Up to an axis ratio of about 2.5:1, both settle on the same answer. For flatter crystals, `FP64` never settles, and `FP128` does.
 
-- **`f128.js`** — Self-contained 128-bit mantissa floating-point arithmetic (arbitrary exponent range, zero overflow/underflow for spherical Hankel functions) with exact IEEE-754 `binary128` pack/unpack for [`../crtblas-webgpu.js`](../crtblas-webgpu.js).
-- **`tmatrix.js`** — Runs the identical `m = 1` T-matrix calculation in both `FP64` and `FP128`, offloading the 8 quadrature matrix products to the visitor's GPU via `../crtblas-webgpu.js` (`f128`) and solving `Q * u = v_inc` with power-of-2 equilibrated iterative refinement (falling back to exact `FP128` LU if needed).
-- **`index.html`, `demo.js`** — Live cross-section, polar scattering plot (`log₁₀` scale), and exact energy-conservation readout (`C_sca == C_ext`).
+- `tmatrix.js`: the T-matrix method for light along the axis of an oblate spheroid (size parameter 25, refractive index 1.311). One code for both precisions.
+- `f128.js`: `FP128` numbers on the CPU, with 128 bits and any exponent.
+- `gpu.js`: the matrix products in `FP128` on the GPU, with [`../crtblas-webgpu.js`](../crtblas-webgpu.js).
+- `demo.js`, `index.html`: the page.
 
-## Run locally
+To try it, run `python3 -m http.server -d web` and open `http://localhost:8000/scattering/`. Without WebGPU, everything runs on the CPU.
 
-```bash
-python3 -m http.server -d web
-# open http://localhost:8000/scattering/
-```
+## Is it fair to `FP64`?
 
-Requires no build step and no Zig/WASM toolchain. Falls back to CPU `f128` if WebGPU is unavailable.
+- Both sides use the same formulas ([Somerville, Auguié and Le Ru, 2011](https://doi.org/10.1364/OL.36.003482)), the same points and the same solver. These formulas lose fewer digits than the usual ones.
+- The page tries all orders and shows the best `FP64` result, although only the `FP128` result can tell which one that is.
+- "Settled" means that one more order changes the extinction and the scattering by less than 0.1 %. NASA's program and pytmatrix stop in a similar way.
+- Some `FP64` methods for spheroids avoid the problem, for example `stable = true` in [TransitionMatrices.jl](https://github.com/JuliaRemoteSensing/TransitionMatrices.jl). The page says so.

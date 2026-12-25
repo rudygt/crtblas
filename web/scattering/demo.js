@@ -1,31 +1,19 @@
 import { CrtGpu } from "../crtblas-webgpu.js";
-import { chooseParams, spheroidContour, solveTmatrix64, solveTmatrix128 } from "./tmatrix.js";
+import { onGpu } from "./gpu.js";
+import { INDEX, SIZE, difference, double, integrals, largestOrder, onCpu, pattern, quad, settles, tries } from "./tmatrix.js";
 
 const $ = (id) => document.getElementById(id);
 
-let currentSize = 12;
-let gpu = null;
-let gpuLabel = "CPU fallback (no WebGPU)";
+let gpu = null, gpuLabel = "";
 try {
   gpu = await CrtGpu.create("f128");
-  const desc = gpu.info.description || [gpu.info.vendor, gpu.info.architecture].filter(Boolean).join(" ");
-  gpuLabel = desc ? `your GPU (${desc})` : "your GPU";
+  gpuLabel = gpu.info.description || [gpu.info.vendor, gpu.info.architecture].filter(Boolean).join(" ");
 } catch (err) {
-  $("error").textContent = `WebGPU is unavailable (${err.message}). Running the 34-digit math on the CPU instead — same answer, just slower.`;
+  $("error").textContent = `WebGPU is unavailable (${err.message}), so this runs on your CPU. The answer is the same, it only takes longer.`;
   $("error").hidden = false;
 }
 
-function fmtFactor(x) {
-  if (!Number.isFinite(x)) return "∞";
-  if (x >= 1e9) return `${(x / 1e9).toFixed(1)} billion`;
-  if (x >= 1e6) return `${(x / 1e6).toFixed(1)} million`;
-  if (x >= 1e4) return Math.round(x).toLocaleString("en-US");
-  if (x >= 100) return x.toFixed(0);
-  if (x >= 10) return x.toFixed(1);
-  return x.toFixed(2);
-}
-
-function drawCrystalBase(ctx, W, H, cx, cy, size, eps, strokeColor) {
+function drawCrystalBase(ctx, cx, cy, eps, strokeColor) {
   // Incoming sunlight beam from the left (face-on)
   const grad = ctx.createLinearGradient(0, cy, cx, cy);
   grad.addColorStop(0, "rgba(217,236,255,0.06)");
@@ -52,10 +40,8 @@ function drawCrystalBase(ctx, W, H, cx, cy, size, eps, strokeColor) {
   ctx.lineTo(cx - 110, cy + 6);
   ctx.fill();
 
-  const { a, c } = spheroidContour(size, eps);
-  const scale = Math.min(110 / a, 68 / Math.max(c, 1e-6)) * (0.76 + 0.24 * (size / 20));
-  const rx = Math.max(5, c * scale);
-  const ry = Math.max(14, a * scale);
+  const a = Math.cbrt(eps), c = a / eps; // the volume stays the same
+  const scale = Math.min(110 / a, 68 / c), rx = c * scale, ry = a * scale;
 
   const ice = ctx.createRadialGradient(cx - rx * 0.22, cy - ry * 0.25, 2, cx, cy, ry);
   ice.addColorStop(0, "rgba(230,246,255,0.95)");
@@ -70,16 +56,16 @@ function drawCrystalBase(ctx, W, H, cx, cy, size, eps, strokeColor) {
   ctx.stroke();
 }
 
-function drawInputCrystal(canvas, size, eps) {
+function drawInputCrystal(canvas, eps) {
   const ctx = canvas.getContext("2d");
   const W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
-  drawCrystalBase(ctx, W, H, W * 0.54, H * 0.5, size, eps, "rgba(217,236,255,0.85)");
+  drawCrystalBase(ctx, W * 0.54, H * 0.5, eps, "rgba(217,236,255,0.85)");
 }
 
-// Draw scattered light rays using the TRUE FP128 angular pattern as the reference brightness scale.
-// When FP64 explodes, rays blast past the panel border in coral red so the failure reads instantaneously.
-function drawScatteredPanel(canvas, size, eps, intensity, refIntensity, broken, isGood) {
+// The scattered light in each direction. The FP128 result gives the scale, and for FP64 also a green outline to compare.
+function drawScatteredPanel(canvas, eps, intensity, refIntensity, state) {
+  const broken = state === "bad", isGood = state === "good";
   const ctx = canvas.getContext("2d");
   const W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
@@ -94,7 +80,7 @@ function drawScatteredPanel(canvas, size, eps, intensity, refIntensity, broken, 
   const span = Math.max(hi - lo, 1);
   const maxLen = Math.min(W, H) * 0.44;
 
-  // Soft outer glow when FP64 is completely exploded
+  // Soft outer glow when FP64 is wrong
   if (broken) {
     const boom = ctx.createRadialGradient(cx, cy, 8, cx, cy, maxLen * 1.18);
     boom.addColorStop(0, "rgba(240,138,108,0.52)");
@@ -104,28 +90,19 @@ function drawScatteredPanel(canvas, size, eps, intensity, refIntensity, broken, 
     ctx.fillRect(0, 0, W, H);
   }
 
-  // Smooth filled scattering halo
-  ctx.save();
-  ctx.beginPath();
-  for (let a = 0; a < intensity.length; ++a) {
-    const lv = Math.log10(Math.max(intensity[a], 1e-30));
-    const norm = Math.max(0, (lv - lo) / span);
-    const len = 18 + Math.pow(Math.min(norm, 1.55), 1.15) * maxLen;
-    const th = (Math.PI * a) / 180;
-    const x = cx + Math.cos(th) * len, y = cy - Math.sin(th) * len;
-    if (a === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  }
-  for (let a = intensity.length - 1; a >= 0; --a) {
-    const lv = Math.log10(Math.max(intensity[a], 1e-30));
-    const norm = Math.max(0, (lv - lo) / span);
-    const len = 18 + Math.pow(Math.min(norm, 1.55), 1.15) * maxLen;
-    const th = (Math.PI * a) / 180;
-    ctx.lineTo(cx + Math.cos(th) * len, cy + Math.sin(th) * len);
-  }
-  ctx.closePath();
+  const trace = (values) => {
+    ctx.beginPath();
+    for (let i = 0; i < 2 * values.length; ++i) {
+      const a = Math.min(i, 2 * values.length - 1 - i), side = i < values.length ? -1 : 1;
+      const norm = Math.max(0, (Math.log10(Math.max(values[a], 1e-30)) - lo) / span);
+      const len = 18 + Math.pow(Math.min(norm, 1.55), 1.15) * maxLen, th = (Math.PI * a) / 180;
+      ctx.lineTo(cx + Math.cos(th) * len, cy + side * Math.sin(th) * len);
+    }
+    ctx.closePath();
+  };
+  trace(intensity);
   ctx.fillStyle = broken ? "rgba(240,138,108,0.18)" : isGood ? "rgba(168,214,114,0.14)" : "rgba(233,196,106,0.15)";
   ctx.fill();
-  ctx.restore();
 
   // Crisp rays every 3 degrees
   for (let a = 0; a < intensity.length; a += 3) {
@@ -151,7 +128,13 @@ function drawScatteredPanel(canvas, size, eps, intensity, refIntensity, broken, 
 
   // Draw the ice crystal on top
   const stroke = broken ? "#f08a6c" : isGood ? "#a8d672" : "#e9c46a";
-  drawCrystalBase(ctx, W, H, cx, cy, size, eps, stroke);
+  drawCrystalBase(ctx, cx, cy, eps, stroke);
+  if (intensity !== refIntensity && !isGood) {
+    trace(refIntensity);
+    ctx.strokeStyle = "#a8d672";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
 }
 
 function drawPolar(canvas, i64, i128) {
@@ -198,78 +181,132 @@ function drawPolar(canvas, i64, i128) {
   plot(i64, "#f08a6c", 2.0, [6, 4]);
 }
 
-function describeLightBalance(r) {
-  if (!Number.isFinite(r.csca) || !Number.isFinite(r.cext)) {
-    return { cls: "bad", big: "Math failed", sub: "Division by zero / infinity", broken: true };
+const LOW = -100, HIGH = 300; // percent
+
+// Every try of both, compared with the final answer. `at` is the number of waves under the mouse pointer.
+function drawTries({ f64, f128, end, best }, at = null) {
+  const canvas = $("tries"), ctx = canvas.getContext("2d"), W = canvas.clientWidth, H = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.scale(dpr, dpr);
+  ctx.font = "13px system-ui, sans-serif";
+  const left = 56, right = 16, top = 14, bottom = 42, first = f128[0].order, last = end.order;
+  const X = (order) => left + ((order - first) / (last - first)) * (W - left - right);
+  const Y = (percent) => top + ((HIGH - percent) / (HIGH - LOW)) * (H - top - bottom);
+  const percent = (x) => (100 * x.extinction) / end.extinction;
+
+  ctx.fillStyle = "rgba(240,138,108,0.10)";
+  ctx.fillRect(left, Y(0), W - left - right, Y(LOW) - Y(0));
+  ctx.lineWidth = 1;
+  ctx.textAlign = "right";
+  for (let p = LOW; p <= HIGH; p += 100) {
+    ctx.strokeStyle = p === 100 ? "rgba(163,173,154,0.55)" : "rgba(163,173,154,0.18)";
+    ctx.beginPath(); ctx.moveTo(left, Y(p)); ctx.lineTo(W - right, Y(p)); ctx.stroke();
+    ctx.fillStyle = "#a3ad9a";
+    ctx.fillText(`${p}%`.replace("-", "\u2212"), left - 8, Y(p) + 4);
   }
-  if (r.cext <= 0 || r.relErr > 0.5) {
-    const ratio = r.cext > 0 ? r.csca / r.cext : r.relErr;
-    return {
-      cls: "bad",
-      big: `${fmtFactor(Math.abs(ratio))}× more light out`,
-      sub: r.cext <= 0 ? "Negative energy removed — completely broken" : "than went in — completely broken",
-      broken: true,
-    };
+  ctx.textAlign = "center";
+  for (let n = 10; n <= last; n += 10) ctx.fillText(n, X(n), H - bottom + 18);
+  ctx.fillText("Number of waves", (left + W - right) / 2, H - 6);
+  ctx.textAlign = "left";
+  ctx.fillText("Below 0%, the crystal creates light", left + 10, Y(LOW) - 10);
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(left, top, W - left - right, H - top - bottom); ctx.clip();
+  for (const [list, color, width] of [[f128, "rgba(168,214,114,0.6)", 7], [f64, "#f08a6c", 2]]) {
+    ctx.strokeStyle = ctx.fillStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    for (const x of list) ctx.lineTo(X(x.order), Y(Math.min(Math.max(percent(x), -1e5), 1e5)));
+    ctx.stroke();
   }
-  if (r.relErr > 0.01) {
-    return {
-      cls: "warn",
-      big: `${((100 * r.csca) / r.cext).toFixed(1)}% of sunlight`,
-      sub: "Starting to lose accuracy",
-      broken: false,
-    };
-  }
-  const pct = (100 * r.csca) / r.cext;
-  const digits = Math.max(2, Math.min(6, Math.floor(-Math.log10(Math.max(r.relErr, 1e-12)))));
-  return {
-    cls: "good",
-    big: `${pct.toFixed(Math.min(3, Math.max(1, digits - 2)))}%`,
-    sub: r.relErr < 1e-12 ? "exact match — all sunlight accounted for" : "all sunlight accounted for",
-    broken: false,
+  for (const x of f64) { ctx.beginPath(); ctx.arc(X(x.order), Y(percent(x)), 3, 0, 2 * Math.PI); ctx.fill(); }
+  ctx.strokeStyle = "#e9ede4";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(X(best.order), Y(percent(best)), 7, 0, 2 * Math.PI); ctx.stroke();
+  if (at !== null) { ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(X(at), top); ctx.lineTo(X(at), H - bottom); ctx.stroke(); }
+  ctx.restore();
+
+  const text = (x) => `${Number(percent(x).toPrecision(4)).toLocaleString("en-US")}%`;
+  $("tryText").textContent = at === null
+    ? `The circle marks the best FP64 try, with ${best.order} waves. Point at the chart to read each try.`
+    : `${at} waves: FP64 ${text(f64[at - first])}, FP128 ${text(f128[at - first])}`;
+  canvas.setAttribute("aria-label", `Tries with ${first} to ${last} waves. FP128 ends at 100%. The best FP64 try is at ${text(best)}, and its last one at ${text(f64.at(-1))}.`);
+  canvas.onpointermove = (e) => {
+    const n = Math.round(first + ((e.offsetX - left) / (W - left - right)) * (last - first));
+    drawTries(shown, Math.min(Math.max(n, first), last));
   };
+  canvas.onpointerleave = () => drawTries(shown);
+}
+
+// How far off an answer is, and how much of the light comes out again
+const percent = (x) => `${(100 * x).toFixed(x < 0.01 ? 2 : x < 0.1 ? 1 : 0)}%`;
+const lightOut = ({ scattering, extinction }) => {
+  const out = scattering / extinction;
+  return Math.abs(out - 1) < 5e-6 ? "100.000% of the light comes out, as it must" : `${(100 * out).toFixed(1)}% of the light comes out`;
+};
+
+const results = new Map(); // by flatness
+let shown = null;
+
+async function calculate(eps) {
+  const last = largestOrder(eps), t0 = performance.now();
+  const f64 = tries(await integrals(double, eps, onCpu(double)), last), t1 = performance.now();
+  let gpuTime = 0;
+  const multiply = gpu && (async (jobs) => {
+    const start = performance.now(), products = await onGpu(gpu)(jobs);
+    gpuTime = performance.now() - start;
+    return products;
+  });
+  const f128 = tries(await integrals(quad, eps, multiply || onCpu(quad)), last), t2 = performance.now(), end = f128.at(-1);
+  // FP64 may show the best of all its tries, although only FP128 can tell which one that is
+  const best = f64.reduce((a, b) => (difference(b, end) < difference(a, end) ? b : a));
+  return { eps, f64, f128, end, best, time64: t1 - t0, time128: t2 - t1, gpuTime };
 }
 
 async function update() {
-  const eps = Number($("eps").value);
-  const size = currentSize;
-  const { nmax, ng } = chooseParams(size, eps);
+  const eps = Number($("eps").value), name = `${eps} : 1`;
+  $("epsText").textContent = eps === 1 ? "1 : 1 (round ball)" : name;
+  $("shapeLabel").textContent = eps === 1 ? "Round ice ball" : `${eps}:1 flat plate`;
+  drawInputCrystal($("crystal"), eps);
+  if (!results.has(eps)) {
+    $("speed").textContent = "Computing…";
+    await new Promise((done) => setTimeout(done)); // show this before the calculation starts
+    results.set(eps, await calculate(eps));
+  }
+  const { f64, f128, end, best, time64, time128, gpuTime } = (shown = results.get(eps));
 
-  $("epsText").textContent = eps === 1 ? "1:1 (round ball)" : `${eps.toFixed(eps % 1 === 0 ? 0 : 2)} : 1`;
-  $("shapeLabel").textContent = eps === 1 ? "Round ice ball" : `${eps.toFixed(eps % 1 === 0 ? 0 : 2)}:1 flat plate${size === 20 ? " (x=20)" : ""}`;
-  $("speed").textContent = "Computing…";
+  const off = difference(best, end), stops = settles(f64), good = stops && off < 0.002, state = good ? "good" : off < 0.01 ? "warn" : "bad";
+  $("view64").className = good ? "good-border" : state === "bad" ? "bad-border" : "";
+  $("val64").className = `cap-big ${state}`;
+  $("val64").textContent = good ? "Settled" : `${percent(off)} off`;
+  $("sub64").textContent = good ? lightOut(best) : `Best of ${f64.length} tries${stops ? "" : ", and it never settles"}. ${lightOut(best)}.`;
+  const good128 = settles(f128, 1e-4);
+  $("view128").className = good128 ? "good-border" : "bad-border";
+  $("val128").className = `cap-big ${good128 ? "good" : "bad"}`;
+  $("val128").textContent = good128 ? "Settled" : "Not settled";
+  $("sub128").textContent = lightOut(end);
 
-  drawInputCrystal($("crystal"), size, eps);
-  const r64 = solveTmatrix64(size, eps, nmax, ng);
-  const r128 = await solveTmatrix128(size, eps, nmax, ng, gpu);
+  const right = pattern(end), tried = pattern(best);
+  drawScatteredPanel($("view64"), eps, tried, right, state);
+  drawScatteredPanel($("view128"), eps, right, right, good128 ? "good" : "bad");
+  drawPolar($("polar"), tried, right);
+  drawTries(shown);
 
-  const b64 = describeLightBalance(r64);
-  const b128 = describeLightBalance(r128);
+  const speed = $("speed");
+  speed.innerHTML = `All ${f128.length} tries took <strong>${(time128 / 1000).toFixed(2)} s</strong> in FP128 and ${(time64 / 1000).toFixed(2)} s in FP64.`;
+  if (gpu) speed.append(` ${gpuTime.toFixed(0)} ms of that went to the matrix products on your GPU${gpuLabel && ` (${gpuLabel})`}.`);
 
-  $("view64").className = b64.broken ? "bad-border" : b64.cls === "good" ? "good-border" : "";
-  $("val64").className = `cap-big ${b64.cls}`;
-  $("val64").textContent = b64.big;
-  $("sub64").textContent = b64.sub;
-
-  $("view128").className = b128.broken ? "bad-border" : "good-border";
-  $("val128").className = `cap-big ${b128.cls}`;
-  $("val128").textContent = b128.big;
-  $("sub128").textContent = b128.broken ? "Past FP128's 34-digit limit too" : b128.sub;
-
-  drawScatteredPanel($("view64"), size, eps, r64.intensity, r128.intensity, b64.broken, b64.cls === "good");
-  drawScatteredPanel($("view128"), size, eps, r128.intensity, r128.intensity, b128.broken, !b128.broken);
-  drawPolar($("polar"), r64.intensity, r128.intensity);
-
-  const timing = gpu
-    ? `<strong>${r128.stats.gpuMs.toFixed(1)} ms</strong> on ${gpuLabel} (${r128.ms.toFixed(0)} ms including setup; FP64: ${r64.ms.toFixed(1)} ms).`
-    : `Solved in <strong>${r128.ms.toFixed(0)} ms</strong> on ${gpuLabel} (FP64: ${r64.ms.toFixed(1)} ms).`;
-  $("speed").innerHTML = `Quad-precision solve: ${timing}`;
-
+  const c = SIZE / Math.cbrt(eps * eps), micrometers = (x) => ((2 * x * 0.5) / (2 * Math.PI)).toFixed(1);
+  const numbers = (x) => `<code>N = ${x.order}</code>, <code>C_ext = ${x.extinction.toPrecision(7)}</code>, <code>C_sca = ${x.scattering.toPrecision(7)}</code>`;
   $("techText").innerHTML =
-    `<strong>Model:</strong> oblate spheroid, refractive index <code>m = 1.311</code>, face-on (<code>m = 1</code>), size parameter <code>x = ${size}</code>, axis ratio <code>${eps.toFixed(2)}:1</code>.<br>` +
-    `<strong>Discretization:</strong> order <code>N = ${nmax}</code>, <code>${ng}</code> Gauss-Legendre nodes, matrix <code>${2 * nmax}×${2 * nmax}</code>.<br>` +
-    `<strong>FP64:</strong> <code>C_sca = ${Number.isFinite(r64.csca) ? r64.csca.toExponential(3) : "NaN"}</code>, <code>C_ext = ${Number.isFinite(r64.cext) ? r64.cext.toExponential(3) : "NaN"}</code>, conservation err <code>${r64.relErr.toExponential(1)}</code>, est. cond <code>${Number.isFinite(r64.condEst) ? r64.condEst.toExponential(1) : "∞"}</code>.<br>` +
-    `<strong>FP128:</strong> <code>C_sca = ${r128.csca.toExponential(4)}</code>, <code>C_ext = ${r128.cext.toExponential(4)}</code>, conservation err <code>${r128.relErr.toExponential(1)}</code>, ${r128.stats.usedExactLu ? "exact FP128 LU" : `${r128.stats.refineSteps} refine steps`}.<br>` +
-    `<span style="color:var(--good)">Green solid</span> = FP128 · <span style="color:var(--bad)">Red dashed</span> = FP64 (log<sub>10</sub> scale, clamped at border).`;
+    `<strong>Crystal:</strong> oblate spheroid, axis ratio <code>${eps}:1</code>, size parameter <code>x = ${SIZE}</code> (sphere with the same volume), refractive index <code>${INDEX}</code>, light along the axis. In green light (0.5 µm), it is ${micrometers(eps * c)} µm wide and ${micrometers(c)} µm thick.<br>` +
+    `<strong>Method:</strong> T-matrix (EBCM) with the <a href="https://doi.org/10.1364/OL.36.003482">integrals of Somerville, Auguié and Le Ru</a>, which lose fewer digits than the usual ones. Orders ${f128[0].order} to ${end.order}, ${end.order + 14} points on half of the surface. Both sides solve the linear system in FP64, because only the integrals need more digits.<br>` +
+    `<strong>Settled</strong> means that one more order changes both cross sections by less than 0.1%.<br>` +
+    `<strong>FP64, best try:</strong> ${numbers(best)}.<br>` +
+    `<strong>FP128:</strong> ${numbers(end)}, last change <code>${difference(end, f128.at(-2)).toExponential(0)}</code>.<br>` +
+    `<span style="color:var(--good)">Green solid</span> = FP128 · <span style="color:var(--bad)">Red dashed</span> = FP64 (log<sub>10</sub> scale).`;
 }
 
 let running = false, wanted = false;
@@ -290,19 +327,6 @@ async function schedule() {
   running = false;
 }
 
-$("eps").addEventListener("input", () => {
-  currentSize = 12;
-  schedule();
-});
-$("issueBtn").addEventListener("click", () => {
-  currentSize = 20;
-  $("eps").value = "3.0";
-  schedule();
-});
-$("resetBtn").addEventListener("click", () => {
-  currentSize = 12;
-  $("eps").value = "5.0";
-  schedule();
-});
-
+$("eps").addEventListener("input", schedule);
+window.addEventListener("resize", () => shown && drawTries(shown));
 schedule();
