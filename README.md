@@ -103,6 +103,8 @@ RTX 4070 Ti SUPER, GPU time without transfers:
 | **`FP128` with `crtblas`** | **`1.508533464e-23`** |
 | Theory | `1.508533465e-23` |
 
+**A complete program:** [examples/scattering.py](examples/scattering.py) calculates how small particles such as ice crystals scatter light. It has the interface of pytmatrix, but flat and long particles can be more than twice as large, because the critical part is computed in `FP128`. See [Light scattering by small particles](docs/scattering.md).
+
 [All benchmarks](docs/benchmarks.md) cover more sizes, the GTX 1080, an AMD integrated GPU, complete PySCF runs and how everything was measured.
 
 ## C and C++
@@ -149,6 +151,7 @@ The GPU must support `shaderFloat64`, `shaderInt64` and hardware integer dot pro
 - [Python guide](docs/python.md)
 - [Julia guide](julia/README.md)
 - [Accelerating existing programs](docs/blas.md)
+- [Light scattering by small particles](docs/scattering.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Accuracy and numerical contract](docs/accuracy.md)
 - [How it works, and references](docs/algorithm.md)
