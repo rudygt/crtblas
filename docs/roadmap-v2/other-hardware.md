@@ -1,0 +1,56 @@
+# Other hardware
+
+The method fits every unit that multiplies small integers and returns **exact 32-bit sums**. That is the first thing to check. Many AI chips only return results rounded to 8 bits, and those are useless here.
+
+Nothing on this page was tested with `crtblas`. The speeds are calculated from numbers that others published: 2 × (INT8 multiply-adds per second) / 34 for FP128, and / 16 for FP64. They leave out the split and the reconstruction.
+
+## Worth a try
+
+| Hardware | Exact 32-bit sums | FP128, calculated | Programmed with |
+| --- | --- | --- | --- |
+| Apple M5 GPU | Yes, `matmul2d` in Metal takes INT8 matrices and returns INT32 | 2600 GFLOPS on an M5 Max, and 5500 in FP64 | Metal, from macOS 26 on |
+| Apple M4 CPU | Yes, `SMOPA` instruction of its matrix unit (SME) | 120 GFLOPS | C and assembly |
+| Intel Xeon with AMX | Yes | 60 GFLOPS per core and GHz | C |
+| NPU of the RK3588 (Orange Pi 5, Rock 5) | Yes, mode `INT8_MM_INT8_TO_INT32` | 46 GFLOPS | Rockchip's library, or the open Linux driver `rocket` |
+| NPU in AMD Ryzen AI | Yes, `mlir-aie` has kernels from INT8 and INT16 to INT32 | No reliable measurement found | `mlir-aie` |
+| Google TPU | Yes, Google's `aqt` library uses such products | Not calculated | JAX |
+
+- **Apple M5** is the most interesting one. Apple GPUs have no FP64 at all, so both formats would be new there. The speed comes from [measurements of one user](https://github.com/Samuel-Tucker/m5-max-128gb-physics): 4096 × 4096 × 4096 in 1.57 ms. [A pull request for Metal.jl](https://github.com/JuliaGPU/Metal.jl/pull/780) shows how to call the unit. It needs a Metal version of the library, which `ROADMAP.md` on `feat/khr-coopmat` already lists as a possible separate project. That entry was written with the M2 in mind, and the M5 changes the picture.
+- **Apple M1 to M4** have no such unit in the GPU. On the M4, the matrix unit of the CPU looks like a better target than the GPU, and it would be part of the [CPU backend](cpu.md). The speed is calculated from [measurements by the University of Jena](https://scalable.uni-jena.de/opt/sme/micro.html).
+- **Intel AMX** can be rented in most clouds. On paper, a few cores are enough to pass a GTX 1080 in FP128. A paper on FP64 products with AMX ([arXiv 2609.04663](https://arxiv.org/abs/2609.04663)) works with reduced accuracy and does not cover FP128.
+- **RK3588:** the speed comes from the [benchmarks of `rk-llama.cpp`](https://github.com/Mojo24x7/rk-llama.cpp) (1024 × 768 × 2048 in 2.06 ms). The GPU of the same chip becomes usable with [step 1](gpus.md#step-1-fp128-without-fp64).
+
+## Not worth the time
+
+- **NVIDIA CMP mining cards:** cheap, but their INT8 dot product is slowed down about 16 times ([llama.cpp issue 24616](https://github.com/ggml-org/llama.cpp/issues/24616)).
+- **NPUs that only return rounded 8-bit results.**
+- **Separate CUDA, HIP or OpenCL versions.** Vulkan reaches the same units, and every version has to be tested and maintained.
+- **Racing the vendors in FP64 on new GPUs.** See the next section.
+
+## What the vendors cover
+
+| GPUs | FP64 emulation by the vendor | `crtblas` |
+| --- | --- | --- |
+| GeForce RTX 30, 40, 50 | cuBLAS, from CUDA 13.0 update 2 on | Works, tested on an RTX 4070 Ti SUPER |
+| GeForce GTX 10, GTX 16, RTX 20 | None | GTX 10 works. The others should, but were not tested |
+| Radeon RX 7000, RX 9000 and the newest Ryzen graphics | hipBLASLt | Should work, not tested |
+| Radeon RX 6000 | None | Should work. Tested on Ryzen 7000 graphics, which are of the same generation |
+| Older Radeon cards | None | [Step 2](gpus.md#step-2-13-bit-channels) |
+| Intel Arc B-series | None found, but there is a research project, [OS2-Xe](https://github.com/MacraMacra/OS2-Xe) | Should work, not tested |
+| Intel Arc A-series, Iris Xe, UHD 7xx | None found | [Steps 1](gpus.md#step-1-fp128-without-fp64) and [4](gpus.md#step-4-fp64-products-without-fp64-hardware) |
+
+The GTX 10, GTX 16 and RTX 20 series alone are 11.9% of all graphics cards in the [Steam survey](https://store.steampowered.com/hwsurvey/videocard/) of November 2026. NVIDIA's emulation leaves all of them out.
+
+[GEMMul8](https://github.com/RIKEN-RCCS/GEMMul8) is an open library with a similar method for NVIDIA and AMD, with CUDA and ROCm. It does FP64 but not FP128.
+
+For FP128, a search in December 2026 found no other library that multiplies matrices on a GPU.
+
+## Sources
+
+- cuBLAS, list of supported GPUs: [documentation](https://docs.nvidia.com/cuda/cublas/), [CUDA 13.0 overview](https://developer.nvidia.com/blog/whats-new-and-important-in-cuda-toolkit-13-0)
+- hipBLASLt: [FP64 emulation](https://rocm.docs.amd.com/projects/hipBLASLt/en/develop/how-to/fp-emulation.html)
+- Intel AMX, 2048 INT8 operations per core and cycle: [Intel at Hot Chips 2021](https://edc.intel.com/content/www/us/en/products/performance/benchmarks/hot-chips-2021)
+- AMD NPU kernels: [mlir-aie](https://github.com/Xilinx/mlir-aie)
+- Google: [aqt](https://github.com/google/aqt)
+- RK3588 NPU: [notes on the hardware](https://github.com/gregordinary/rockchip-npu-notes)
+- Papers on the method: [2504.08009](https://arxiv.org/abs/2504.08009) (the original), [2602.02549](https://arxiv.org/abs/2602.02549) (error analysis), [2610.26945](https://arxiv.org/abs/2610.26945) (OS2-Xe)

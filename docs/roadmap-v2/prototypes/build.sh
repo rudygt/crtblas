@@ -1,0 +1,41 @@
+#!/bin/sh
+# Builds the prototypes into build/roadmap-v2/ of the repository.
+#
+#   sh build.sh            for this computer (Linux)
+#   sh build.sh windows    .exe files for Windows, with MinGW-w64 on Linux or WSL2
+#
+# Needs glslangValidator and the Vulkan headers, and for Windows also g++-mingw-w64-x86-64-posix.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+out="$root/build/roadmap-v2"
+local="$root/third_party/vulkan-local/usr"
+headers="$local/include"
+[ -d "$headers/vulkan" ] || headers=/usr/include
+mkdir -p "$out/include"
+ln -sfn "$headers/vulkan" "$out/include/vulkan"
+ln -sfn "$headers/vk_video" "$out/include/vk_video"
+
+python3 "$here/gpu_kernels.py" "$out/kernels"
+cd "$out"
+if [ "${1:-}" = windows ]; then
+    # GCC for Windows can put AVX variables at unaligned addresses (GCC bug 54412): use only unaligned moves.
+    cxx="x86_64-w64-mingw32-g++-posix -O3 -std=c++17 -static -fopenmp -Wa,-muse-unaligned-vector-move"
+    exe=.exe libs=
+    $cxx -Iinclude -c "$here/gpu_bench.cpp" -o gpu_bench.o
+    { echo "LIBRARY vulkan-1.dll"; echo EXPORTS; x86_64-w64-mingw32-nm -u gpu_bench.o | grep -o "vk[A-Z].*"; } > vulkan-1.def
+    x86_64-w64-mingw32-dlltool -d vulkan-1.def -l libvulkan-1.a
+    $cxx gpu_bench.o libvulkan-1.a -o gpu_bench.exe
+else
+    cxx="g++ -O3 -std=c++17 -fopenmp"
+    exe= libs=-ldl
+    vulkan=$(ldconfig -p | awk '/libvulkan\.so\.1/{print $NF; exit}')
+    $cxx -Iinclude "$here/gpu_bench.cpp" "${vulkan:--lvulkan}" -o gpu_bench
+fi
+$cxx -march=haswell "$here/cpu_qgemm.cpp" $libs -o "cpu_qgemm$exe"
+$cxx -march=x86-64 "$here/cpu_channel.cpp" -o "cpu_channel_sse2$exe"
+$cxx -march=haswell "$here/cpu_channel.cpp" -o "cpu_channel_avx2$exe"
+avx512="-march=skylake-avx512 -mavx512vnni"
+$cxx $avx512 "$here/cpu_channel.cpp" -o "cpu_channel_avx512$exe"
+$cxx $avx512 -DUSE_13_BITS "$here/cpu_channel.cpp" -o "cpu_channel_avx512_13$exe"
+echo "Built in $out"

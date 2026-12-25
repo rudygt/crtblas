@@ -1,0 +1,189 @@
+diff --git a/shaders/reconstruct_f128.comp b/shaders/reconstruct_f128.comp
+index c29ac26..47e430e 100644
+--- a/shaders/reconstruct_f128.comp
++++ b/shaders/reconstruct_f128.comp
+@@ -43,16 +43,6 @@ const uint M34_INV[34] = uint[34](
+     111u, 45u, 88u, 83u, 141u, 87u, 8u, 5u, 66u, 50u, 82u, 68u, 32u, 18u, 19u, 60u, 96u
+ );
+ 
+-const double INV_MOD34[34] = double[34](
+-    1.0lf / 256.0lf, 1.0lf / 253.0lf, 1.0lf / 251.0lf, 1.0lf / 249.0lf, 1.0lf / 247.0lf,
+-    1.0lf / 241.0lf, 1.0lf / 239.0lf, 1.0lf / 235.0lf, 1.0lf / 233.0lf, 1.0lf / 229.0lf,
+-    1.0lf / 227.0lf, 1.0lf / 223.0lf, 1.0lf / 217.0lf, 1.0lf / 211.0lf, 1.0lf / 199.0lf,
+-    1.0lf / 197.0lf, 1.0lf / 193.0lf, 1.0lf / 191.0lf, 1.0lf / 181.0lf, 1.0lf / 179.0lf,
+-    1.0lf / 173.0lf, 1.0lf / 167.0lf, 1.0lf / 163.0lf, 1.0lf / 157.0lf, 1.0lf / 151.0lf,
+-    1.0lf / 149.0lf, 1.0lf / 139.0lf, 1.0lf / 137.0lf, 1.0lf / 131.0lf, 1.0lf / 127.0lf,
+-    1.0lf / 113.0lf, 1.0lf / 109.0lf, 1.0lf / 107.0lf, 1.0lf / 103.0lf
+-);
+-
+ // M34_PROD in 6 x 44-bit limbs
+ const int64_t M34_LIMBS[6] = int64_t[6](
+     8465662178560l, 11659363715352l, 5709257379720l, 12441654167410l, 7021664501321l, 33271282367l
+@@ -250,13 +240,13 @@ void main() {
+     uint idx = row * pc.sum_stride + col;
+ 
+     int64_t a0 = 0l, a1 = 0l, a2 = 0l, a3 = 0l, a4 = 0l, a5 = 0l;
+-    double q_over_m = 0.0lf;
++    float q_over_m = 0.0; // the sum is at most 0.19 M away from a multiple of M, so FP32 is enough
+ 
+     // Channel 0 (mod 256)
+     {
+         uint ur = uint(sums[idx]) & 255u;
+         int64_t q = int64_t((ur * M34_INV[0]) & 255u);
+-        q_over_m += double(q) * INV_MOD34[0];
++        q_over_m += float(q) / 256.0;
+         a0 += q * MP34[0][0]; a1 += q * MP34[0][1]; a2 += q * MP34[0][2];
+         a3 += q * MP34[0][3]; a4 += q * MP34[0][4]; a5 += q * MP34[0][5];
+     }
+@@ -273,7 +263,7 @@ void main() {
+             ur = (rem == 0u) ? 0u : (um - rem);
+         }
+         int64_t q = int64_t((ur * M34_INV[c]) % um);
+-        q_over_m += double(q) * INV_MOD34[c];
++        q_over_m += float(q) / float(um);
+         a0 += q * MP34[c][0]; a1 += q * MP34[c][1]; a2 += q * MP34[c][2];
+         a3 += q * MP34[c][3]; a4 += q * MP34[c][4]; a5 += q * MP34[c][5];
+     }
+diff --git a/src/crtblas.cpp b/src/crtblas.cpp
+index 6cb6d6b..b08ab08 100644
+--- a/src/crtblas.cpp
++++ b/src/crtblas.cpp
+@@ -259,7 +259,10 @@ static void query_device_info(VkInstance inst, VkPhysicalDevice pd, uint32_t idx
+     }
+     vkGetPhysicalDeviceFeatures2(pd, &feats2);
+ 
+-    info->has_fp64 = feats2.features.shaderFloat64 ? 1 : 0;
++    // Testing only: act like a GPU without FP64, to run FP128 without it on any GPU.
++    const char *no_fp64_env = std::getenv("CRTBLAS_TEST_NO_FP64");
++    const bool no_fp64 = no_fp64_env && std::strcmp(no_fp64_env, "1") == 0;
++    info->has_fp64 = (feats2.features.shaderFloat64 && !no_fp64) ? 1 : 0;
+     info->has_int64 = feats2.features.shaderInt64 ? 1 : 0;
+     // Testing only: accept devices that support packed 4x8 dot products without hardware
+     // acceleration (e.g. Mesa llvmpipe), so the test suite can run without a GPU.
+@@ -942,7 +945,7 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
+     }
+ 
+     auto device_capable = [](const crtblas_device_info_t &d) -> bool {
+-        return d.has_dp4a_signed && d.has_dp4a_unsigned && d.has_fp64 && d.has_int64;
++        return d.has_dp4a_signed && d.has_dp4a_unsigned && d.has_int64; // FP64 is only needed for FP64 products
+     };
+ 
+     int chosen = -1;
+@@ -963,19 +966,15 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
+             }
+         }
+     } else {
+-        // Auto-select: prefer discrete GPU with accelerated DP4A, then integrated GPU with DP4A
++        // Auto-select: prefer GPUs with FP64, because they can do everything, and among them discrete ones
++        int best = -1;
+         for (uint32_t i = 0; i < cnt; ++i) {
+-            if (infos[i].device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && device_capable(infos[i])) {
++            if (!device_capable(infos[i])) continue;
++            const int rank = (infos[i].has_fp64 ? 2 : 0) +
++                             (infos[i].device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 0);
++            if (rank > best) {
++                best = rank;
+                 chosen = static_cast<int>(i);
+-                break;
+-            }
+-        }
+-        if (chosen < 0) {
+-            for (uint32_t i = 0; i < cnt; ++i) {
+-                if (device_capable(infos[i])) {
+-                    chosen = static_cast<int>(i);
+-                    break;
+-                }
+             }
+         }
+     }
+@@ -1063,7 +1062,7 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
+     bool enable_coopmat = allow_cm && (ctx->info.has_coop_matrix != 0);
+ 
+     VkPhysicalDeviceFeatures feats{};
+-    feats.shaderFloat64 = VK_TRUE;
++    feats.shaderFloat64 = ctx->info.has_fp64 ? VK_TRUE : VK_FALSE;
+     feats.shaderInt64 = VK_TRUE;
+ 
+     VkPhysicalDeviceVulkan13Features f13{};
+@@ -1138,18 +1137,19 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
+         return nullptr;
+     }
+ 
+-    if (!ctx->create_pipeline(ctx->pipe_split, crtblas_spv::split_matrix_words,
+-                              crtblas_spv::split_matrix_size, 4, sizeof(SplitPC)) ||
+-        !ctx->create_pipeline(ctx->pipe_split_f128, crtblas_spv::split_f128_words,
++    const bool fp64 = ctx->info.has_fp64 != 0;
++    if (!ctx->create_pipeline(ctx->pipe_split_f128, crtblas_spv::split_f128_words,
+                               crtblas_spv::split_f128_size, 4, sizeof(SplitPC)) ||
+         !ctx->create_pipeline(ctx->pipe_gemm, crtblas_spv::gemm_dp4a_words,
+                               crtblas_spv::gemm_dp4a_size, 3, sizeof(GemmDp4aPC)) ||
+-        !ctx->create_pipeline(ctx->pipe_recon, crtblas_spv::reconstruct_words,
+-                              crtblas_spv::reconstruct_size, 5, sizeof(ReconstructPC)) ||
+         !ctx->create_pipeline(ctx->pipe_recon_f128, crtblas_spv::reconstruct_f128_words,
+                               crtblas_spv::reconstruct_f128_size, 4, sizeof(ReconstructF128PC)) ||
+-        !ctx->create_pipeline(ctx->pipe_native, crtblas_spv::native_fp64_words,
+-                              crtblas_spv::native_fp64_size, 3, sizeof(NativeFp64PC))) {
++        (fp64 && (!ctx->create_pipeline(ctx->pipe_split, crtblas_spv::split_matrix_words,
++                                        crtblas_spv::split_matrix_size, 4, sizeof(SplitPC)) ||
++                  !ctx->create_pipeline(ctx->pipe_recon, crtblas_spv::reconstruct_words,
++                                        crtblas_spv::reconstruct_size, 5, sizeof(ReconstructPC)) ||
++                  !ctx->create_pipeline(ctx->pipe_native, crtblas_spv::native_fp64_words,
++                                        crtblas_spv::native_fp64_size, 3, sizeof(NativeFp64PC))))) {
+         crtblas_destroy(ctx);
+         return nullptr;
+     }
+@@ -1172,14 +1172,14 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
+     }
+ 
+     VkDescriptorSetLayout dsls[8] = {
+-        ctx->pipe_split.dsl,
+-        ctx->pipe_split.dsl,
++        fp64 ? ctx->pipe_split.dsl : ctx->pipe_split_f128.dsl, // without FP64, some sets are not used
++        fp64 ? ctx->pipe_split.dsl : ctx->pipe_split_f128.dsl,
+         ctx->pipe_split_f128.dsl,
+         ctx->pipe_split_f128.dsl,
+         ctx->pipe_gemm.dsl,
+-        ctx->pipe_recon.dsl,
++        fp64 ? ctx->pipe_recon.dsl : ctx->pipe_recon_f128.dsl,
+         ctx->pipe_recon_f128.dsl,
+-        ctx->pipe_native.dsl,
++        fp64 ? ctx->pipe_native.dsl : ctx->pipe_gemm.dsl,
+     };
+     VkDescriptorSet sets[8] = {};
+     VkDescriptorSetAllocateInfo dsai{};
+@@ -1473,7 +1473,7 @@ crtblas_status_t crtblas_dgemm(
+         (transb != CRTBLAS_NO_TRANS && transb != CRTBLAS_TRANS && transb != CRTBLAS_CONJ_TRANS)) {
+         return CRTBLAS_ERR_INVALID_ARG;
+     }
+-    if (!std::isfinite(alpha) || !std::isfinite(beta)) {
++    if (!ctx->info.has_fp64 || !std::isfinite(alpha) || !std::isfinite(beta)) {
+         return CRTBLAS_ERR_FALLBACK;
+     }
+ 
+@@ -1725,7 +1725,7 @@ crtblas_status_t crtblas_bench_resident(
+     if (mode != 0 && mode != 1) {
+         return CRTBLAS_ERR_INVALID_ARG;
+     }
+-    if (!ctx->check_limits(M, N, K, mode == 0)) {
++    if (!ctx->info.has_fp64 || !ctx->check_limits(M, N, K, mode == 0)) {
+         return CRTBLAS_ERR_INVALID_ARG;
+     }
+     uint32_t uM = static_cast<uint32_t>(M);
+@@ -2309,7 +2309,7 @@ crtblas_status_t crtblas_dgemm_dev(
+         (transb != CRTBLAS_NO_TRANS && transb != CRTBLAS_TRANS && transb != CRTBLAS_CONJ_TRANS)) {
+         return CRTBLAS_ERR_INVALID_ARG;
+     }
+-    if (!std::isfinite(alpha) || !std::isfinite(beta)) {
++    if (!ctx->info.has_fp64 || !std::isfinite(alpha) || !std::isfinite(beta)) {
+         return CRTBLAS_ERR_FALLBACK;
+     }
+ 
+@@ -2632,7 +2632,7 @@ crtblas_status_t crtblas_zgemm(
+         (transb != CRTBLAS_NO_TRANS && transb != CRTBLAS_TRANS && transb != CRTBLAS_CONJ_TRANS)) {
+         return CRTBLAS_ERR_INVALID_ARG;
+     }
+-    if (!std::isfinite(alpha.re) || !std::isfinite(alpha.im) ||
++    if (!ctx->info.has_fp64 || !std::isfinite(alpha.re) || !std::isfinite(alpha.im) ||
+         !std::isfinite(beta.re)  || !std::isfinite(beta.im)) {
+         return CRTBLAS_ERR_FALLBACK;
+     }

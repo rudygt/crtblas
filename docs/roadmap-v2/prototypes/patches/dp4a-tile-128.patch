@@ -1,0 +1,365 @@
+diff --git a/shaders/gemm_dp4a.comp b/shaders/gemm_dp4a.comp
+index 4348e93..9936aee 100644
+--- a/shaders/gemm_dp4a.comp
++++ b/shaders/gemm_dp4a.comp
+@@ -30,9 +30,9 @@ layout(push_constant) uniform PC {
+     uint symmetric;  // 1 = A and B are the same, so skip the tiles above the diagonal
+ } pc;
+ 
+-// 64x64 output tile, BK=32 (8 uint words), +1 padding avoids shared-memory bank conflicts.
+-shared int As[8][65];
+-shared int Bs[8][65];
++// 128x128 output tile, BK=32 (8 uint words), +1 padding avoids shared-memory bank conflicts.
++shared int As[8][129];
++shared int Bs[8][129];
+ 
+ void main() {
+     if (pc.symmetric != 0u && gl_WorkGroupID.x > gl_WorkGroupID.y) return;
+@@ -41,95 +41,227 @@ void main() {
+     uint ty = gl_LocalInvocationID.y;
+     uint tid = ty * 16u + tx; // 0..255
+ 
+-    uint tile_n = gl_WorkGroupID.x * 64u;
+-    uint tile_m = gl_WorkGroupID.y * 64u;
++    uint tile_n = gl_WorkGroupID.x * 128u;
++    uint tile_m = gl_WorkGroupID.y * 128u;
+     uint ch = gl_WorkGroupID.z; // 0..15
+ 
+     uint a_ch_base = ch * pc.M_pad * pc.K_words;
+     uint b_ch_base = ch * pc.N_pad * pc.K_words;
+ 
+-    int acc00 = 0, acc01 = 0, acc02 = 0, acc03 = 0;
+-    int acc10 = 0, acc11 = 0, acc12 = 0, acc13 = 0;
+-    int acc20 = 0, acc21 = 0, acc22 = 0, acc23 = 0;
+-    int acc30 = 0, acc31 = 0, acc32 = 0, acc33 = 0;
+-
+-    // Coalesced loader indices: 256 threads load 64 rows x 8 uint words (2 loads per thread)
+-    uint load_r = tid >> 3u;  // 0..31
+-    uint load_w = tid & 7u;   // 0..7
+-
++    int c00 = 0;
++    int c01 = 0;
++    int c02 = 0;
++    int c03 = 0;
++    int c04 = 0;
++    int c05 = 0;
++    int c06 = 0;
++    int c07 = 0;
++    int c10 = 0;
++    int c11 = 0;
++    int c12 = 0;
++    int c13 = 0;
++    int c14 = 0;
++    int c15 = 0;
++    int c16 = 0;
++    int c17 = 0;
++    int c20 = 0;
++    int c21 = 0;
++    int c22 = 0;
++    int c23 = 0;
++    int c24 = 0;
++    int c25 = 0;
++    int c26 = 0;
++    int c27 = 0;
++    int c30 = 0;
++    int c31 = 0;
++    int c32 = 0;
++    int c33 = 0;
++    int c34 = 0;
++    int c35 = 0;
++    int c36 = 0;
++    int c37 = 0;
++    int c40 = 0;
++    int c41 = 0;
++    int c42 = 0;
++    int c43 = 0;
++    int c44 = 0;
++    int c45 = 0;
++    int c46 = 0;
++    int c47 = 0;
++    int c50 = 0;
++    int c51 = 0;
++    int c52 = 0;
++    int c53 = 0;
++    int c54 = 0;
++    int c55 = 0;
++    int c56 = 0;
++    int c57 = 0;
++    int c60 = 0;
++    int c61 = 0;
++    int c62 = 0;
++    int c63 = 0;
++    int c64 = 0;
++    int c65 = 0;
++    int c66 = 0;
++    int c67 = 0;
++    int c70 = 0;
++    int c71 = 0;
++    int c72 = 0;
++    int c73 = 0;
++    int c74 = 0;
++    int c75 = 0;
++    int c76 = 0;
++    int c77 = 0;
++    uint load_r = tid >> 3u, load_w = tid & 7u;
+     for (uint kw = 0u; kw < pc.K_words; kw += 8u) {
+-        As[load_w][load_r]        = int(A[a_ch_base + (tile_m + load_r)        * pc.K_words + (kw + load_w)]);
+-        As[load_w][load_r + 32u]  = int(A[a_ch_base + (tile_m + load_r + 32u)  * pc.K_words + (kw + load_w)]);
+-        Bs[load_w][load_r]        = int(B[b_ch_base + (tile_n + load_r)        * pc.K_words + (kw + load_w)]);
+-        Bs[load_w][load_r + 32u]  = int(B[b_ch_base + (tile_n + load_r + 32u)  * pc.K_words + (kw + load_w)]);
++        As[load_w][load_r + 0u] = int(A[a_ch_base + (tile_m + load_r + 0u) * pc.K_words + (kw + load_w)]);
++        Bs[load_w][load_r + 0u] = int(B[b_ch_base + (tile_n + load_r + 0u) * pc.K_words + (kw + load_w)]);
++        As[load_w][load_r + 32u] = int(A[a_ch_base + (tile_m + load_r + 32u) * pc.K_words + (kw + load_w)]);
++        Bs[load_w][load_r + 32u] = int(B[b_ch_base + (tile_n + load_r + 32u) * pc.K_words + (kw + load_w)]);
++        As[load_w][load_r + 64u] = int(A[a_ch_base + (tile_m + load_r + 64u) * pc.K_words + (kw + load_w)]);
++        Bs[load_w][load_r + 64u] = int(B[b_ch_base + (tile_n + load_r + 64u) * pc.K_words + (kw + load_w)]);
++        As[load_w][load_r + 96u] = int(A[a_ch_base + (tile_m + load_r + 96u) * pc.K_words + (kw + load_w)]);
++        Bs[load_w][load_r + 96u] = int(B[b_ch_base + (tile_n + load_r + 96u) * pc.K_words + (kw + load_w)]);
+         barrier();
+-
+         for (uint k = 0u; k < 8u; ++k) {
+-            int a0 = As[k][ty];
+-            int a1 = As[k][ty + 16u];
+-            int a2 = As[k][ty + 32u];
+-            int a3 = As[k][ty + 48u];
+-
+-            int b0 = Bs[k][tx];
+-            int b1 = Bs[k][tx + 16u];
+-            int b2 = Bs[k][tx + 32u];
+-            int b3 = Bs[k][tx + 48u];
+-
+-            acc00 += sdot4x8(a0, b0, 0);
+-            acc01 += sdot4x8(a0, b1, 0);
+-            acc02 += sdot4x8(a0, b2, 0);
+-            acc03 += sdot4x8(a0, b3, 0);
+-
+-            acc10 += sdot4x8(a1, b0, 0);
+-            acc11 += sdot4x8(a1, b1, 0);
+-            acc12 += sdot4x8(a1, b2, 0);
+-            acc13 += sdot4x8(a1, b3, 0);
+-
+-            acc20 += sdot4x8(a2, b0, 0);
+-            acc21 += sdot4x8(a2, b1, 0);
+-            acc22 += sdot4x8(a2, b2, 0);
+-            acc23 += sdot4x8(a2, b3, 0);
+-
+-            acc30 += sdot4x8(a3, b0, 0);
+-            acc31 += sdot4x8(a3, b1, 0);
+-            acc32 += sdot4x8(a3, b2, 0);
+-            acc33 += sdot4x8(a3, b3, 0);
++            int a0 = As[k][ty + 0u], b0 = Bs[k][tx + 0u];
++            int a1 = As[k][ty + 16u], b1 = Bs[k][tx + 16u];
++            int a2 = As[k][ty + 32u], b2 = Bs[k][tx + 32u];
++            int a3 = As[k][ty + 48u], b3 = Bs[k][tx + 48u];
++            int a4 = As[k][ty + 64u], b4 = Bs[k][tx + 64u];
++            int a5 = As[k][ty + 80u], b5 = Bs[k][tx + 80u];
++            int a6 = As[k][ty + 96u], b6 = Bs[k][tx + 96u];
++            int a7 = As[k][ty + 112u], b7 = Bs[k][tx + 112u];
++            c00 += sdot4x8(a0, b0, 0);
++            c01 += sdot4x8(a0, b1, 0);
++            c02 += sdot4x8(a0, b2, 0);
++            c03 += sdot4x8(a0, b3, 0);
++            c04 += sdot4x8(a0, b4, 0);
++            c05 += sdot4x8(a0, b5, 0);
++            c06 += sdot4x8(a0, b6, 0);
++            c07 += sdot4x8(a0, b7, 0);
++            c10 += sdot4x8(a1, b0, 0);
++            c11 += sdot4x8(a1, b1, 0);
++            c12 += sdot4x8(a1, b2, 0);
++            c13 += sdot4x8(a1, b3, 0);
++            c14 += sdot4x8(a1, b4, 0);
++            c15 += sdot4x8(a1, b5, 0);
++            c16 += sdot4x8(a1, b6, 0);
++            c17 += sdot4x8(a1, b7, 0);
++            c20 += sdot4x8(a2, b0, 0);
++            c21 += sdot4x8(a2, b1, 0);
++            c22 += sdot4x8(a2, b2, 0);
++            c23 += sdot4x8(a2, b3, 0);
++            c24 += sdot4x8(a2, b4, 0);
++            c25 += sdot4x8(a2, b5, 0);
++            c26 += sdot4x8(a2, b6, 0);
++            c27 += sdot4x8(a2, b7, 0);
++            c30 += sdot4x8(a3, b0, 0);
++            c31 += sdot4x8(a3, b1, 0);
++            c32 += sdot4x8(a3, b2, 0);
++            c33 += sdot4x8(a3, b3, 0);
++            c34 += sdot4x8(a3, b4, 0);
++            c35 += sdot4x8(a3, b5, 0);
++            c36 += sdot4x8(a3, b6, 0);
++            c37 += sdot4x8(a3, b7, 0);
++            c40 += sdot4x8(a4, b0, 0);
++            c41 += sdot4x8(a4, b1, 0);
++            c42 += sdot4x8(a4, b2, 0);
++            c43 += sdot4x8(a4, b3, 0);
++            c44 += sdot4x8(a4, b4, 0);
++            c45 += sdot4x8(a4, b5, 0);
++            c46 += sdot4x8(a4, b6, 0);
++            c47 += sdot4x8(a4, b7, 0);
++            c50 += sdot4x8(a5, b0, 0);
++            c51 += sdot4x8(a5, b1, 0);
++            c52 += sdot4x8(a5, b2, 0);
++            c53 += sdot4x8(a5, b3, 0);
++            c54 += sdot4x8(a5, b4, 0);
++            c55 += sdot4x8(a5, b5, 0);
++            c56 += sdot4x8(a5, b6, 0);
++            c57 += sdot4x8(a5, b7, 0);
++            c60 += sdot4x8(a6, b0, 0);
++            c61 += sdot4x8(a6, b1, 0);
++            c62 += sdot4x8(a6, b2, 0);
++            c63 += sdot4x8(a6, b3, 0);
++            c64 += sdot4x8(a6, b4, 0);
++            c65 += sdot4x8(a6, b5, 0);
++            c66 += sdot4x8(a6, b6, 0);
++            c67 += sdot4x8(a6, b7, 0);
++            c70 += sdot4x8(a7, b0, 0);
++            c71 += sdot4x8(a7, b1, 0);
++            c72 += sdot4x8(a7, b2, 0);
++            c73 += sdot4x8(a7, b3, 0);
++            c74 += sdot4x8(a7, b4, 0);
++            c75 += sdot4x8(a7, b5, 0);
++            c76 += sdot4x8(a7, b6, 0);
++            c77 += sdot4x8(a7, b7, 0);
+         }
+         barrier();
+     }
+-
+-    uint c_ch_base = ch * pc.M * pc.sum_stride;
+-    uint r0 = tile_m + ty;
+-    uint r1 = r0 + 16u;
+-    uint r2 = r0 + 32u;
+-    uint r3 = r0 + 48u;
+-    uint c0 = tile_n + tx;
+-    uint c1 = c0 + 16u;
+-    uint c2 = c0 + 32u;
+-    uint c3 = c0 + 48u;
+-
+-    if (r0 < pc.M) {
+-        if (c0 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c0] = acc00;
+-        if (c1 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c1] = acc01;
+-        if (c2 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c2] = acc02;
+-        if (c3 < pc.N) C[c_ch_base + r0 * pc.sum_stride + c3] = acc03;
+-    }
+-    if (r1 < pc.M) {
+-        if (c0 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c0] = acc10;
+-        if (c1 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c1] = acc11;
+-        if (c2 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c2] = acc12;
+-        if (c3 < pc.N) C[c_ch_base + r1 * pc.sum_stride + c3] = acc13;
+-    }
+-    if (r2 < pc.M) {
+-        if (c0 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c0] = acc20;
+-        if (c1 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c1] = acc21;
+-        if (c2 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c2] = acc22;
+-        if (c3 < pc.N) C[c_ch_base + r2 * pc.sum_stride + c3] = acc23;
+-    }
+-    if (r3 < pc.M) {
+-        if (c0 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c0] = acc30;
+-        if (c1 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c1] = acc31;
+-        if (c2 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c2] = acc32;
+-        if (c3 < pc.N) C[c_ch_base + r3 * pc.sum_stride + c3] = acc33;
+-    }
++    uint o = ch * pc.M * pc.sum_stride;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 0u] = c00;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 16u] = c01;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 32u] = c02;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 48u] = c03;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 64u] = c04;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 80u] = c05;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 96u] = c06;
++    if (tile_m + ty + 0u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 0u) * pc.sum_stride + tile_n + tx + 112u] = c07;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 0u] = c10;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 16u] = c11;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 32u] = c12;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 48u] = c13;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 64u] = c14;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 80u] = c15;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 96u] = c16;
++    if (tile_m + ty + 16u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 16u) * pc.sum_stride + tile_n + tx + 112u] = c17;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 0u] = c20;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 16u] = c21;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 32u] = c22;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 48u] = c23;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 64u] = c24;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 80u] = c25;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 96u] = c26;
++    if (tile_m + ty + 32u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 32u) * pc.sum_stride + tile_n + tx + 112u] = c27;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 0u] = c30;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 16u] = c31;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 32u] = c32;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 48u] = c33;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 64u] = c34;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 80u] = c35;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 96u] = c36;
++    if (tile_m + ty + 48u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 48u) * pc.sum_stride + tile_n + tx + 112u] = c37;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 0u] = c40;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 16u] = c41;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 32u] = c42;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 48u] = c43;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 64u] = c44;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 80u] = c45;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 96u] = c46;
++    if (tile_m + ty + 64u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 64u) * pc.sum_stride + tile_n + tx + 112u] = c47;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 0u] = c50;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 16u] = c51;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 32u] = c52;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 48u] = c53;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 64u] = c54;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 80u] = c55;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 96u] = c56;
++    if (tile_m + ty + 80u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 80u) * pc.sum_stride + tile_n + tx + 112u] = c57;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 0u] = c60;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 16u] = c61;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 32u] = c62;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 48u] = c63;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 64u] = c64;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 80u] = c65;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 96u] = c66;
++    if (tile_m + ty + 96u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 96u) * pc.sum_stride + tile_n + tx + 112u] = c67;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 0u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 0u] = c70;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 16u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 16u] = c71;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 32u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 32u] = c72;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 48u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 48u] = c73;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 64u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 64u] = c74;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 80u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 80u] = c75;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 96u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 96u] = c76;
++    if (tile_m + ty + 112u < pc.M && tile_n + tx + 112u < pc.N) C[o + (tile_m + ty + 112u) * pc.sum_stride + tile_n + tx + 112u] = c77;
+ }
+diff --git a/src/crtblas.cpp b/src/crtblas.cpp
+index 6cb6d6b..009e6e9 100644
+--- a/src/crtblas.cpp
++++ b/src/crtblas.cpp
+@@ -548,7 +548,7 @@ struct crtblas_ctx {
+             return false;
+         }
+         if (need_ozaki) {
+-            uint64_t tile_mn = use_coopmat ? 128ull : 64ull;
++            uint64_t tile_mn = 128ull;
+             uint64_t tile_k  = use_coopmat ? 64ull  : 32ull;
+             uint64_t M_pad = ((uM + tile_mn - 1ull) / tile_mn) * tile_mn;
+             uint64_t N_pad = ((uN + tile_mn - 1ull) / tile_mn) * tile_mn;
+@@ -659,7 +659,7 @@ struct crtblas_ctx {
+         VkBufferUsageFlags dev_usage =
+             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+ 
+-        uint32_t tile_mn = use_coopmat ? 128u : 64u;
++        uint32_t tile_mn = 128u;
+         uint32_t tile_k  = use_coopmat ? 64u  : 32u;
+         uint32_t M_pad = round_up(M, tile_mn);
+         uint32_t N_pad = round_up(N, tile_mn);
+@@ -738,7 +738,7 @@ struct crtblas_ctx {
+                                    uint32_t c_sr, uint32_t c_sc,
+                                    int32_t P, uint32_t negate_out,
+                                    bool with_timestamps) {
+-        uint32_t tile_mn = use_coopmat ? 128u : 64u;
++        uint32_t tile_mn = 128u;
+         uint32_t tile_k  = use_coopmat ? 64u  : 32u;
+         uint32_t M_pad = round_up(M, tile_mn);
+         uint32_t N_pad = round_up(N, tile_mn);
+@@ -808,7 +808,7 @@ struct crtblas_ctx {
+                               uint32_t c_sr, uint32_t c_sc,
+                               double alpha, double beta,
+                               int32_t P, bool with_timestamps, bool symmetric = false) {
+-        uint32_t tile_mn = use_coopmat ? 128u : 64u;
++        uint32_t tile_mn = 128u;
+         uint32_t tile_k  = use_coopmat ? 64u  : 32u;
+         uint32_t M_pad = round_up(M, tile_mn);
+         uint32_t N_pad = round_up(N, tile_mn);

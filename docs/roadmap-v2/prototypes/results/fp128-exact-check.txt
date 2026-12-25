@@ -1,0 +1,12 @@
+fp128_exact_check.py build/libcrtblas.so 4070 1080 RAPHAEL, with the library of main at 710afd6
+
+129 x 97 x 211:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong
+200 x 150 x 512:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong
+200 x 150 x 2048:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong
+64 x 64 x 2000:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong
+
+The same with patches/fp128-without-fp64.patch and CRTBLAS_TEST_NO_FP64=1:
+129 x 97 x 211:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong
+200 x 150 x 512:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong
+200 x 150 x 2048:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong
+64 x 64 x 2000:  4070: 0 of 60 wrong  1080: 0 of 60 wrong  RAPHAEL: 0 of 60 wrong

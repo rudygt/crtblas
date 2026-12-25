@@ -1,0 +1,18 @@
+Ryzen 7 7800X3D (8 cores), GCC 11.4. Median of 30 runs per channel, best of 4 for complete products.
+
+One residue channel, matrix product step only. cpu_channel, 8 threads on 8 cores:
+AVX-512 VNNI, 8 bits, N = 1024, 8 threads: 0.56 ms per channel = 1.95 TMAC/s. 34 channels: 114 FP128 GFLOPS for this step alone (0 of 300 wrong)
+AVX-512 VNNI, 8 bits, N = 2048, 8 threads: 4.23 ms per channel = 2.03 TMAC/s. 34 channels: 120 FP128 GFLOPS for this step alone (0 of 300 wrong)
+AVX-512 VNNI, 13 bits, N = 1024, 8 threads: 1.12 ms per channel = 0.96 TMAC/s. 20 channels: 96 FP128 GFLOPS for this step alone (0 of 300 wrong)
+AVX-512 VNNI, 13 bits, N = 2048, 8 threads: 8.80 ms per channel = 0.98 TMAC/s. 20 channels: 98 FP128 GFLOPS for this step alone (0 of 300 wrong)
+AVX2, 13 bits, N = 1024, 8 threads: 1.64 ms per channel = 0.65 TMAC/s. 20 channels: 65 FP128 GFLOPS for this step alone (0 of 300 wrong)
+AVX2, 13 bits, N = 2048, 8 threads: 11.41 ms per channel = 0.75 TMAC/s. 20 channels: 75 FP128 GFLOPS for this step alone (0 of 300 wrong)
+SSE2, 13 bits, N = 1024, 8 threads: 3.02 ms per channel = 0.36 TMAC/s. 20 channels: 36 FP128 GFLOPS for this step alone (0 of 300 wrong)
+SSE2, 13 bits, N = 2048, 8 threads: 24.23 ms per channel = 0.36 TMAC/s. 20 channels: 36 FP128 GFLOPS for this step alone (0 of 300 wrong)
+
+Complete products. cpu_qgemm, 16 threads, OpenBLAS 0.3.20 from NumPy 1.23.4:
+CPU and 4070: 0 of 76609 results have different bits
+N =  512:   37.4 ms =   7.2 GFLOPS (split 2.4, products 25.9, reconstruction 9.1 ms)
+          plain __float128 loop: 381 ms = 0.71 GFLOPS
+N = 1024:  105.9 ms =  20.3 GFLOPS (split 10.3, products 75.3, reconstruction 20.3 ms)
+N = 2048:  604.7 ms =  28.4 GFLOPS (split 74.2, products 470.5, reconstruction 60.0 ms)

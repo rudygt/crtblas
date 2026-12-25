@@ -1,0 +1,86 @@
+# Roadmap v2: more hardware, same bits
+
+How `crtblas` could run on older GPUs, on GPUs without FP64, on plain CPUs and on some unusual chips. It is written so that the work can continue on another computer. Nothing here is decided or promised.
+
+State: 25 December 2026, `main` at `26f90d4`. This branch changes no library code. It adds these documents, the prototypes behind them, two patches and the raw results.
+
+| Document | Content |
+| --- | --- |
+| [gpus.md](gpus.md) | GPUs that are excluded today, why, and how to support them |
+| [cpu.md](cpu.md) | A CPU backend with the same bits as the GPU |
+| [other-hardware.md](other-hardware.md) | Apple M5, NPUs, Intel AMX, what to skip, and what the vendors' libraries cover |
+| [library.md](library.md) | Improvements that don't need new hardware |
+| [prototypes/](prototypes/README.md) | Programs, patches and raw results |
+
+## Main idea
+
+The method needs only one thing from the hardware: exact sums of products of small integers. Almost every processor can do that. Today the library also demands a fast INT8 dot product, FP64, 64-bit integers and Vulkan 1.3, and this excludes many GPUs that people still use.
+
+New GPUs are well served, because NVIDIA and AMD now have their own FP64 emulation for them. `crtblas` helps most where the vendors stopped: on older and cheaper hardware, and in FP128, where a search found no other GPU library for matrix products.
+
+## Main findings
+
+- **FP128 does not need FP64 on the GPU.** A small patch removes the requirement. With FP64 switched off, the FP128 tests pass on three GPUs, at the same speed or slightly faster. The eigensolver was checked on two of them. On Windows, this is the only obstacle for Intel Iris Xe, UHD 7xx and Arc A-series.
+- **GPUs without a fast INT8 dot product can use ordinary integer multiply-adds.** With 13-bit residues, FP128 needs 20 channels instead of 34. On three GPUs the results are exact, and the matrix product step reaches 37 to 70% of the speed of the best dot product kernel.
+- **A CPU can compute the same bits.** In a prototype, 0 of 76,609 FP128 results differ from those of two GPUs. It reaches 28 GFLOPS on a Ryzen 7 7800X3D, where a plain `__float128` loop reaches 0.7.
+- **Long products may be stopped by the operating system.** Windows and Linux from 6.19 on (with AMD GPUs) allow 2 seconds per GPU job by default, and `crtblas` sends a whole product as one job. Slow GPUs reach this limit, and those are the ones to add.
+
+## Proposed order
+
+| | Step | Opens up | State |
+| --- | --- | --- | --- |
+| 1 | [FP128 without FP64](gpus.md#step-1-fp128-without-fp64), together with a [time limit per GPU job](library.md#limit-the-time-of-one-gpu-job) | Intel Iris Xe, UHD 7xx, Arc A-series, Meteor Lake and Arrow Lake. With an ARM64 build also Snapdragon X, and on Linux boards with an RK3588 | Patch works. Needs a test on a real Intel GPU |
+| 2 | [13-bit channels](gpus.md#step-2-13-bit-channels) | Radeon HD 7000 to RX 5700, Vega graphics in Ryzen 2000 to 5000, GeForce GTX 750 to 900, Intel graphics before Iris Xe | Kernels measured. Split and reconstruction are not written |
+| 3 | [CPU backend](cpu.md) | Every PC, also as a fallback, for CI, and to check GPU results | Prototype has the same bits. Fast kernels measured |
+| 4 | [FP64 products without FP64 hardware](gpus.md#step-4-fp64-products-without-fp64-hardware) | The GPUs of step 1, which have no FP64 at all | Design only |
+| 5 | Matrix units through `VK_KHR_cooperative_matrix` | More speed on AMD RDNA3 and RDNA4 and on Intel Arc | Exists on `feat/khr-coopmat`. Needs tests on this hardware |
+| 6 | [More FP128 operations](library.md#gaps-in-fp128) and [more digits](library.md#more-digits-than-fp128) | Programs that need more than plain products | Ideas |
+| 7 | [No 64-bit integers](gpus.md#step-7-no-64-bit-integers) | The GPU of the Raspberry Pi 5 | The browser version already works like this. Its CPU is the better target |
+
+Steps 1 and 2 bring in the most hardware. Step 3 is independent of them and can be done on any computer, but it should use the moduli of step 2.
+
+## Relation to the other plans
+
+- `ROADMAP.md` on `feat/khr-coopmat` lists features: faster copies, batches, solvers, `crtblas-run` on Windows. `ROADMAP.md` on `docs/roadmap` is an older and longer list of the same kind. This folder only adds the hardware side and does not repeat them.
+- `feat/khr-coopmat` also contains a function that times two kernels when a device is opened and keeps the faster one (`coopmat_is_faster`). Step 2 needs the same for more kernels, so it is best to merge that branch first.
+- Both patches apply to `main` and, with `git apply --3way`, to `feat/khr-coopmat`. The FP64 patch was tested on `main` and `feat/khr-coopmat`.
+- `feat/khr-coopmat` does not build with the packages of Ubuntu 22.04: its Vulkan headers, `glslangValidator` and `spirv-val` don't know the extension. It builds with headers 1.3.275 (the version in Ubuntu 24.04) and glslang 16.7.
+
+## Working on this from Windows
+
+The easiest way is WSL2 with Ubuntu 24.04. It builds the Windows library and test programs and can start them directly. They then use the Windows GPU driver, which WSL2 itself does not offer for Vulkan.
+
+```bash
+sudo apt install g++ make g++-mingw-w64-x86-64-posix glslang-tools spirv-tools libvulkan-dev mesa-vulkan-drivers liblapack-dev python3-numpy
+
+make build/crtblas_eigh.dll          # the library for Windows
+for t in test_crtblas test_edge_cases test_buffers test_split test_qgemm; do
+  x86_64-w64-mingw32-g++-posix -std=c++17 -O3 -static -s -Iinclude -fext-numeric-literals -fopenmp \
+    -o build/$t.exe tests/$t.cpp build/crtblas_eigh.dll -lquadmath
+done
+./build/test_crtblas.exe --list
+./build/test_qgemm.exe --verify-edge 4070
+
+make -j check                        # the Linux tests, on Mesa's CPU driver
+
+sh docs/roadmap-v2/prototypes/build.sh windows
+```
+
+On Ubuntu 22.04, these commands built all the `.exe` files without errors. Running them on Windows is untested.
+
+Things to know on Windows:
+
+- **Clone inside WSL2,** not with Git for Windows. That usually changes the line endings to CRLF, and then `make` and the shell scripts fail.
+- **Environment variables** reach an `.exe` file started from WSL2 only if `WSLENV` names them: `WSLENV=CRTBLAS_TEST_NO_FP64 CRTBLAS_TEST_NO_FP64=1 ./build/test_qgemm.exe --verify-edge`.
+- **GTX 1080:** driver branch 580 is the last one for the GTX 900 and 10 series. The driver of the published RTX 4070 Ti SUPER results (621.47) is newer, so testing both cards under Windows takes a 58x driver.
+- **AMD graphics:** AMD's Windows driver compiles shaders differently from Mesa, so the kernels must be timed again there. The graphics unit of the Ryzen is enough for that.
+- **`test_zgemm.cpp`** does not compile for Windows, because it uses `dlfcn.h`. The tests of the BLAS shim are for Linux only.
+- **AVX code from GCC can crash on Windows,** because variables on the stack may not be aligned to 32 bytes ([GCC bug 54412](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=54412)). The option `-Wa,-muse-unaligned-vector-move` avoids it.
+- **Different C library:** no `aligned_alloc` and no `dlfcn.h`, and `long` has 32 bits.
+
+## What the numbers mean
+
+- **Measured** numbers come from the computer described in [prototypes/README.md](prototypes/README.md#test-system). The raw output is in `prototypes/results/`.
+- **Estimated** numbers are calculated from measured ones or from data sheets, and the text says how. They can be wrong by a factor of two.
+- **Reported** numbers come from others and have a link.
+- GFLOPS for "the matrix product step" leave out the split and the reconstruction. Complete products are slower.

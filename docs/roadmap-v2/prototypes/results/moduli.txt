@@ -1,0 +1,11 @@
+Channels at K = 2048: FP64, 80-bit, FP128, 256-bit, 512-bit
+  INT8 dot product: moduli up to 256: 16, 20, 34, impossible, impossible
+  integer multiply-add, 128 products per sum: up to 8191: 10, 12, 20, 38, 81
+  integer multiply-add, 512 products per sum: up to 4095: 11, 13, 22, 42, 88
+  FP32 multiply-add, 64 products per sum: up to 1023: 13, 15, 26, 51, 111
+  FP64 multiply-add, 2048 products per sum: up to 4194302: 6, 7, 12, 23, 48
+  Moduli up to 256 end at 49 channels with 342 bits, which is P = 164.
+
+Real INT8 products for one complex product: as four real products, as three (3M), and the best mix with 2M
+  FP64: 64, 48, 35 (16 moduli with two products, the others with three)
+  FP128: 136, 102, 83 (22 moduli with two products, the others with three)

@@ -1,0 +1,135 @@
+One residue channel, matrix product step only. Written by gpu_bench.cpp with the kernels of gpu_kernels.py.
+Commands: gpu_bench 1080 kernels 2048 2048, and the same for the other GPUs. Median of GPU timestamps.
+Clocks during the runs: GTX 1080 1.71-1.85 GHz at its limit of 150 W, RTX 4070 Ti SUPER 2.76 GHz, Ryzen graphics up to 2.2 GHz.
+
+NVIDIA GeForce GTX 1080, N = M = 2048, K = 2048
+  dp4a tile  64:    1.54 ms =   5.59 TMAC/s -> FP64   699, FP128   329 GFLOPS (0 of 1330 wrong, 200 runs)
+  dp4a tile  96:    1.60 ms =   5.37 TMAC/s -> FP64   671, FP128   316 GFLOPS (0 of 1330 wrong, 200 runs)
+  dp4a tile 128:    1.51 ms =   5.69 TMAC/s -> FP64   711, FP128   335 GFLOPS (0 of 1330 wrong, 200 runs)
+  mads tile  64:    4.37 ms =   1.97 TMAC/s -> FP64   393, FP128   197 GFLOPS (0 of 1330 wrong, 81 runs)
+  mads tile  96:    4.40 ms =   1.95 TMAC/s -> FP64   390, FP128   195 GFLOPS (0 of 1330 wrong, 80 runs)
+  mads tile 128:    4.59 ms =   1.87 TMAC/s -> FP64   374, FP128   187 GFLOPS (0 of 1330 wrong, 76 runs)
+  madu tile  64:    5.10 ms =   1.68 TMAC/s -> FP64   337, FP128   168 GFLOPS (0 of 1330 wrong, 70 runs)
+  madu tile  96:    4.74 ms =   1.81 TMAC/s -> FP64   362, FP128   181 GFLOPS (0 of 1330 wrong, 75 runs)
+  madu tile 128:    4.87 ms =   1.76 TMAC/s -> FP64   353, FP128   176 GFLOPS (0 of 1330 wrong, 71 runs)
+  fp32 tile  64:    4.84 ms =   1.78 TMAC/s -> FP64   273, FP128   137 GFLOPS (0 of 1330 wrong, 73 runs)
+  fp32 tile  96:    4.78 ms =   1.80 TMAC/s -> FP64   277, FP128   138 GFLOPS (0 of 1330 wrong, 74 runs)
+  fp32 tile 128:    4.58 ms =   1.87 TMAC/s -> FP64   288, FP128   144 GFLOPS (0 of 1330 wrong, 76 runs)
+
+NVIDIA GeForce RTX 4070 Ti SUPER, N = M = 2048, K = 2048
+  matrix unit for INT8: 16 x 16, K = 32
+  matrix unit for INT8: 16 x 8, K = 32
+  dp4a tile  64:    0.50 ms =  17.19 TMAC/s -> FP64  2149, FP128  1011 GFLOPS (0 of 1330 wrong, 200 runs)
+  dp4a tile  96:    0.50 ms =  17.14 TMAC/s -> FP64  2143, FP128  1008 GFLOPS (0 of 1330 wrong, 200 runs)
+  dp4a tile 128:    0.46 ms =  18.60 TMAC/s -> FP64  2325, FP128  1094 GFLOPS (0 of 1330 wrong, 200 runs)
+  mads tile  64:    1.26 ms =   6.80 TMAC/s -> FP64  1360, FP128   680 GFLOPS (0 of 1330 wrong, 200 runs)
+  mads tile  96:    1.28 ms =   6.69 TMAC/s -> FP64  1339, FP128   669 GFLOPS (0 of 1330 wrong, 200 runs)
+  mads tile 128:    1.19 ms =   7.25 TMAC/s -> FP64  1449, FP128   725 GFLOPS (0 of 1330 wrong, 200 runs)
+  madu tile  64:    1.18 ms =   7.31 TMAC/s -> FP64  1462, FP128   731 GFLOPS (0 of 1330 wrong, 200 runs)
+  madu tile  96:    1.29 ms =   6.64 TMAC/s -> FP64  1329, FP128   664 GFLOPS (0 of 1330 wrong, 200 runs)
+  madu tile 128:    1.13 ms =   7.61 TMAC/s -> FP64  1522, FP128   761 GFLOPS (0 of 1330 wrong, 200 runs)
+  fp32 tile  64:    1.76 ms =   4.89 TMAC/s -> FP64   752, FP128   376 GFLOPS (0 of 1330 wrong, 196 runs)
+  fp32 tile  96:    1.39 ms =   6.18 TMAC/s -> FP64   950, FP128   475 GFLOPS (0 of 1330 wrong, 200 runs)
+  fp32 tile 128:    1.18 ms =   7.29 TMAC/s -> FP64  1121, FP128   561 GFLOPS (0 of 1330 wrong, 200 runs)
+
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = M = 2048, K = 2048
+  dp4a tile  64:   17.72 ms =   0.48 TMAC/s -> FP64    61, FP128    29 GFLOPS (0 of 1330 wrong, 20 runs)
+  dp4a tile  96:   13.36 ms =   0.64 TMAC/s -> FP64    80, FP128    38 GFLOPS (0 of 1330 wrong, 27 runs)
+  dp4a tile 128:   11.80 ms =   0.73 TMAC/s -> FP64    91, FP128    43 GFLOPS (0 of 1330 wrong, 30 runs)
+  mads tile  64:  181.37 ms =   0.05 TMAC/s -> FP64     9, FP128     5 GFLOPS (0 of 1330 wrong, 5 runs)
+  mads tile  96:  190.94 ms =   0.04 TMAC/s -> FP64     9, FP128     4 GFLOPS (0 of 1330 wrong, 5 runs)
+  mads tile 128:  187.32 ms =   0.05 TMAC/s -> FP64     9, FP128     5 GFLOPS (0 of 1330 wrong, 5 runs)
+  madu tile  64:   53.84 ms =   0.16 TMAC/s -> FP64    32, FP128    16 GFLOPS (0 of 1330 wrong, 7 runs)
+  madu tile  96:   79.51 ms =   0.11 TMAC/s -> FP64    22, FP128    11 GFLOPS (0 of 1330 wrong, 5 runs)
+  madu tile 128:   81.15 ms =   0.11 TMAC/s -> FP64    21, FP128    11 GFLOPS (0 of 1330 wrong, 5 runs)
+  fp32 tile  64:   62.31 ms =   0.14 TMAC/s -> FP64    21, FP128    11 GFLOPS (0 of 1330 wrong, 6 runs)
+  fp32 tile  96:   64.39 ms =   0.13 TMAC/s -> FP64    21, FP128    10 GFLOPS (0 of 1330 wrong, 6 runs)
+  fp32 tile 128:   65.05 ms =   0.13 TMAC/s -> FP64    20, FP128    10 GFLOPS (0 of 1330 wrong, 6 runs)
+
+== The largest K: gpu_bench <GPU> kernels 256 131072 "dp4a mads madu"
+
+NVIDIA GeForce GTX 1080, N = M = 256, K = 131072
+  dp4a tile  64:    3.91 ms =   2.20 TMAC/s -> FP64   275, FP128   129 GFLOPS (0 of 72 wrong, 91 runs)
+  dp4a tile  96:    7.13 ms =   1.20 TMAC/s -> FP64   151, FP128    71 GFLOPS (0 of 72 wrong, 49 runs)
+  dp4a tile 128:    8.53 ms =   1.01 TMAC/s -> FP64   126, FP128    59 GFLOPS (0 of 72 wrong, 42 runs)
+  mads tile  64:   11.85 ms =   0.72 TMAC/s -> FP64   145, FP128    72 GFLOPS (0 of 72 wrong, 30 runs)
+  mads tile  96:   20.74 ms =   0.41 TMAC/s -> FP64    83, FP128    41 GFLOPS (0 of 72 wrong, 17 runs)
+  mads tile 128:   18.15 ms =   0.47 TMAC/s -> FP64    95, FP128    47 GFLOPS (0 of 72 wrong, 20 runs)
+  madu tile  64:   13.51 ms =   0.64 TMAC/s -> FP64   127, FP128    64 GFLOPS (0 of 72 wrong, 26 runs)
+  madu tile  96:   20.03 ms =   0.43 TMAC/s -> FP64    86, FP128    43 GFLOPS (0 of 72 wrong, 18 runs)
+  madu tile 128:   20.47 ms =   0.42 TMAC/s -> FP64    84, FP128    42 GFLOPS (0 of 72 wrong, 18 runs)
+
+NVIDIA GeForce RTX 4070 Ti SUPER, N = M = 256, K = 131072
+  dp4a tile  64:    3.54 ms =   2.42 TMAC/s -> FP64   303, FP128   143 GFLOPS (0 of 72 wrong, 99 runs)
+  dp4a tile  96:    6.23 ms =   1.38 TMAC/s -> FP64   172, FP128    81 GFLOPS (0 of 72 wrong, 56 runs)
+  dp4a tile 128:    8.92 ms =   0.96 TMAC/s -> FP64   120, FP128    57 GFLOPS (0 of 72 wrong, 39 runs)
+  mads tile  64:    8.83 ms =   0.97 TMAC/s -> FP64   195, FP128    97 GFLOPS (0 of 72 wrong, 40 runs)
+  mads tile  96:   14.10 ms =   0.61 TMAC/s -> FP64   122, FP128    61 GFLOPS (0 of 72 wrong, 25 runs)
+  mads tile 128:   19.75 ms =   0.43 TMAC/s -> FP64    87, FP128    43 GFLOPS (0 of 72 wrong, 18 runs)
+  madu tile  64:    8.33 ms =   1.03 TMAC/s -> FP64   206, FP128   103 GFLOPS (0 of 72 wrong, 42 runs)
+  madu tile  96:   14.19 ms =   0.61 TMAC/s -> FP64   121, FP128    61 GFLOPS (0 of 72 wrong, 25 runs)
+  madu tile 128:   19.03 ms =   0.45 TMAC/s -> FP64    90, FP128    45 GFLOPS (0 of 72 wrong, 19 runs)
+
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = M = 256, K = 131072
+  dp4a tile  64:   23.14 ms =   0.37 TMAC/s -> FP64    46, FP128    22 GFLOPS (0 of 72 wrong, 15 runs)
+  dp4a tile  96:   19.08 ms =   0.45 TMAC/s -> FP64    56, FP128    26 GFLOPS (0 of 72 wrong, 19 runs)
+  dp4a tile 128:   14.26 ms =   0.60 TMAC/s -> FP64    75, FP128    35 GFLOPS (0 of 72 wrong, 25 runs)
+  mads tile  64:  186.03 ms =   0.05 TMAC/s -> FP64     9, FP128     5 GFLOPS (0 of 72 wrong, 5 runs)
+  mads tile  96:  237.17 ms =   0.04 TMAC/s -> FP64     7, FP128     4 GFLOPS (0 of 72 wrong, 5 runs)
+  mads tile 128:  196.12 ms =   0.04 TMAC/s -> FP64     9, FP128     4 GFLOPS (0 of 72 wrong, 5 runs)
+  madu tile  64:   56.87 ms =   0.15 TMAC/s -> FP64    30, FP128    15 GFLOPS (0 of 72 wrong, 7 runs)
+  madu tile  96:  104.90 ms =   0.08 TMAC/s -> FP64    16, FP128     8 GFLOPS (0 of 72 wrong, 5 runs)
+  madu tile 128:   85.80 ms =   0.10 TMAC/s -> FP64    20, FP128    10 GFLOPS (0 of 72 wrong, 5 runs)
+
+== Small results: gpu_bench <GPU> kernels <N> 2048 dp4a
+
+NVIDIA GeForce GTX 1080, N = M = 128, K = 2048
+  dp4a tile  64:    0.06 ms =   0.60 TMAC/s -> FP64    74, FP128    35 GFLOPS (0 of 42 wrong, 200 runs)
+  dp4a tile  96:    0.10 ms =   0.33 TMAC/s -> FP64    41, FP128    19 GFLOPS (0 of 42 wrong, 200 runs)
+  dp4a tile 128:    0.15 ms =   0.23 TMAC/s -> FP64    29, FP128    13 GFLOPS (0 of 42 wrong, 200 runs)
+NVIDIA GeForce GTX 1080, N = M = 256, K = 2048
+  dp4a tile  64:    0.05 ms =   2.70 TMAC/s -> FP64   338, FP128   159 GFLOPS (0 of 72 wrong, 200 runs)
+  dp4a tile  96:    0.09 ms =   1.52 TMAC/s -> FP64   190, FP128    89 GFLOPS (0 of 72 wrong, 200 runs)
+  dp4a tile 128:    0.13 ms =   1.05 TMAC/s -> FP64   131, FP128    61 GFLOPS (0 of 72 wrong, 200 runs)
+NVIDIA GeForce GTX 1080, N = M = 512, K = 2048
+  dp4a tile  64:    0.11 ms =   5.02 TMAC/s -> FP64   628, FP128   295 GFLOPS (0 of 156 wrong, 200 runs)
+  dp4a tile  96:    0.13 ms =   4.04 TMAC/s -> FP64   505, FP128   238 GFLOPS (0 of 156 wrong, 200 runs)
+  dp4a tile 128:    0.15 ms =   3.65 TMAC/s -> FP64   456, FP128   215 GFLOPS (0 of 156 wrong, 200 runs)
+NVIDIA GeForce GTX 1080, N = M = 1024, K = 2048
+  dp4a tile  64:    0.37 ms =   5.77 TMAC/s -> FP64   722, FP128   340 GFLOPS (0 of 420 wrong, 200 runs)
+  dp4a tile  96:    0.46 ms =   4.64 TMAC/s -> FP64   580, FP128   273 GFLOPS (0 of 420 wrong, 200 runs)
+  dp4a tile 128:    0.43 ms =   5.01 TMAC/s -> FP64   626, FP128   295 GFLOPS (0 of 420 wrong, 200 runs)
+
+NVIDIA GeForce RTX 4070 Ti SUPER, N = M = 128, K = 2048
+  dp4a tile  64:    0.05 ms =   0.73 TMAC/s -> FP64    91, FP128    43 GFLOPS (0 of 42 wrong, 200 runs)
+  dp4a tile  96:    0.09 ms =   0.36 TMAC/s -> FP64    45, FP128    21 GFLOPS (0 of 42 wrong, 200 runs)
+  dp4a tile 128:    0.14 ms =   0.25 TMAC/s -> FP64    31, FP128    14 GFLOPS (0 of 42 wrong, 200 runs)
+NVIDIA GeForce RTX 4070 Ti SUPER, N = M = 256, K = 2048
+  dp4a tile  64:    0.05 ms =   2.93 TMAC/s -> FP64   367, FP128   173 GFLOPS (0 of 72 wrong, 200 runs)
+  dp4a tile  96:    0.09 ms =   1.45 TMAC/s -> FP64   182, FP128    86 GFLOPS (0 of 72 wrong, 200 runs)
+  dp4a tile 128:    0.14 ms =   0.98 TMAC/s -> FP64   122, FP128    57 GFLOPS (0 of 72 wrong, 200 runs)
+NVIDIA GeForce RTX 4070 Ti SUPER, N = M = 512, K = 2048
+  dp4a tile  64:    0.05 ms =  11.55 TMAC/s -> FP64  1443, FP128   679 GFLOPS (0 of 156 wrong, 200 runs)
+  dp4a tile  96:    0.09 ms =   5.79 TMAC/s -> FP64   723, FP128   340 GFLOPS (0 of 156 wrong, 200 runs)
+  dp4a tile 128:    0.14 ms =   3.91 TMAC/s -> FP64   489, FP128   230 GFLOPS (0 of 156 wrong, 200 runs)
+NVIDIA GeForce RTX 4070 Ti SUPER, N = M = 1024, K = 2048
+  dp4a tile  64:    0.14 ms =  15.79 TMAC/s -> FP64  1973, FP128   929 GFLOPS (0 of 420 wrong, 200 runs)
+  dp4a tile  96:    0.15 ms =  14.17 TMAC/s -> FP64  1771, FP128   834 GFLOPS (0 of 420 wrong, 200 runs)
+  dp4a tile 128:    0.14 ms =  15.51 TMAC/s -> FP64  1939, FP128   912 GFLOPS (0 of 420 wrong, 200 runs)
+
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = M = 128, K = 2048
+  dp4a tile  64:    0.09 ms =   0.39 TMAC/s -> FP64    49, FP128    23 GFLOPS (0 of 42 wrong, 200 runs)
+  dp4a tile  96:    0.14 ms =   0.25 TMAC/s -> FP64    31, FP128    15 GFLOPS (0 of 42 wrong, 200 runs)
+  dp4a tile 128:    0.09 ms =   0.36 TMAC/s -> FP64    45, FP128    21 GFLOPS (0 of 42 wrong, 200 runs)
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = M = 256, K = 2048
+  dp4a tile  64:    0.29 ms =   0.46 TMAC/s -> FP64    57, FP128    27 GFLOPS (0 of 72 wrong, 200 runs)
+  dp4a tile  96:    0.27 ms =   0.50 TMAC/s -> FP64    62, FP128    29 GFLOPS (0 of 72 wrong, 200 runs)
+  dp4a tile 128:    0.22 ms =   0.62 TMAC/s -> FP64    77, FP128    36 GFLOPS (0 of 72 wrong, 200 runs)
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = M = 512, K = 2048
+  dp4a tile  64:    1.13 ms =   0.48 TMAC/s -> FP64    60, FP128    28 GFLOPS (0 of 156 wrong, 200 runs)
+  dp4a tile  96:    1.01 ms =   0.53 TMAC/s -> FP64    66, FP128    31 GFLOPS (0 of 156 wrong, 200 runs)
+  dp4a tile 128:    0.77 ms =   0.69 TMAC/s -> FP64    87, FP128    41 GFLOPS (0 of 156 wrong, 200 runs)
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = M = 1024, K = 2048
+  dp4a tile  64:    4.42 ms =   0.49 TMAC/s -> FP64    61, FP128    29 GFLOPS (0 of 420 wrong, 80 runs)
+  dp4a tile  96:    3.32 ms =   0.65 TMAC/s -> FP64    81, FP128    38 GFLOPS (0 of 420 wrong, 106 runs)
+  dp4a tile 128:    2.96 ms =   0.73 TMAC/s -> FP64    91, FP128    43 GFLOPS (0 of 420 wrong, 119 runs)
