@@ -228,6 +228,84 @@ static bool check_nv_coopmat_s8_16x16x32(VkInstance inst, VkPhysicalDevice pd, u
     return false;
 }
 
+// Sizes for gemm_coopmat_khr.comp, in the order of its specialization constants.
+struct CoopmatKhrConfig {
+    uint32_t cm_m = 0, cm_n = 0, cm_k = 0; // size of a cooperative matrix, or 0 if there is none that fits
+    uint32_t acc_m = 0, acc_n = 0;         // cooperative matrices per subgroup
+};
+
+// Splits the shader's 128x128 tile evenly among the subgroups of its 256 invocations.
+static bool coopmat_khr_config(uint32_t m, uint32_t n, uint32_t k, uint32_t subgroup_size, CoopmatKhrConfig *out) {
+    if (subgroup_size < 4u || subgroup_size > 256u || 256u % subgroup_size != 0u) return false;
+    if ((k != 16u && k != 32u && k != 64u) || (m != 8u && m != 16u && m != 32u) || (n != 8u && n != 16u && n != 32u)) {
+        return false;
+    }
+    const uint32_t subgroups = 256u / subgroup_size;
+    if (subgroups * (m * n / 4u) > 128u * 5u) return false; // shared memory for the edges of C
+    const uint32_t cells = (128u / m) * (128u / n);
+    if (cells % subgroups != 0u) return false;
+    const uint32_t per_group = cells / subgroups;
+    if (per_group > 16u) return false; // too many for the registers
+    for (uint32_t acc_n : {4u, 2u, 1u}) {
+        if (per_group % acc_n != 0u) continue;
+        const uint32_t acc_m = per_group / acc_n;
+        if ((128u / m) % acc_m != 0u || (128u / n) % acc_n != 0u) continue;
+        *out = CoopmatKhrConfig{m, n, k, acc_m, acc_n};
+        return true;
+    }
+    return false;
+}
+
+static CoopmatKhrConfig find_khr_coopmat(VkInstance inst, VkPhysicalDevice pd, uint32_t subgroup_size) {
+    CoopmatKhrConfig best;
+    uint32_t ext_cnt = 0;
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_cnt, nullptr);
+    std::vector<VkExtensionProperties> exts(ext_cnt);
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &ext_cnt, exts.data());
+    if (std::none_of(exts.begin(), exts.end(), [](const VkExtensionProperties &e) {
+            return std::strcmp(e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0;
+        })) {
+        return best;
+    }
+
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    VkPhysicalDeviceVulkan12Features f12{};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan13Features f13{};
+    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{};
+    fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    f2.pNext = &f12;
+    f12.pNext = &f13;
+    f13.pNext = &fcm;
+    vkGetPhysicalDeviceFeatures2(pd, &f2);
+    if (!fcm.cooperativeMatrix || !f12.shaderInt8 || !f12.storageBuffer8BitAccess || !f12.vulkanMemoryModel ||
+        !f12.vulkanMemoryModelDeviceScope || !f13.computeFullSubgroups) {
+        return best;
+    }
+
+    auto pfn = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+        vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+    if (!pfn) return best;
+    uint32_t cnt = 0;
+    pfn(pd, &cnt, nullptr);
+    std::vector<VkCooperativeMatrixPropertiesKHR> props(cnt);
+    for (auto &p : props) p.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    pfn(pd, &cnt, props.data());
+    for (const auto &p : props) {
+        CoopmatKhrConfig c;
+        if (p.AType == VK_COMPONENT_TYPE_SINT8_KHR && p.BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+            p.CType == VK_COMPONENT_TYPE_SINT32_KHR && p.ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+            !p.saturatingAccumulation && p.scope == VK_SCOPE_SUBGROUP_KHR &&
+            coopmat_khr_config(p.MSize, p.NSize, p.KSize, subgroup_size, &c) &&
+            c.cm_m * c.cm_n * c.cm_k > best.cm_m * best.cm_n * best.cm_k) {
+            best = c;
+        }
+    }
+    return best;
+}
+
 static void query_device_info(VkInstance inst, VkPhysicalDevice pd, uint32_t idx, crtblas_device_info_t *info) {
     std::memset(info, 0, sizeof(*info));
     info->index = idx;
@@ -432,7 +510,7 @@ struct crtblas_ctx {
     }
 
     bool create_pipeline(PipelineObj &p, const uint32_t *code, size_t code_bytes,
-                         uint32_t num_bindings, uint32_t pc_size) {
+                         uint32_t num_bindings, uint32_t pc_size, const CoopmatKhrConfig *khr = nullptr) {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = code_bytes;
@@ -472,6 +550,14 @@ struct crtblas_ctx {
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = p.mod;
         cpci.stage.pName = "main";
+        static_assert(sizeof(CoopmatKhrConfig) == 5 * sizeof(uint32_t), "one specialization constant per field");
+        VkSpecializationMapEntry entries[5];
+        for (uint32_t i = 0; i < 5; ++i) entries[i] = {i, i * 4u, 4u};
+        VkSpecializationInfo spec{5, entries, sizeof(CoopmatKhrConfig), khr};
+        if (khr) {
+            cpci.stage.pSpecializationInfo = &spec;
+            cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        }
         if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipeline) != VK_SUCCESS) {
             return false;
         }
@@ -870,6 +956,61 @@ struct crtblas_ctx {
         }
     }
 
+    // Fastest of three INT8 GEMMs of size n x n x n with one of the two shaders, in ms, or a negative number.
+    double time_gemm(const PipelineObj &pipe, uint32_t tile_mn, uint32_t n) {
+        double best = -1.0;
+        for (int i = 0; i < 3; ++i) {
+            vkResetCommandBuffer(cmd, 0);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return -1.0;
+            vkCmdFillBuffer(cmd, d_packA.buffer, 0, VK_WHOLE_SIZE, 0x01010101u);
+            mem_barrier(cmd);
+            vkCmdResetQueryPool(cmd, query_pool, 0, 4);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 0);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+            GemmDp4aPC pc{n, n, n, n, n / 4u, n, 0u};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
+            vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd, n / tile_mn, n / tile_mn, kNumModuli);
+            mem_barrier(cmd);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 1);
+            if (vkEndCommandBuffer(cmd) != VK_SUCCESS || !submit_and_wait()) return -1.0;
+            uint64_t ts[2] = {0, 0};
+            if (vkGetQueryPoolResults(device, query_pool, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+                return -1.0;
+            }
+            const double ms = static_cast<double>(ts_delta(ts[1], ts[0])) * timestamp_period_ns * 1e-6;
+            if (best < 0.0 || ms < best) best = ms;
+        }
+        return best;
+    }
+
+    // A driver can offer cooperative matrices on a GPU without matrix units, where they can be much slower
+    // than DP4A. Both shaders compute the same integers, so this only affects the speed.
+    bool coopmat_is_faster(bool debug) {
+        if (timestamp_valid_bits == 0) return false;
+        for (uint32_t n : {128u, 512u}) { // the small one first, because emulation takes long
+            const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(kNumModuli) * n * n;
+            if (!ensure_buf(d_packA, bytes, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+                !ensure_buf(d_sums, bytes * 4u, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                return false;
+            }
+            bind_buffers(ds_gemm, {d_packA.buffer, d_packA.buffer, d_sums.buffer});
+            const double dp4a = time_gemm(pipe_gemm, 64u, n);
+            const double coop = time_gemm(pipe_coopmat, 128u, n);
+            if (debug) std::fprintf(stderr, "[crtblas] %u: DP4A %.4f ms, cooperative matrices %.4f ms\n", n, dp4a, coop);
+            if (dp4a < 0.0 || coop < 0.0) return false;
+            if (n == 128u && coop > 4.0 * dp4a) return false;
+            if (n == 512u) return coop < dp4a;
+        }
+        return false;
+    }
+
     void read_timestamps(crtblas_timing_t *t) {
         if (!t || timestamp_valid_bits == 0) return;
         uint64_t ts[4] = {0, 0, 0, 0};
@@ -1060,7 +1201,17 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
 
     const char *no_cm_env = std::getenv("CRTBLAS_NO_COOPMAT");
     bool allow_cm = !(no_cm_env && std::strcmp(no_cm_env, "1") == 0);
-    bool enable_coopmat = allow_cm && (ctx->info.has_coop_matrix != 0);
+    // CRTBLAS_COOPMAT is for testing: "khr" uses the cross-vendor shader even if DP4A is faster, and "nv"
+    // uses the shader for VK_NV_cooperative_matrix, which is otherwise only for drivers without the KHR one.
+    const char *cm_env = std::getenv("CRTBLAS_COOPMAT");
+    const bool force_khr = cm_env && std::strcmp(cm_env, "khr") == 0;
+    const bool force_nv = cm_env && std::strcmp(cm_env, "nv") == 0;
+    CoopmatKhrConfig khr;
+    if (allow_cm && !force_nv && props2.properties.apiVersion >= VK_API_VERSION_1_3) {
+        khr = find_khr_coopmat(ctx->instance, ctx->phys, ctx->info.subgroup_size);
+    }
+    const bool enable_khr = khr.cm_m != 0u;
+    const bool enable_nv = allow_cm && !enable_khr && ctx->info.has_coop_matrix != 0;
 
     VkPhysicalDeviceFeatures feats{};
     feats.shaderFloat64 = VK_TRUE;
@@ -1081,11 +1232,21 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     fcm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV;
     fcm.cooperativeMatrix = VK_TRUE;
 
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm_khr{};
+    fcm_khr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+    fcm_khr.cooperativeMatrix = VK_TRUE;
+
     std::vector<const char *> dev_exts;
-    if (enable_coopmat) {
+    if (enable_nv) {
         dev_exts.push_back(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME);
         f13.pNext = &f12;
         f12.pNext = &fcm;
+    }
+    if (enable_khr) {
+        dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        f13.computeFullSubgroups = VK_TRUE;
+        f13.pNext = &f12;
+        f12.pNext = &fcm_khr;
     }
 
     VkDeviceCreateInfo dci{};
@@ -1153,7 +1314,12 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         crtblas_destroy(ctx);
         return nullptr;
     }
-    if (enable_coopmat) {
+    bool khr_ready = false;
+    if (enable_khr) {
+        khr_ready = ctx->create_pipeline(ctx->pipe_coopmat, crtblas_spv::gemm_coopmat_khr_words,
+                                         crtblas_spv::gemm_coopmat_khr_size, 3, sizeof(GemmDp4aPC), &khr);
+    }
+    if (enable_nv) {
         if (ctx->create_pipeline(ctx->pipe_coopmat, crtblas_spv::gemm_coopmat_words,
                                  crtblas_spv::gemm_coopmat_size, 3, sizeof(GemmDp4aPC))) {
             ctx->use_coopmat = true;
@@ -1199,6 +1365,20 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     ctx->ds_recon        = sets[5];
     ctx->ds_recon_f128   = sets[6];
     ctx->ds_native       = sets[7];
+
+    const char *debug_env = std::getenv("CRTBLAS_DEBUG");
+    const bool debug = debug_env && std::strcmp(debug_env, "1") == 0;
+    if (khr_ready) {
+        const bool faster = ctx->coopmat_is_faster(debug);
+        ctx->destroy_buf(ctx->d_packA); // leave the memory to the products
+        ctx->destroy_buf(ctx->d_sums);
+        ctx->use_coopmat = faster || force_khr;
+        ctx->info.has_coop_matrix = ctx->use_coopmat ? 1 : 0;
+        if (debug) {
+            std::fprintf(stderr, "[crtblas] VK_KHR_cooperative_matrix %ux%ux%u, subgroups of %u: %s\n", khr.cm_m,
+                         khr.cm_n, khr.cm_k, ctx->info.subgroup_size, ctx->use_coopmat ? "used" : "not used");
+        }
+    }
 
     return ctx;
 }

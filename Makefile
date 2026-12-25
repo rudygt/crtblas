@@ -36,7 +36,7 @@ else
     SPIRV_VAL := true
 endif
 
-SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat reconstruct reconstruct_f128 native_fp64
+SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat gemm_coopmat_khr reconstruct reconstruct_f128 native_fp64
 SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
 # `make check` runs on Mesa's CPU Vulkan driver by default (no GPU needed; DP4A path only).
@@ -46,7 +46,7 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-buffers check-split check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen check-python check-julia
+CHECKS := check-edge check-coopmat check-buffers check-split check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen check-python check-julia
 
 # Python with numpy-quaddtype, for check-python: python3 if it has it, else a temporary uv environment.
 # Without either, `make check` skips check-python.
@@ -63,7 +63,7 @@ HAVE_LAPACK = $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }
 
 .PHONY: all clean packages check check-device check-flexiblas $(CHECKS)
 
-all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_split build/test_zgemm build/test_qgemm
+all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_split build/test_zgemm build/test_qgemm build/test_coopmat
 
 build/spv/%.spv: shaders/%.comp
 	@mkdir -p build/spv
@@ -102,6 +102,9 @@ build/test_split: tests/test_split.cpp build/libcrtblas.so
 
 build/test_zgemm: tests/test_zgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -o $@ tests/test_zgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl
+
+build/test_coopmat: tests/test_coopmat.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_coopmat.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
@@ -151,6 +154,9 @@ check-device: all
 
 check-edge: check-device
 	$(CHECK_ENV) ./build/test_edge_cases "$(CHECK_DEVICE)"
+
+check-coopmat: check-device
+	$(CHECK_ENV) ./build/test_coopmat "$(CHECK_DEVICE)"
 
 check-buffers: check-device
 	$(CHECK_ENV) ./build/test_buffers "$(CHECK_DEVICE)"

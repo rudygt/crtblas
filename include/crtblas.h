@@ -69,7 +69,8 @@ typedef struct {
     uint32_t device_type; /* VkPhysicalDeviceType */
     int      has_dp4a_signed;
     int      has_dp4a_unsigned;
-    int      has_coop_matrix;
+    int      has_coop_matrix;    /* crtblas_device_info: the matrix units are used.
+                                  * crtblas_list_devices: has NVIDIA matrix units (others are timed when opened) */
     int      has_fp64;
     int      has_int64;
     uint32_t subgroup_size;

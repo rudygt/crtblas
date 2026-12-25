@@ -3,7 +3,7 @@
 Consumer GPUs are slow at FP64 and have no FP128 hardware, but they are very fast at multiplying small integers. `crtblas` uses Ozaki Scheme II: it scales the inputs to large integers, splits those into remainders modulo many small coprime numbers ("channels", 16 for FP64 and 34 for FP128), multiplies the INT8 matrices of each channel exactly with INT32 accumulation, and puts the results back together with the Chinese Remainder Theorem (CRT).
 
 - **Two automatic compute paths (shared by both FP64 and FP128):**
-  1. **Tensor Core fast path (`VK_NV_cooperative_matrix`, `16×16×32` `SINT8 → SINT32`):** Vectorized `uvec4` loads + fully unrolled scalar cooperative accumulators (`BM=128, BN=128, BK=64`) launching all 16 or 34 channels in a single dispatch.
+  1. **Matrix-unit path (`VK_KHR_cooperative_matrix`, `SINT8 → SINT32`):** Works with the matrix sizes that the driver offers, such as `16×16×32` on NVIDIA and `16×16×16` on AMD, and launches all 16 or 34 channels in a single dispatch. Some drivers offer cooperative matrices on GPUs without fast matrix units, so opening a device times this path against DP4A and uses the faster one. NVIDIA drivers without this extension use `VK_NV_cooperative_matrix`.
   2. **Universal DP4A path (Vulkan 1.3 core `OpSDot` / `OpUDot`, `PackedVectorFormat4x8Bit`):** Runs on GPUs without Tensor Cores (e.g., Pascal GTX 1080 `IDP.4A`, AMD RDNA2 `v_dot4_i32_i8`).
 - **Bit-reproducible CRT pipeline across vendors:** Pure integer bit-level scaling (FTZ-safe, no `ldexp` overflow), exact multi-limb CRT reconstruction (`7×19-bit` for FP64, `6×44-bit` for FP128), and single-step IEEE-754 round-to-nearest-even produce **0 bit differences** relative to the quantized CRT model across NVIDIA Pascal, NVIDIA Ada, AMD RDNA2, and the Python CPU reference.
 
@@ -11,7 +11,7 @@ Consumer GPUs are slow at FP64 and have no FP128 hardware, but they are very fas
 
 - **FP64 (16 channels):** 16 pairwise coprime moduli $\le 256$ (`256, 255, 253, 251, 247, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191`, $M > 2^{125.19}$), 2× `OpUDot` per element for 56-bit splitting, `7×19-bit` signed limb CRT reconstruction.
 - **FP128 (34 channels):** 34 pairwise coprime moduli $\le 256$ (`256, 253, 251, 249, 247, 241, 239, 235, 233, 229, 227, 223, 217, 211, 199, 197, 193, 191, 181, 179, 173, 167, 163, 157, 151, 149, 139, 137, 131, 127, 113, 109, 107, 103`, $M \approx 2^{254.95} < 2^{255}$), 4× `OpUDot` per element for 120-bit (15-byte) splitting, `6×44-bit` signed `int64` limb CRT reconstruction into 256-bit unsigned magnitude, and single-step exact IEEE-754 `binary128` RNE.
-- Both precisions share the exact same `gemm_coopmat.comp` / `gemm_dp4a.comp` INT8 matrix multiplication kernels (`Z = 16` or `Z = 34`).
+- Both precisions share the exact same `gemm_coopmat_khr.comp` / `gemm_coopmat.comp` / `gemm_dp4a.comp` INT8 matrix multiplication kernels (`Z = 16` or `Z = 34`).
 
 ## References
 

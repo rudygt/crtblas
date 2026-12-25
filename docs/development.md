@@ -14,6 +14,7 @@ Build outputs in `build/`:
 - `build/libcrtblas_shim.so` — Drop-in `LD_PRELOAD` BLAS interceptor (LP64 & ILP64).
 - `build/test_crtblas` — Device lister, FP64 verifier, and multi-GPU FP64 benchmark CLI.
 - `build/test_edge_cases` — Adversarial FP64 edge-case suite (partial tiles, strides/canaries, subnormals, limit guard, accuracy modes).
+- `build/test_coopmat` — Compares the `VK_KHR_cooperative_matrix` path with the DP4A path, bit by bit. Skipped if the driver offers no suitable matrix size.
 - `build/test_buffers` — GPU-resident buffer & `crtblas_dgemm_dev` / `crtblas_qgemm_dev` verification suite.
 - `build/test_split` — Checks that products too large for the GPU, which run in blocks, give the same bits as in one piece. It sets `CRTBLAS_MAX_BUFFER_MB`, which lowers the buffer limit so that small products are split. Also tests `crtblas_dsyrk`, and `crtblas_dgemm` with the same matrix as `A` and `B`.
 - `build/test_zgemm` — Complex FP64 (`ZGEMM`) verifier and benchmark CLI.
@@ -26,7 +27,7 @@ Build outputs in `build/`:
 
 ```bash
 make -j check                      # CPU Vulkan driver
-make -j check CHECK_DEVICE=4070    # real GPU, including the Tensor Core path
+make -j check CHECK_DEVICE=4070    # real GPU, including the matrix-unit path
 make check-flexiblas FLEXIBLAS_LIBDIR=/usr/lib64   # live hook test; needs FlexiBLAS 3.x
 ```
 
