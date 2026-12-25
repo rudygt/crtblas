@@ -1,7 +1,8 @@
 The prebuilt crtblas packages contain these runtime libraries. crtblas itself is under the Apache
 License 2.0, see LICENSE.
 
-- Linux: libgomp, from GCC (in the crtblas.libs folder).
+- Linux: libgomp, from GCC (in the crtblas.libs folder), and libstdc++ and libgcc, from GCC (linked into
+  libcrtblas_shim.so).
 - Windows: libgomp, libstdc++ and libgcc, from GCC, and winpthreads and the runtime of MinGW-w64
   (all linked into crtblas_eigh.dll).
 

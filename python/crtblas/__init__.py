@@ -370,7 +370,9 @@ class Device:
     @staticmethod
     def _no_device(spec: object) -> str:
         names = ", ".join(f"{d.index}: {d.name}{'' if d.usable else ' (not usable)'}" for d in list_devices())
-        return f"could not open device {spec!r}. Vulkan devices: {names or 'none'}"
+        spec = os.environ.get("CRTBLAS_DEVICE", "") if spec is None else spec
+        problem = "found no usable GPU" if spec == "" else f"could not open device {spec!r}"
+        return f"{problem}. Vulkan devices: {names or 'none'}"
 
     def close(self) -> None:
         """Free the GPU resources. Repeated calls are harmless."""

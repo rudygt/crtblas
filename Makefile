@@ -77,8 +77,10 @@ build/libcrtblas.so: src/crtblas.cpp include/crtblas.h build/spv_embed.hpp
 	@mkdir -p build
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -o $@ src/crtblas.cpp $(VK_LIB) -lpthread
 
-build/libcrtblas_shim.so: src/blas_shim.cpp src/refusals.hpp build/libcrtblas.so
-	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -shared -o $@ src/blas_shim.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread
+# Contains all of crtblas and its own C++ runtime: loaded into another program before that program's own
+# libraries, the system's libstdc++ would replace a newer one that they need.
+build/libcrtblas_shim.so: src/blas_shim.cpp src/blas_shim.map src/refusals.hpp src/crtblas.cpp include/crtblas.h build/spv_embed.hpp
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -static-libstdc++ -static-libgcc -Wl,--version-script=src/blas_shim.map -o $@ src/blas_shim.cpp src/crtblas.cpp $(VK_LIB) -ldl -lpthread
 
 build/libflexiblas_hook_crtblas.so: src/flexiblas_hook.cpp src/refusals.hpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -shared -o $@ src/flexiblas_hook.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl -lpthread

@@ -113,6 +113,21 @@ On **Ovalene** (12.78 TFLOPs of DF-MP2 contractions) on the RTX 4070 Ti SUPER, p
 >
 > These refusals were counted with crtblas 0.1.0. Since then, `accurate` checks the result instead of only the inputs (see [Accuracy](accuracy.md)). It still refuses DF-MP2 products of naphthalene, but accepts the ones of a crystal RPA calculation.
 
+### 4c. Other Programs (Estimates)
+
+These have not been run end to end on the GPU. The programs ran on the CPU of the same computer under WSL2, which has no Vulkan driver for the RTX 4070 Ti SUPER. Products of the same sizes ran on the card under Windows, with random matrices, in `accurate` mode and including transfers.
+
+| Program | Product | CPU | `crtblas` 4070 |
+| --- | --- | ---: | ---: |
+| NumPy `X.T @ X`, `X` is 6000 × 2000 | `DSYRK` | 61 ms | about 26 ms |
+| NumPy `X.T @ X`, `X` is 8000 × 4000 | `DSYRK` | 309 ms | about 110 ms |
+| GEMMA relatedness matrix, 4,000 samples, per 20,000 variants | `DGEMM` with `A = B` | 1,320 ms | 119 ms |
+| PySCF crystal RPA, 1344 × 1344 × 6144 | `ZGEMM` | 210 ms | 50 ms |
+
+- **NumPy:** it copies one half of the result to the other itself. The GPU column includes 11 ms and 60 ms for that and for allocating the result, measured on the CPU. The products alone took 15 ms and 50 ms.
+- **PySCF crystal RPA:** the whole step takes about 65 s on the CPU for 16 silicon atoms and 40 frequencies, and an estimated 31–39 s with `crtblas`. In our runs, the CPU was much faster with `OPENBLAS_NUM_THREADS=7 OMP_NUM_THREADS=7` than with the default settings, so the comparison uses those. Crystal MP2 does not benefit, because PySCF cuts its products into pieces that are too small.
+- **GEMMA 1.0 (development version):** 8,000 samples and 500,000 variants take about 7.5 minutes on the CPU, scaled up from 20,000 variants, and an estimated 3.7 minutes with `crtblas`. The release 0.98.5 gains only about 7%, because it spends most of its time in a single-threaded step.
+
 ## 5. `FP128` Symmetric Eigensolver (Example)
 
 [`examples/fp128_eigen.hpp`](../examples/fp128_eigen.hpp) computes all eigenvalues and eigenvectors of a dense symmetric `FP128` matrix. LAPACK computes an ordinary FP64 eigendecomposition on the CPU, then a few refinement steps, each made of four `crtblas_qgemm` products, bring it to `FP128` accuracy (method: Ogita & Aishima). It needs LAPACK; the `crtblas` library itself does not.

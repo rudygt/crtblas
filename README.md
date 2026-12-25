@@ -97,11 +97,22 @@ crtblas_destroy(ctx);
 
 ## Existing NumPy, SciPy and PySCF programs
 
-On Linux, a preloaded library sends large `FP64` products to the GPU and leaves the rest to the CPU:
+On Linux, `crtblas-run` starts a program with its large `FP64` products on the GPU. The rest stays on the CPU:
 
 ```bash
-LD_PRELOAD=$PWD/build/libcrtblas_shim.so CRTBLAS_VERBOSE=1 python3 your_program.py
+crtblas-run -v python your_program.py     # -v shows what runs on the GPU
 ```
+
+What to expect from an RTX 4070 Ti SUPER, compared with a good multithreaded CPU library:
+
+| Program | What gets faster | Speedup |
+| --- | --- | --- |
+| PySCF, large molecules | DF-MP2 energies, with `CRTBLAS_ACCURACY=fast` | 1.5–2.5×, or up to 1.4× for the whole run |
+| PySCF, crystals | RPA energies, from about 16 atoms | about 2× (estimate) |
+| [GEMMA](https://github.com/genetics-statistics/GEMMA) 1.0, in development (genetics) | Whole analysis of 8,000 samples and 500,000 variants | about 2× (estimate) |
+| NumPy | `X.T @ X` and `np.cov`, from about 2,000 columns | 2–3× (estimate) |
+
+Small products, sparse matrices and solvers such as `np.linalg.solve` gain little or nothing. [How this was measured](docs/benchmarks.md#4c-other-programs-estimates).
 
 There is also a plugin for FlexiBLAS. See [Accelerating existing programs](docs/blas.md) for both and all settings.
 
