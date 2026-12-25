@@ -1,4 +1,5 @@
-"""Compares the browser engine (web/crtblas-webgpu.js) with crtblas, bit by bit. Run with `make check-web`.
+"""Compares the browser engine (web/crtblas-webgpu.js) with crtblas, bit by bit, and the ice
+crystal demo with known results. Run with `make check-web`.
 
 Usage: check_web.py DEVICE    Needs Node.js. NODE_PATH_WEBGPU is a folder with `npm install webgpu`.
 """

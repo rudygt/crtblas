@@ -7,6 +7,8 @@ How does a flat ice crystal scatter light? The page runs the same calculation in
 - `gpu.js`: the matrix products in `FP128` on the GPU, with [`../crtblas-webgpu.js`](../crtblas-webgpu.js).
 - `demo.js`, `index.html`: the page.
 
+`make check-web` compares the results with those of [`examples/scattering.py`](../../examples/scattering.py), a separate program that was checked against NASA's. For ratios of 1, 2.5 and 4, the extinction agrees to 0.01 % or better, and the brightness to the side and backwards to 0.2 % or better.
+
 To try it, run `python3 -m http.server -d web` and open `http://localhost:8000/scattering/`. Without WebGPU, everything runs on the CPU.
 
 ## Is it fair to `FP64`?
