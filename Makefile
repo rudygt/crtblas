@@ -36,7 +36,7 @@ else
     SPIRV_VAL := true
 endif
 
-SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat reconstruct reconstruct_f128 native_fp64
+SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat reconstruct reconstruct_f128 native_fp64 residue_syrk
 SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
 # `make check` runs on Mesa's CPU Vulkan driver by default (no GPU needed; DP4A path only).
@@ -48,10 +48,10 @@ ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
 endif
 CHECKS := check-edge check-buffers check-split check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-crtblas-run check-fork check-eigen check-python check-julia
 
-# Python with numpy-quaddtype, for check-python: python3 if it has it, else a temporary uv environment.
+# Python with numpy-quaddtype and mpmath, for check-python: python3 if it has it, else a temporary uv environment.
 # Without either, `make check` skips check-python.
-QUAD_PYTHON = $(shell for p in "python3" "uv run -q --no-project --python >=3.12 --with numpy-quaddtype python"; do \
-  $$p -c 'import numpy_quaddtype' 2>/dev/null && echo "$$p" && break; done)
+QUAD_PYTHON = $(shell for p in "python3" "uv run -q --no-project --python >=3.12 --with numpy-quaddtype --with mpmath python"; do \
+  $$p -c 'import numpy_quaddtype, mpmath' 2>/dev/null && echo "$$p" && break; done)
 
 JULIA ?= julia
 HAVE_JULIA = $(shell command -v $(JULIA) 2>/dev/null)
@@ -75,13 +75,13 @@ build/spv/%.spv: shaders/%.comp
 build/spv_embed.hpp: $(SPV_FILES) tools/embed_spv.py
 	python3 tools/embed_spv.py $@ $(SPV_FILES)
 
-build/libcrtblas.so: src/crtblas.cpp include/crtblas.h build/spv_embed.hpp
+build/libcrtblas.so: src/crtblas.cpp src/residues.hpp include/crtblas.h build/spv_embed.hpp
 	@mkdir -p build
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -o $@ src/crtblas.cpp $(VK_LIB) -lpthread
 
 # Contains all of crtblas and its own C++ runtime: loaded into another program before that program's own
 # libraries, the system's libstdc++ would replace a newer one that they need.
-build/libcrtblas_shim.so: src/blas_shim.cpp src/blas_shim.map src/refusals.hpp src/crtblas.cpp include/crtblas.h build/spv_embed.hpp
+build/libcrtblas_shim.so: src/blas_shim.cpp src/blas_shim.map src/refusals.hpp src/crtblas.cpp src/residues.hpp include/crtblas.h build/spv_embed.hpp
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -static-libstdc++ -static-libgcc -Wl,--version-script=src/blas_shim.map -o $@ src/blas_shim.cpp src/crtblas.cpp $(VK_LIB) -ldl -lpthread
 
 build/libflexiblas_hook_crtblas.so: src/flexiblas_hook.cpp src/refusals.hpp build/libcrtblas.so
@@ -122,23 +122,24 @@ build/fp128_eigen: examples/fp128_eigen.cpp examples/fp128_eigen.hpp build/libcr
 
 # Not part of `all`: crtblas plus the FP128 eigensolver, used by the Python package. It depends on the
 # Makefile because packages install whatever is in build/.
-build/libcrtblas_eigh.so: src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
-	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -fext-numeric-literals -fopenmp -shared -o $@ src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp $(VK_LIB) -lpthread
+build/libcrtblas_eigh.so: src/crtblas.cpp src/residues.hpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -fext-numeric-literals -fopenmp -shared -o $@ src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp $(VK_LIB) -lpthread
 
 # The same library for Windows, cross-compiled with MinGW-w64. The Vulkan import library is generated
 # from the functions that are used, because there is no Vulkan SDK for MinGW in Linux distributions.
 MINGW ?= x86_64-w64-mingw32-
 VK_HEADERS := $(abspath $(firstword $(wildcard third_party/vulkan-local/usr/include /usr/include)))
-build/crtblas_eigh.dll: src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
+build/crtblas_eigh.dll: src/crtblas.cpp src/residues.hpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
 	@mkdir -p build/mingw/include
 	ln -sfn $(VK_HEADERS)/vulkan build/mingw/include/vulkan
 	ln -sfn $(VK_HEADERS)/vk_video build/mingw/include/vk_video
 	$(MINGW)g++-posix $(filter-out -fPIC,$(BASE_CXXFLAGS)) $(CXXFLAGS) -Ibuild/mingw/include -c -o build/mingw/crtblas.o src/crtblas.cpp
 	$(MINGW)g++-posix $(filter-out -fPIC,$(BASE_CXXFLAGS)) $(CXXFLAGS) -fopenmp -c -o build/mingw/eigh_capi.o src/eigh_capi.cpp
 	$(MINGW)g++-posix $(filter-out -fPIC,$(BASE_CXXFLAGS)) $(CXXFLAGS) -c -o build/mingw/quad_ops.o src/quad_ops.cpp
+	$(MINGW)g++-posix $(filter-out -fPIC,$(BASE_CXXFLAGS)) $(CXXFLAGS) -fopenmp -c -o build/mingw/multiprecision.o src/multiprecision.cpp
 	{ echo "LIBRARY vulkan-1.dll"; echo EXPORTS; $(MINGW)nm -u build/mingw/crtblas.o | grep -o "vk[A-Z].*"; } > build/mingw/vulkan-1.def
 	$(MINGW)dlltool -d build/mingw/vulkan-1.def -l build/mingw/libvulkan-1.a
-	$(MINGW)g++-posix -shared -static -s -fopenmp -Wl,--export-all-symbols -o $@ build/mingw/crtblas.o build/mingw/eigh_capi.o build/mingw/quad_ops.o build/mingw/libvulkan-1.a
+	$(MINGW)g++-posix -shared -static -s -fopenmp -Wl,--export-all-symbols -o $@ build/mingw/crtblas.o build/mingw/eigh_capi.o build/mingw/quad_ops.o build/mingw/multiprecision.o build/mingw/libvulkan-1.a
 
 # Source, Linux and Windows Python packages in dist/. Needs Docker.
 packages:
@@ -218,7 +219,7 @@ check-eigen: check-device
 
 check-python: check-device build/libcrtblas_eigh.so
 	@python="$(QUAD_PYTHON)"; if [ -z "$$python" ]; then \
-	  echo "SKIP check-python: needs uv, or Python 3.12+ with numpy-quaddtype"; \
+	  echo "SKIP check-python: needs uv, or Python 3.12+ with numpy-quaddtype and mpmath"; \
 	else \
 	  $(CHECK_ENV) CRTBLAS_LIBRARY=$(CURDIR)/build/libcrtblas_eigh.so PYTHONPATH=python $$python tests/test_python.py; \
 	fi
@@ -235,7 +236,7 @@ check-julia: check-device build/libcrtblas_eigh.so
 # Not part of `check`: needs Node.js and the WebGPU library of Chrome, which npm downloads.
 check-web: check-device build/libcrtblas_eigh.so
 	@test -d build/web/node_modules/webgpu || npm install --silent --no-audit --no-fund --prefix build/web webgpu
-	@python="$(QUAD_PYTHON)"; test -n "$$python" || { echo "check-web needs uv, or Python 3.12+ with numpy-quaddtype"; exit 1; }; \
+	@python="$(QUAD_PYTHON)"; test -n "$$python" || { echo "check-web needs uv, or Python 3.12+ with numpy-quaddtype and mpmath"; exit 1; }; \
 	  $(CHECK_ENV) CRTBLAS_LIBRARY=$(CURDIR)/build/libcrtblas_eigh.so PYTHONPATH=python NODE_PATH_WEBGPU=build/web \
 	  $$python tests/check_web.py "$(CHECK_DEVICE)"
 

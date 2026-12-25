@@ -92,7 +92,7 @@ such as `np.sqrt` and `np.exp` work on them, on the CPU.
 
 ### FP128 arithmetic on Windows
 
-`matmul`, `eigh` and `solve` run at full speed on Windows. But your own arithmetic with FP128 arrays, such as
+`matmul`, `eigh`, `solve` and `solve_spd` run at full speed on Windows. But your own arithmetic with FP128 arrays, such as
 `a + b`, `a / b` or `np.sqrt(a)`, is about 70 times slower there than it could be. This part does not run in
 crtblas, but in [numpy-quaddtype](https://github.com/numpy/numpy-quaddtype), the package that adds FP128 to
 NumPy. Time for one number on a Ryzen 7 7800X3D, with numpy-quaddtype 1.1.0:
@@ -172,6 +172,42 @@ print(float(abs(crtblas.solve(a, b) - 1).max()))   # at most about 1e-34
   python-flint is faster. See the
   [benchmarks](https://github.com/rudygt/crtblas/blob/main/docs/benchmarks.md#6-fp128-linear-systems-python) and
   [how it works](https://github.com/rudygt/crtblas/blob/main/docs/algorithm.md#linear-systems).
+
+## More digits than FP128
+
+`solve_spd` solves systems with a symmetric positive definite matrix in up to 1,024 bits (308 digits). It needs
+[mpmath](https://mpmath.org): install `crtblas[multiprecision]`.
+
+```python
+import math
+
+import mpmath
+import numpy as np
+
+import crtblas
+
+mpmath.mp.prec = 512  # for your own arithmetic: mpmath rounds to 53 bits by default
+
+# A multiple of the Hilbert matrix with a condition number of about 1e149
+i = np.arange(100).astype(object)
+a = math.lcm(*range(1, 200)) // (i[:, None] + i + 1)
+b = a.sum(axis=1)  # so all entries of x are 1
+
+x = crtblas.solve_spd(a, b, bits=1024)
+print(mpmath.nstr(max(abs(x - 1)), 3))  # below 1e-140
+```
+
+- **Input:** arrays of `mpmath.mpf` or Python integers, `mpmath.matrix`, and NumPy arrays in FP64 or FP128, which
+  are taken as exact. Only the lower triangle of `a` is used. The result is an array of `mpmath.mpf`.
+- **Accuracy:** unlike `solve`, it does not refine the solution. A condition number of 1e50 costs 50 digits, so choose
+  `bits` large enough. If no digit would be left, or if `a` is not positive definite, `solve_spd` raises
+  `numpy.linalg.LinAlgError`.
+- **When it helps:** first try `solve`, which is usually enough up to condition numbers of about 1e30.
+- **Speed:** on an RTX 4070 Ti SUPER, 2,048 unknowns take 0.8 s with 256 bits. See the
+  [benchmarks](https://github.com/rudygt/crtblas/blob/main/docs/benchmarks.md#7-linear-systems-with-256-to-1024-bits-python).
+
+[examples/helium.py](https://github.com/rudygt/crtblas/blob/main/examples/helium.py) calculates the energy of the helium
+atom. With 1,000 functions, FP128 is not enough, and 256 bits give an error of 2.5e-16.
 
 ## Errors and limits
 

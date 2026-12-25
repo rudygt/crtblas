@@ -43,7 +43,7 @@ print(float(w[0]))                                   # 9.1974198206514...e-23, c
 print(np.linalg.eigvalsh(a.astype(np.float64))[0])   # about -8.7e-18: even the sign is wrong
 ```
 
-See the [Python guide](docs/python.md) for `FP128` arrays, accuracy modes and limits.
+If `FP128` is not enough, `solve_spd` solves positive definite systems [in up to 1,024 bits](docs/python.md#more-digits-than-fp128). See the [Python guide](docs/python.md) for `FP128` arrays, accuracy modes and limits.
 
 ## Speed up existing programs
 

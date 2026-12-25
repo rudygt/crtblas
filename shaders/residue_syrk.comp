@@ -1,0 +1,51 @@
+#version 460
+// One step of the Cholesky factorization in src/multiprecision.cpp: for the 64 columns j from 64 * J on, and all
+// rows i from there on, the sum over k < 64 * J of L[i][k] * L[j][k], modulo primes below 8192.
+//
+// L has one part for each finished block b of 64 columns. It holds the rows below the block, so N - 64 (b + 1)
+// rows, for one prime after the other. A row is 32 words with two residues each.
+// One workgroup computes 64 x 64 sums for one prime. Each invocation computes 4 x 4 of them.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer InL { uint L[]; };
+layout(std430, binding = 1) readonly buffer InPrimes { uint primes[]; };
+layout(std430, binding = 2) writeonly buffer OutSums { uint sums[]; }; // [prime - first][i - 64 J][j - 64 J]
+layout(push_constant) uniform PC { uint N, J, P, first; } pc;
+
+shared uint As[8][65];
+shared uint Bs[8][65];
+
+void main() {
+  uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y, tid = ty * 16u + tx;
+  uint lr = tid >> 3u, lw = tid & 7u; // what this invocation loads: word lw of rows lr and lr + 32
+  uint c = pc.first + gl_WorkGroupID.x, m = primes[c], tm = gl_WorkGroupID.y * 64u, j0 = pc.J * 64u;
+  uint lo[4][4], hi[4][4], s[4][4];
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { lo[i][j] = 0u; hi[i][j] = 0u; s[i][j] = 0u; }
+  for (uint b = 0u; b < pc.J; ++b) {
+    uint below = 64u * (b + 1u), rows = pc.N - below;
+    uint base = 32u * (pc.P * (b * pc.N - 32u * b * (b + 1u)) + c * rows + j0 - below);
+    for (uint kw = 0u; kw < 32u; kw += 8u) {
+      for (uint h = 0u; h < 64u; h += 32u) {
+        As[lw][lr + h] = L[base + (tm + lr + h) * 32u + kw + lw];
+        Bs[lw][lr + h] = L[base + (lr + h) * 32u + kw + lw];
+      }
+      barrier();
+      for (uint k = 0u; k < 8u; ++k) {
+        uint al[4], ah[4], bl[4], bh[4];
+        for (uint i = 0u; i < 4u; ++i) {
+          uint x = As[k][ty + 16u * i], y = Bs[k][tx + 16u * i];
+          al[i] = x & 0xFFFFu; ah[i] = x >> 16; bl[i] = y & 0xFFFFu; bh[i] = y >> 16;
+        }
+        for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) s[i][j] += al[i] * bl[j] + ah[i] * bh[j];
+      }
+      barrier();
+    }
+    // 64 products of residues up to 8190 just fit in 32 bits
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
+      lo[i][j] += s[i][j] & 0xFFFFu; hi[i][j] += s[i][j] >> 16; s[i][j] = 0u;
+    }
+  }
+  for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j)
+    sums[(gl_WorkGroupID.x * (pc.N - j0) + tm + ty + 16u * i) * 64u + tx + 16u * j] =
+        (hi[i][j] % m * (65536u % m) + lo[i][j]) % m;
+}

@@ -173,3 +173,22 @@ On Windows, version 0.3.0 was about 10 times slower than this, because numpy-qua
 The CPU (Ryzen 7 7800X3D) does the FP64 inverses and prepares the FP128 data, so a faster GPU helps less than for products. With `N = 4000` on the RTX 4070 Ti SUPER, the products take only 0.2 s, but the FP64 inverses 1.6 s.
 
 Each value is the best of up to five runs on Ubuntu 22.04, measured with `python3 benchmarks/bench_solve.py 1080 crtblas,flint,mpmath 100,200`. The matrix with `N = 4000` was made in a different way, and its solution is known exactly.
+
+## 7. Linear Systems with 256 to 1024 Bits (Python)
+
+Time of a complete `crtblas.solve_spd` call for one right-hand side, on Windows with a Ryzen 7 7800X3D. FLINT 3 (python-flint) solves the same system with the same number of bits on 16 threads:
+
+| `N` | Bits | RTX 4070 Ti SUPER | FLINT |
+| ---: | ---: | ---: | ---: |
+| 1024 | 256 | **0.21 s** | 2.5 s |
+| 1024 | 512 | **0.50 s** | 4.2 s |
+| 1024 | 1024 | **1.3 s** | 10 s |
+| 2048 | 256 | **0.78 s** | 11 s |
+| 2048 | 512 | **1.8 s** | 20 s |
+| 2048 | 1024 | **4.4 s** | |
+| 4096 | 256 | **2.9 s** | |
+| 4096 | 512 | **6.7 s** | |
+
+- **The comparison favors `crtblas`:** python-flint offers only an LU factorization, which needs about twice as many operations as Cholesky.
+- **The CPU is the limit:** with `N = 2048` and 256 bits, the products on the GPU take only 0.06 s.
+- **Matrix:** `F @ F.T`, where `F` has `N` rows, `N + 3` columns and random whole numbers from −1024 to 1023. Each value is from one run.

@@ -623,6 +623,97 @@ def test_crtblas_run():
     assert run().returncode == 2
 
 
+def spd_exact(n, extra=0):
+    """The Hilbert matrix with exact fractions, scaled to whole numbers, and x = 1, -2, 3, ..."""
+    scale = math.lcm(*range(1, 2 * n))
+    a = np.array([[scale // (i + j + 1) for j in range(n)] for i in range(n)], dtype=object)
+    x = np.array([(-1) ** i * (i + 1) for i in range(n)], dtype=object)
+    return a, x
+
+
+def test_solve_spd_hilbert():
+    # Condition numbers: 1e13, 1e58, 1e149. The sizes test one block, a full one, and several with padding.
+    for n, bits, good in (10, 64, 15), (40, 256, 60), (100, 1024, 480):
+        a, x = spd_exact(n)
+        got = crtblas.solve_spd(a, a @ x, bits)
+        assert got.shape == (n,)
+        assert max(abs(g - int(w)) for g, w in zip(got, x)) < 2.0**-good, (n, bits)
+    a, x = spd_exact(100)
+    for bits in 64, 128, 256, 400:
+        raises(np.linalg.LinAlgError, f"too close to it for {bits} bits", crtblas.solve_spd, a, a @ x, bits)
+
+
+def test_solve_spd_residual():
+    """Sizes with many blocks: b - a @ x with exact whole numbers."""
+    for n, bits in (64, 128), (65, 256), (200, 512), (321, 192):
+        f = RNG.integers(-(2**20), 2**20, (n, n + 5)).astype(object)
+        a = (f @ f.T).astype(object)
+        b = RNG.integers(-(2**40), 2**40, (n, 3)).astype(object)
+        got = crtblas.solve_spd(a, b, bits)
+        shift = bits + 100
+        whole = np.array([[int(v._mpf_[1]) * (-1) ** v._mpf_[0] * 2 ** (v._mpf_[2] + shift) if v else 0 for v in row] for row in got], dtype=object)
+        rest = (b * 2**shift - a @ whole).ravel()
+        size = max(map(abs, (a @ np.abs(whole)).ravel()))
+        assert max(map(abs, rest)) * 2 ** (bits - 12) < size, (n, bits)
+
+
+def test_solve_spd_numbers():
+    import mpmath
+
+    f = RNG.uniform(-1, 1, (90, 90))
+    a, b = f @ f.T + np.eye(90), RNG.uniform(-1, 1, (90, 2))
+    a = np.tril(a) + np.tril(a, -1).T
+    want = crtblas.solve_spd(a, b)
+    assert np.abs(want.astype(float) - np.linalg.solve(a, b)).max() < 1e-12
+    mpf = np.vectorize(mpmath.mpf, otypes=[object])
+    scale = 2.0 ** RNG.integers(-400, 400, 90)  # exact, and changes no bit of the solution
+    for matrix, right in (
+        (a.astype(quad), b.astype(quad)),
+        (a.astype(object), b.astype(object)),
+        (mpf(a), mpf(b)),
+        (mpmath.matrix(a.tolist()), mpmath.matrix(b.tolist())),
+        (np.asfortranarray(a), b[::1]),
+        (np.tril(a) + np.triu(np.full((90, 90), 7.0), 1), b),  # only the lower triangle counts
+    ):
+        assert (crtblas.solve_spd(matrix, right) == want).all()
+    scaled = crtblas.solve_spd(mpf(a) * mpf(scale) * mpf(scale)[:, None], mpf(b) * mpf(scale)[:, None])
+    with mpmath.workprec(256):  # otherwise, mpmath rounds the products to 53 bits
+        assert (scaled * mpf(scale)[:, None] == want).all()
+    assert (crtblas.solve_spd(a, b[:, 1]) == want[:, 1]).all()
+
+    # 1 / 3 with every number of bits, the numbers in quad that need care, and whole numbers
+    for bits in range(64, 1025, 60):
+        got = crtblas.solve_spd([[3]], [1], bits)[0]
+        assert abs(Fraction(int(got._mpf_[1])) * Fraction(2) ** got._mpf_[2] - Fraction(1, 3)) < Fraction(1, 2 ** (bits + 1))
+    texts = ["1", "-1", "0", "-0.0", "3.3621e-4932", "-1.1897e4932", "-18446744073709551616", "-6.5e-4966"]
+    got = crtblas.solve_spd([[1]], np.array([texts], dtype=quad))[0]
+    assert got[-1] == mpmath.ldexp(-1, -16494)  # the smallest number in FP128
+    with mpmath.workprec(256):
+        for g, text in zip(got[:-1], texts):
+            w = mpmath.mpf(text)
+            assert g == w or abs(g / w - 1) < 1e-30, (g, text)
+    assert crtblas.solve_spd(np.eye(2, dtype=np.uint64), np.array([2**63, 1], dtype=np.uint64))[0] == 2**63
+    assert crtblas.solve_spd(np.zeros((0, 0)), np.zeros(0)).shape == (0,)
+
+
+def test_solve_spd_errors():
+    a = np.eye(70)
+    a[69, 69] = -1
+    raises(np.linalg.LinAlgError, "not positive definite", crtblas.solve_spd, a, np.ones(70))
+    a[69, 69] = 1
+    a[69, 0] = 2
+    raises(np.linalg.LinAlgError, "not positive definite", crtblas.solve_spd, a, np.ones(70))
+    a[69, 0] = 1
+    raises(np.linalg.LinAlgError, "singular", crtblas.solve_spd, a, np.ones(70))
+    raises(CrtblasError, "NaN", crtblas.solve_spd, [[1.0]], [np.inf])
+    raises(CrtblasError, "NaN", crtblas.solve_spd, np.array([["nan"]], dtype=quad), [1.0])
+    raises(TypeError, "complex", crtblas.solve_spd, np.eye(2) * 1j, np.ones(2))
+    raises(TypeError, "Fraction", crtblas.solve_spd, [[Fraction(1, 3)]], [1])
+    raises(ValueError, "bits", crtblas.solve_spd, np.eye(2), np.ones(2), 2000)
+    raises(ValueError, "do not match", crtblas.solve_spd, np.eye(2), np.ones(3))
+    raises(ValueError, "square", crtblas.solve_spd, np.ones((2, 3)), np.ones(2))
+
+
 def test_docs_show_the_real_quickstart():
     assert (REPO / "examples/quickstart.py").read_text() in (REPO / "docs/python.md").read_text()
 

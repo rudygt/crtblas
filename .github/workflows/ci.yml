@@ -44,7 +44,7 @@ jobs:
       - name: Build
         run: make -j"$(nproc)" all build/fp128_eigen
       - name: Run checks on llvmpipe
-        # Without QUAD_PYTHON, make would skip the Python tests if uv could not install numpy-quaddtype.
+        # Without QUAD_PYTHON, make would skip the Python tests if uv could not install the packages.
         run: >
           make check CHECK_DEVICE=llvmpipe
-          QUAD_PYTHON="uv run -q --no-project --python >=3.12 --with numpy-quaddtype python"
+          QUAD_PYTHON="uv run -q --no-project --python >=3.12 --with numpy-quaddtype --with mpmath python"
