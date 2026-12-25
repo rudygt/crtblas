@@ -1,0 +1,9 @@
+=== CPU 16T breakdown ===
+CPU 16T: TOTAL=11.587s | zgemm_py=6.715s | ecorr_w=4.017s | other=0.855s | e_corr=-1.441092390960
+=== CPU 7T breakdown ===
+CPU 7T : TOTAL=7.645s | zgemm_py=5.615s | ecorr_w=1.207s | other=0.824s | e_corr=-1.441092390991
+=== crtblas-run 4070 with OPENBLAS_NUM_THREADS=7 ===
+4070 7T: TOTAL=3.478s | zgemm_py=1.788s | ecorr_w=0.887s | other=0.804s | e_corr=-1.441092390991
+=== NumPy DSYRK accuracy check ===
+DSYRK 6000x2000 rel_frob: 3.1256844080697557e-16
+DSYRK 8000x4000 rel_frob: 3.640817356503569e-16

@@ -1,0 +1,46 @@
+=== Unpatched 16-Si gth-dzvp KRPA(nw=40), OPENBLAS_NUM_THREADS=7 ===
+[crtblas] zgemm(1200x1200x5632) GPU=10.550ms wall=37.872ms (split=2.44 gemm=6.94 crt=1.18)
+[crtblas] zgemm(1200x1200x5632) GPU=11.637ms wall=39.464ms (split=2.49 gemm=7.97 crt=1.17)
+[crtblas] zgemm(1200x1200x5632) GPU=10.600ms wall=38.158ms (split=2.49 gemm=6.94 crt=1.17)
+[crtblas] zgemm(1200x1200x5632) GPU=10.561ms wall=38.527ms (split=2.44 gemm=6.94 crt=1.17)
+[crtblas] zgemm(1200x1200x5632) GPU=10.557ms wall=38.325ms (split=2.45 gemm=6.93 crt=1.18)
+[crtblas] zgemm(1200x1200x5632) GPU=10.550ms wall=38.176ms (split=2.43 gemm=6.94 crt=1.17)
+[crtblas] zgemm(1200x1200x5632) GPU=10.594ms wall=37.105ms (split=2.48 gemm=6.93 crt=1.18)
+[crtblas] zgemm(1200x1200x5632) GPU=10.558ms wall=37.093ms (split=2.44 gemm=6.94 crt=1.17)
+[crtblas] zgemm(1200x1200x5632) GPU=11.580ms wall=38.632ms (split=2.45 gemm=7.95 crt=1.18)
+[crtblas] zgemm(1200x1200x5632) GPU=15.480ms wall=44.031ms (split=5.07 gemm=8.71 crt=1.70)
+RESULT: time=3.501s e_corr=-1.441092390991 e_tot=-62.370345461825
+[crtblas] Summary: offloaded=40 (2595.23 GFLOPs), cpu_small=7201, safety_fallback=0
+=== Unpatched 16-Si gth-dzvp KRPA(nw=40) FAST, 7T ===
+[crtblas] zgemm(1200x1200x5632) GPU=9.974ms wall=36.487ms (split=2.33 gemm=6.60 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=10.942ms wall=37.414ms (split=2.33 gemm=7.55 crt=1.06)
+[crtblas] zgemm(1200x1200x5632) GPU=10.499ms wall=37.702ms (split=2.35 gemm=7.10 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=9.967ms wall=36.532ms (split=2.32 gemm=6.60 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=10.004ms wall=36.527ms (split=2.35 gemm=6.60 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=10.005ms wall=40.022ms (split=2.34 gemm=6.61 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=10.025ms wall=36.345ms (split=2.37 gemm=6.61 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=9.991ms wall=38.123ms (split=2.33 gemm=6.60 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=9.990ms wall=38.671ms (split=2.33 gemm=6.61 crt=1.05)
+[crtblas] zgemm(1200x1200x5632) GPU=9.980ms wall=37.016ms (split=2.33 gemm=6.61 crt=1.04)
+RESULT: time=3.475s e_corr=-1.441092390991 e_tot=-62.370345461825
+[crtblas] Summary: offloaded=40 (2595.23 GFLOPs), cpu_small=7201, safety_fallback=0
+=== Prep + run 16-Si gth-dzvp-molopt-sr (aux=1600, 1600x1600x5632) ===
+Building GDF + running KRHF for 16-Si (gth-dzvp-molopt-sr, nao=208, kmesh=[1, 1, 1])...
+Prep done in 55.03s (e_hf=-61.040224455872)
+Running KRPA (16-Si gth-dzvp-molopt-sr, nao=208, nocc=32, nvir=176, nocc*nvir=5632, nw=40)...
+RESULT: time=13.337s e_corr=-1.396589719436 e_tot=-62.436814175308
+[crtblas] zgemm(1600x1600x5632) GPU=24.136ms wall=78.252ms (split=6.20 gemm=14.93 crt=3.00)
+[crtblas] zgemm(1600x1600x5632) GPU=25.371ms wall=77.935ms (split=6.19 gemm=16.18 crt=3.00)
+[crtblas] zgemm(1600x1600x5632) GPU=24.282ms wall=77.080ms (split=6.25 gemm=15.03 crt=3.01)
+[crtblas] zgemm(1600x1600x5632) GPU=26.145ms wall=79.775ms (split=6.20 gemm=16.89 crt=3.06)
+[crtblas] zgemm(1600x1600x5632) GPU=25.556ms wall=78.833ms (split=6.21 gemm=16.23 crt=3.12)
+[crtblas] zgemm(1600x1600x5632) GPU=27.791ms wall=81.612ms (split=6.33 gemm=18.12 crt=3.35)
+[crtblas] zgemm(1600x1600x5632) GPU=27.888ms wall=79.321ms (split=6.23 gemm=18.48 crt=3.18)
+[crtblas] zgemm(1600x1600x5632) GPU=27.402ms wall=80.655ms (split=6.25 gemm=16.98 crt=4.17)
+[crtblas] zgemm(1600x1600x5632) GPU=28.242ms wall=81.826ms (split=6.27 gemm=18.74 crt=3.24)
+[crtblas] zgemm(1600x1600x5632) GPU=29.448ms wall=83.172ms (split=6.28 gemm=19.82 crt=3.35)
+[crtblas] zgemm(1600x1600x5632) GPU=29.777ms wall=83.731ms (split=6.24 gemm=20.07 crt=3.47)
+[crtblas] zgemm(1600x1600x5632) GPU=29.469ms wall=82.795ms (split=6.30 gemm=19.69 crt=3.48)
+[crtblas] zgemm(1600x1600x5632) GPU=30.095ms wall=84.219ms (split=6.23 gemm=20.37 crt=3.49)
+RESULT: time=6.648s e_corr=-1.396589719436 e_tot=-62.436814175308
+[crtblas] Summary: offloaded=40 (4613.73 GFLOPs), cpu_small=9601, safety_fallback=0

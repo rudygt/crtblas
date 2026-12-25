@@ -113,19 +113,20 @@ On **Ovalene** (12.78 TFLOPs of DF-MP2 contractions) on the RTX 4070 Ti SUPER, p
 >
 > These refusals were counted with crtblas 0.1.0. Since then, `accurate` checks the result instead of only the inputs (see [Accuracy](accuracy.md)). It still refuses DF-MP2 products of naphthalene, but accepts the ones of a crystal RPA calculation.
 
-### 4c. Other Programs (Estimates)
+### 4c. Other Programs (Measured with `crtblas-run` & Remaining Estimates)
 
-These have not been run end to end on the GPU. The programs ran on the CPU of the same computer under WSL2, which has no Vulkan driver for the RTX 4070 Ti SUPER. Products of the same sizes ran on the card under Windows, with random matrices, in `accurate` mode and including transfers.
+NumPy `DSYRK` and PySCF crystal RPA were measured end to end on Ubuntu 22.04 with `crtblas-run -d 4070` in default `accurate` mode (`0` code changes, `0` safety fallbacks; raw logs in [`docs/data/4c-e2e-4070/`](data/4c-e2e-4070/)). GEMMA has not yet been run end to end on the GPU (its row remains a single-product estimate from Windows under `accurate` mode vs. CPU under WSL2).
 
-| Program | Product | CPU | `crtblas` 4070 |
-| --- | --- | ---: | ---: |
-| NumPy `X.T @ X`, `X` is 6000 × 2000 | `DSYRK` | 61 ms | about 26 ms |
-| NumPy `X.T @ X`, `X` is 8000 × 4000 | `DSYRK` | 309 ms | about 110 ms |
-| GEMMA relatedness matrix, 4,000 samples, per 20,000 variants | `DGEMM` with `A = B` | 1,320 ms | 119 ms |
-| PySCF crystal RPA, 1344 × 1344 × 6144 | `ZGEMM` | 210 ms | 50 ms |
+| Program | Product | CPU | `crtblas` 4070 | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| NumPy `X.T @ X`, `X` is 6000 × 2000 *(measured)* | `DSYRK` | 56.11 ms | **14.97 ms** | **3.75×** |
+| NumPy `X.T @ X`, `X` is 8000 × 4000 *(measured)* | `DSYRK` | 283.48 ms | **62.20 ms** | **4.56×** |
+| PySCF crystal RPA, 16 Si `gth-dzvp`, 40 freqs *(measured, `7T`)* | `40× ZGEMM` (`1200×1200×5632`) | 7.48 s *(16T: 11.48 s)* | **3.50 s** *(`fast`: 3.48 s)* | **2.14×** *(3.28× vs 16T)* |
+| PySCF crystal RPA, 16 Si `gth-dzvp-molopt-sr`, 40 freqs *(measured, `7T`)* | `40× ZGEMM` (`1600×1600×5632`) | 13.34 s | **6.65 s** | **2.01×** |
+| GEMMA relatedness matrix, 4,000 samples, per 20,000 variants *(estimate)* | `DGEMM` with `A = B` | 1,320 ms | 119 ms | — |
 
-- **NumPy:** it copies one half of the result to the other itself. The GPU column includes 11 ms and 60 ms for that and for allocating the result, measured on the CPU. The products alone took 15 ms and 50 ms.
-- **PySCF crystal RPA:** the whole step takes about 65 s on the CPU for 16 silicon atoms and 40 frequencies, and an estimated 31–39 s with `crtblas`. In our runs, the CPU was much faster with `OPENBLAS_NUM_THREADS=7 OMP_NUM_THREADS=7` than with the default settings, so the comparison uses those. Crystal MP2 does not benefit, because PySCF cuts its products into pieces that are too small.
+- **NumPy (`accurate` mode, median of 7):** `crtblas` took `13.70 ms` wall (`4.50 ms` GPU) at `6000×2000` and `53.74 ms` wall (`18.57 ms` GPU) at `8000×4000`; the remaining `1.27 ms` / `8.46 ms` is NumPy's own allocation and mirror copy (`rel_frob = 3.13e-16` / `3.64e-16` vs. OpenBLAS).
+- **PySCF crystal RPA (`16` Si, `2×2×2` supercell, `nw=40`, [`bench_si16_rpa.py`](data/4c-e2e-4070/bench_si16_rpa.py)):** all `40/40` `ZGEMM` calls offloaded in default `accurate` mode with exact 12-digit `e_corr` agreement against CPU OpenBLAS. On `gth-dzvp`, `OPENBLAS_NUM_THREADS=7 OMP_NUM_THREADS=7` is essential even with a GPU: at default `16T`, the CPU `ecorr_w` step stalls (`4.02 s` vs. `1.21 s`), which drops the 4070 below 10% duty cycle and lets it downclock from `P0` (`2640/10501 MHz`) to `P3` (`840/5001 MHz`), increasing total time from **3.50 s** to `6.89 s`. With `7T`, the `40` `ZGEMM` calls alone drop from `5.62 s` (`16T`: `6.72 s`) to **`1.79 s`** (**3.14×** vs. `7T`, **3.76×** vs. `16T`). Crystal MP2 does not benefit, because PySCF cuts its products into pieces that are too small.
 - **GEMMA 1.0 (development version):** 8,000 samples and 500,000 variants take about 7.5 minutes on the CPU, scaled up from 20,000 variants, and an estimated 3.7 minutes with `crtblas`. The release 0.98.5 gains only about 7%, because it spends most of its time in a single-threaded step.
 
 ## 5. `FP128` Symmetric Eigensolver (Example)

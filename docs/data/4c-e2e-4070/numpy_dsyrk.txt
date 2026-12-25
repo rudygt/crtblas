@@ -1,0 +1,23 @@
+[crtblas] Active on Vulkan GPU [0]: NVIDIA GeForce RTX 4070 Ti SUPER (min_ops=134217728, accuracy=accurate, adaptive_spread)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.504ms wall=44.898ms (split=1.17 gemm=2.53 crt=0.81)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.503ms wall=15.789ms (split=1.17 gemm=2.53 crt=0.80)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.505ms wall=13.886ms (split=1.17 gemm=2.53 crt=0.80)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.508ms wall=13.757ms (split=1.17 gemm=2.53 crt=0.80)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.772ms wall=14.096ms (split=1.17 gemm=2.53 crt=1.08)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.503ms wall=13.697ms (split=1.17 gemm=2.53 crt=0.81)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.490ms wall=13.632ms (split=1.16 gemm=2.53 crt=0.80)
+[crtblas] dsyrk(2000x2000x6000) GPU=4.503ms wall=13.597ms (split=1.17 gemm=2.53 crt=0.80)
+4070 crtblas-run X1.T@X1 (6000x2000): 14.97 ms
+[crtblas] dsyrk(4000x4000x8000) GPU=19.389ms wall=156.650ms (split=3.87 gemm=12.25 crt=3.28)
+[crtblas] dsyrk(4000x4000x8000) GPU=19.383ms wall=54.166ms (split=3.86 gemm=12.25 crt=3.27)
+[crtblas] dsyrk(4000x4000x8000) GPU=19.385ms wall=53.957ms (split=3.87 gemm=12.25 crt=3.27)
+[crtblas] dsyrk(4000x4000x8000) GPU=19.389ms wall=55.534ms (split=3.87 gemm=12.25 crt=3.27)
+[crtblas] dsyrk(4000x4000x8000) GPU=18.565ms wall=54.216ms (split=3.69 gemm=11.72 crt=3.16)
+[crtblas] dsyrk(4000x4000x8000) GPU=18.578ms wall=53.737ms (split=3.69 gemm=11.71 crt=3.18)
+[crtblas] dsyrk(4000x4000x8000) GPU=18.571ms wall=53.670ms (split=3.69 gemm=11.72 crt=3.16)
+[crtblas] dsyrk(4000x4000x8000) GPU=18.569ms wall=56.106ms (split=3.69 gemm=11.71 crt=3.16)
+4070 crtblas-run X2.T@X2 (8000x4000): 62.20 ms
+[crtblas] Summary: offloaded=16 (1216.00 GFLOPs), cpu_small=0, safety_fallback=0
+--- CPU NUMPY DSYRK (16T default vs 8T) ---
+CPU NumPy (default) X1.T@X1 (6000x2000): 56.11 ms
+CPU NumPy (default) X2.T@X2 (8000x4000): 283.48 ms

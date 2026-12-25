@@ -1,0 +1,10 @@
+  w= 0 zgemm_py=323.76ms  b_abs=[3.60e-16,7.61e-02]  gpu=600 MHz, 810 MHz, P5, 38.74 W
+  w=10 zgemm_py= 38.52ms  b_abs=[3.58e-16,7.35e-02]  gpu=2640 MHz, 10501 MHz, P0, 53.97 W
+  w=19 zgemm_py= 38.83ms  b_abs=[2.89e-16,4.84e-02]  gpu=2640 MHz, 10501 MHz, P0, 55.87 W
+  w=20 zgemm_py= 38.57ms  b_abs=[2.63e-16,4.37e-02]  gpu=2640 MHz, 10501 MHz, P0, 55.15 W
+  w=21 zgemm_py= 40.13ms  b_abs=[2.35e-16,3.87e-02]  gpu=2640 MHz, 10501 MHz, P0, 54.28 W
+  w=25 zgemm_py= 47.68ms  b_abs=[1.13e-16,1.80e-02]  gpu=2640 MHz, 10501 MHz, P3, 49.70 W
+  w=30 zgemm_py= 51.38ms  b_abs=[2.18e-17,3.37e-03]  gpu=1155 MHz, 5001 MHz, P3, 34.63 W
+  w=35 zgemm_py= 56.89ms  b_abs=[1.11e-18,1.99e-04]  gpu=1155 MHz, 5001 MHz, P3, 34.48 W
+  w=39 zgemm_py= 58.36ms  b_abs=[7.20e-22,1.34e-07]  gpu=840 MHz, 5001 MHz, P3, 34.52 W
+TOTAL=6.889s | zgemm_py=2.082s | ecorr_w=3.589s | other=1.218s
