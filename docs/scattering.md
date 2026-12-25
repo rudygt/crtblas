@@ -88,7 +88,7 @@ Time for one T-matrix with `ddelt=0.001`, including the search for the order. "C
 
 NASA's program in `FP128` needs 20 s on one CPU core for the flat ice of size 30. For many particles at once, the difference is smaller: 0.2 s for each with two processes and the GTX 1080, and 1.2 to 1.6 s with 16 processes of NASA's program, there without its search for the order.
 
-- **Much slower on Windows:** the results are the same, but the flat ice of size 30 takes 16.5 s there with an RTX 4070 Ti SUPER. Almost all of this is `FP128` arithmetic on the CPU, for which numpy-quaddtype 1.1.0 needs about 50 times as long on Windows as on Linux.
+- **Much slower on Windows:** the results are the same, but the flat ice of size 30 takes 16.5 s there with an RTX 4070 Ti SUPER. The GPU is not the reason, but the `FP128` arithmetic of NumPy, which is [very slow on Windows](python.md#fp128-arithmetic-on-windows). With a faster build of the package that does it, numpy-quaddtype, the same crystal takes 0.53 s.
 - **Several processes:** set the environment variable `OPENBLAS_NUM_THREADS=1`. Otherwise their threads block each other, and they can be 50 times slower.
 - **Integrals over all directions:** functions such as `sca_xsect` and `asym` of pytmatrix calculate thousands of directions, which takes 10 seconds or more for each particle. For the scattering cross section, `cross_sections()` needs about a millisecond.
 

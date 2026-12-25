@@ -90,6 +90,23 @@ such as `np.sqrt` and `np.exp` work on them, on the CPU.
 - `x.astype(crtblas.quad)` converts integers and FP64 values exactly. It cannot bring back digits that
   were already lost, so compute the matrix entries in FP128 from the start.
 
+### FP128 arithmetic on Windows
+
+`matmul`, `eigh` and `solve` run at full speed on Windows. But your own arithmetic with FP128 arrays, such as
+`a + b`, `a / b` or `np.sqrt(a)`, is about 70 times slower there than it could be. This part does not run in
+crtblas, but in [numpy-quaddtype](https://github.com/numpy/numpy-quaddtype), the package that adds FP128 to
+NumPy. Time for one number on a Ryzen 7 7800X3D, with numpy-quaddtype 1.1.0:
+
+| | Add | Divide | Square root |
+| --- | ---: | ---: | ---: |
+| Package from PyPI | 1393 ns | 2771 ns | 3453 ns |
+| The same source, with SLEEF built by Clang | 22 ns | 48 ns | 51 ns |
+
+- **Cause:** Microsoft's compiler produces very slow code for SLEEF, the math library inside that package. The
+  results are correct, and the Linux package is not affected.
+- **What you can do:** leave as much as possible to `matmul` and `solve`, prepare data in FP64 where that is exact
+  enough, or use Linux for programs with a lot of FP128 arithmetic.
+
 ## `Device`
 
 ```python

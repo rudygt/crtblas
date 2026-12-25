@@ -24,7 +24,7 @@ In the [second demo](https://rudygt.github.io/crtblas/scattering/), sunlight hit
 uv add crtblas     # or: pip install crtblas
 ```
 
-Prebuilt for Linux and Windows on x86-64, Python 3.12 or later. You need only a GPU driver with Vulkan 1.3 and, on Linux, the Vulkan loader (`libvulkan1` on Debian and Ubuntu).
+Prebuilt for Linux and Windows on x86-64, Python 3.12 or later. You need only a GPU driver with Vulkan 1.3 and, on Linux, the Vulkan loader (`libvulkan1` on Debian and Ubuntu). On Windows, products, eigenvalues and linear systems are fast, but [NumPy's own `FP128` arithmetic is very slow](docs/python.md#fp128-arithmetic-on-windows).
 
 ```python
 import numpy as np
