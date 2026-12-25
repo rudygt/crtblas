@@ -180,6 +180,6 @@ packaging/test.sh     # test the Linux package in a clean container
 ```
 
 To publish a release, set `__version__` in `python/crtblas/__init__.py` and push a matching tag, such as
-`v0.3.0`. GitHub Actions then builds, tests and publishes the packages. After that, follow
+`v0.3.1`. GitHub Actions then builds, tests and publishes the packages. After that, follow
 [packaging/julia_artifacts.jl](https://github.com/rudygt/crtblas/blob/main/packaging/julia_artifacts.jl)
 to give the Julia package the new library.

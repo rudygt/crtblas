@@ -168,7 +168,7 @@ Time of a complete `crtblas.solve` call for one right-hand side, including trans
 | 2000 | **0.49 s** | 0.69 s | | 6.8 s | |
 | 4000 | **2.7 s** | 4.4 s | | | |
 
-On Windows, version 0.3.0 was about 10 times slower than this, because numpy-quaddtype is slow there. Since then, the library does these steps itself. On the same computer under Windows, the RTX 4070 Ti SUPER now takes 0.019 s for `N = 100`, 0.077 s for 500, 0.16 s for 1000 and 0.41 s for 2000.
+On Windows, version 0.3.0 was about 10 times slower than this, because numpy-quaddtype is slow there. Since version 0.3.1, the library does these steps itself. On the same computer under Windows, the RTX 4070 Ti SUPER now takes 0.019 s for `N = 100`, 0.077 s for 500, 0.16 s for 1000 and 0.41 s for 2000.
 
 The CPU (Ryzen 7 7800X3D) does the FP64 inverses and prepares the FP128 data, so a faster GPU helps less than for products. With `N = 4000` on the RTX 4070 Ti SUPER, the products take only 0.2 s, but the FP64 inverses 1.6 s.
 
