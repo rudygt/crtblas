@@ -158,6 +158,7 @@ The GPU must support `shaderFloat64`, `shaderInt64` and hardware integer dot pro
 - [Accuracy and numerical contract](docs/accuracy.md)
 - [How it works, and references](docs/algorithm.md)
 - [Development](docs/development.md)
+- [Ideas that are not built yet](docs/ideas.md)
 
 ## License
 
