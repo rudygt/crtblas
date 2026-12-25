@@ -38,7 +38,13 @@ jobs:
             mesa-vulkan-drivers \
             liblapack-dev \
             python3-numpy
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
       - name: Build
         run: make -j"$(nproc)" all build/fp128_eigen
       - name: Run checks on llvmpipe
-        run: make check CHECK_DEVICE=llvmpipe
+        # Without QUAD_PYTHON, make would skip the Python tests if uv could not install numpy-quaddtype.
+        run: >
+          make check CHECK_DEVICE=llvmpipe
+          QUAD_PYTHON="uv run -q --no-project --python >=3.12 --with numpy-quaddtype python"
