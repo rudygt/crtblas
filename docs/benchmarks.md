@@ -154,3 +154,18 @@ On the **GTX 1080**, the `crtblas_qgemm` refinement portion takes **0.20 s** (`N
 | Theory (instanton expansion through $g^8$) | `1.508533465e-23` (relative difference `1.6e-10`) |
 
 The extra digits are only meaningful if the matrix itself is known to more than FP64 precision, for example when its entries come from a formula, as here.
+
+## 6. `FP128` Linear Systems (Python)
+
+Time of a complete `crtblas.solve` call for one right-hand side, including transfers and the FP64 work of NumPy on the CPU. The matrices are random with a condition number of `1e20`, so FP64 gets no digit right. All results have an error of at most `1e-34`, for which [FLINT](https://flintlib.org) 3.6 and [mpmath](https://mpmath.org) 1.4 (with gmpy2) need 192 bits:
+
+| `N` | GTX 1080 | AMD iGPU (Ryzen 7 7800X3D) | FLINT, 16 threads | mpmath |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.020 s | | **0.009 s** | 1.1 s |
+| 200 | **0.032 s** | 0.045 s | 0.041 s | 8.1 s |
+| 500 | **0.11 s** | 0.16 s | 0.29 s | |
+| 1000 | **0.37 s** | 0.57 s | 1.4 s | |
+| 2000 | **1.4 s** | | 6.8 s | |
+| 4000 | **7.8 s** | | | |
+
+Each value is the best of up to five runs, measured with `python3 benchmarks/bench_solve.py 1080 crtblas,flint,mpmath 100,200`. The matrix with `N = 4000` was made in a different way, and its solution is known exactly.

@@ -9,10 +9,13 @@ import concurrent.futures
 import contextlib
 import faulthandler
 import gc
+import math
 import multiprocessing
 import os
 import subprocess
 import sys
+import warnings
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -183,6 +186,108 @@ def test_eigh_error_in_callback():
     finally:
         np.linalg.eigh = original
     assert (crtblas.eigh(np.eye(5)).eigenvalues == 1).all()  # the device still works
+
+
+def integer_hilbert(n):
+    """A multiple of the Hilbert matrix with integer entries, which FP64 stores exactly up to n = 20."""
+    i = np.arange(n)
+    return math.lcm(*range(1, 2 * n)) // (i[:, None] + i + 1)
+
+
+def test_solve():
+    a, b = random_quad(90, 90), random_quad(90, 4)
+    x = crtblas.solve(a, b)
+    assert x.dtype == quad and x.shape == (90, 4)
+    assert error(a @ x, b) < 1e-31 * float(np.abs(x).max())
+    assert error(crtblas.solve(np.asfortranarray(a), b[:, 1]), x[:, 1]) < 1e-32 * float(np.abs(x).max())
+    padded = np.full((180, 270), 99, dtype=quad)
+    padded[::2, ::3] = a
+    assert error(crtblas.solve(padded[::2, ::3], b), x) < 1e-32 * float(np.abs(x).max())
+
+
+def test_solve_ill_conditioned():
+    a = integer_hilbert(20)  # condition number 2e28
+    want = RNG.integers(-9, 10, (20, 3))
+    b = a @ want
+    assert np.abs(np.linalg.solve(a, b) - want).max() > 1  # FP64 gets no digit right
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for mode in ("fast", "strict"):  # solve always uses "fast"
+            with Device(accuracy=mode) as gpu:
+                assert error(gpu.solve(a, b), want) < 1e-32
+
+    # Rows and columns of very different size, far outside the range of FP64
+    rows = np.ldexp(np.ones((20, 1), dtype=quad), RNG.integers(-3000, 3000, (20, 1)))
+    columns = np.ldexp(np.ones(20, dtype=quad), RNG.integers(-3000, 3000, 20))
+    x = crtblas.solve(rows * a * columns, rows * b)
+    assert error(x * columns[:, None], want) < 1e-32
+
+    tiny = np.ldexp(np.ones((), dtype=quad), -90)  # FP64 rounds the matrix to a singular one
+    a = np.ones((2, 2), dtype=quad)
+    a[1, 1] += tiny
+    assert (crtblas.solve(a, a @ np.array([3, 5]).astype(quad)) == [3, 5]).all()
+
+
+def exact_solution(a, b):
+    """Solve a @ x = b with Gaussian elimination in exact integers (Bareiss). Returns rows of fractions."""
+    m, last = [], 1
+    for row in np.hstack([a, b]):
+        ratios = [value.as_integer_ratio() for value in row]
+        unit = max(denominator for _, denominator in ratios)  # all of them are powers of two
+        m.append([numerator * (unit // denominator) for numerator, denominator in ratios])
+    for k in range(len(m)):
+        pivot = next(i for i in range(k, len(m)) if m[i][k])
+        m[k], m[pivot] = m[pivot], m[k]
+        for i in range(len(m)):
+            if i != k:
+                m[i] = [(m[k][k] * x - m[i][k] * y) // last for x, y in zip(m[i], m[k])]
+        last = m[k][k]
+    return [[Fraction(x, last) for x in row[len(m):]] for row in m]
+
+
+def test_solve_exact():
+    n = 24
+    i = np.arange(n).astype(quad)
+    ten = np.array(["10"], dtype=quad)
+
+    def rotation():
+        return np.linalg.qr(RNG.normal(size=(n, n)))[0].astype(quad)
+
+    matrices = [(rotation() * ten ** (-k * i / (n - 1))) @ rotation() for k in (0, 10, 15, 20, 25, 30)]
+    matrices.append(((i[:, None] + 1) / n) ** i)  # Vandermonde matrix
+    matrices.append(np.exp(-(((i[:, None] - i) / 3) ** 2)))  # Gaussian kernel
+    matrices.append((np.eye(n) - np.tril(np.ones((n, n)), -1)).astype(quad))  # LU of this one with ones in the last
+    matrices[-1][:, -1] = 1  # column has the largest possible growth of rounding errors
+    matrices.append(random_quad(n, n))
+    matrices[-1][1] = matrices[-1][0] + matrices[-1][1] * ten**-25  # two almost equal rows
+    for number, a in enumerate(matrices):
+        # Solutions of ordinary size, and very large ones
+        b = np.hstack([a.sum(axis=1)[:, None], a @ random_quad(n, 1), random_quad(n, 1), np.eye(n)[:, -1:]])
+        want = exact_solution(a, b)
+        got = [[Fraction(*value.as_integer_ratio()) for value in row] for row in crtblas.solve(a, b)]
+        for x, y in zip(zip(*got), zip(*want)):
+            relative = max(abs(p - q) for p, q in zip(x, y)) / max(map(abs, y))
+            assert relative < 2e-34, f"matrix {number}: relative error {float(relative):.1e}"
+
+
+def test_solve_special():
+    assert crtblas.solve([[2]], [6])[0] == 3
+    assert (crtblas.solve(np.eye(5)[::-1], np.zeros((5, 2))) == 0).all()
+    assert crtblas.solve(np.zeros((0, 0)), np.zeros(0)).shape == (0,)
+    assert crtblas.solve(np.eye(3), np.zeros((3, 0))).shape == (3, 0)
+    assert (crtblas.solve(np.diag([2, 4, 8]), np.ones((3, 2100))) == [[1 / 2], [1 / 4], [1 / 8]]).all()
+    singular = RNG.integers(-9, 10, (30, 30))
+    singular[-1] = singular[0] + singular[1]
+    i = np.arange(30).astype(quad)
+    hilbert = 1 / (i[:, None] + i + 1)  # condition number above 1e40
+    for a in (singular, singular.T, np.ones((3, 3)), np.zeros((2, 2)), hilbert):
+        for b in (np.arange(len(a)), a.sum(axis=1)):  # systems without and with a solution
+            raises(np.linalg.LinAlgError, "ingular", crtblas.solve, a, b)
+    raises(ValueError, "square", crtblas.solve, np.ones((2, 3)), np.ones(2))
+    raises(ValueError, "do not match", crtblas.solve, np.eye(3), np.ones(2))
+    raises(ValueError, "2-dimensional", crtblas.solve, np.eye(3), np.ones((3, 1, 1)))
+    raises(TypeError, "only real", crtblas.solve, np.eye(3), np.ones(3) * 1j)
+    raises(CrtblasError, "NaN", crtblas.solve, np.eye(3), np.full(3, np.nan))
 
 
 def test_threads():
@@ -374,6 +479,7 @@ def test_close():
     device.close()
     raises(CrtblasError, "closed", device.matmul, np.eye(2), np.eye(2))
     raises(CrtblasError, "closed", device.eigh, np.eye(2))
+    raises(CrtblasError, "closed", device.solve, np.eye(2), np.ones(2))
 
 
 def test_examples():

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crtblas"
-description = "Fast FP128 (quad precision) and FP64 matrix products and eigenvalues on consumer GPUs"
+description = "Fast FP128 (quad precision) and FP64 matrix products, linear systems and eigenvalues on consumer GPUs"
 readme = "docs/python.md" # shown on PyPI
 license = "Apache-2.0"
 license-files = ["LICENSE", "packaging/BUNDLED_LICENSES.txt"]

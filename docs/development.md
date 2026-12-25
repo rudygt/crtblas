@@ -48,4 +48,6 @@ python3 tests/verify_f128_all_gpus.py 4070 1080 radv
 # Quantum Chemistry (requires PySCF; optional nvidia-cublas-cu12 for cuBLAS comparison):
 python3 benchmarks/bench_pyscf_qc.py --compare naphthalene_qz anthracene_qz coronene_tz ovalene_tz --device 4070 --accuracy fast
 python3 benchmarks/bench_pyscf_gpu_vs_gpu.py --devices 4070 1080 radv
+# Linear systems in Python (requires python-flint, mpmath and gmpy2):
+python3 benchmarks/bench_solve.py 1080 crtblas,flint,mpmath 100,200
 ```

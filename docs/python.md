@@ -1,7 +1,7 @@
 # crtblas for Python (experimental)
 
-`crtblas` multiplies matrices and computes symmetric eigendecompositions in FP128 (IEEE binary128,
-about 34 digits) on the GPU, using ordinary NumPy arrays. It also offers FP64 products. The package
+`crtblas` multiplies matrices, solves linear systems and computes symmetric eigendecompositions in FP128
+(IEEE binary128, about 34 digits) on the GPU, using ordinary NumPy arrays. It also offers FP64 products. The package
 ships a PEP 561 `py.typed` marker. The interface may still change before 1.0.
 
 ## Install into a Python environment
@@ -95,8 +95,8 @@ with crtblas.Device("4070") as gpu:
 
 `Device(spec=None, accuracy="fast")` opens one GPU. `spec` is a device index or part of its name; by
 default the `CRTBLAS_DEVICE` environment variable or the best available GPU is used.
-`crtblas.list_devices()` shows what is available. `crtblas.matmul` and `crtblas.eigh` are shortcuts that
-use one shared default device.
+`crtblas.list_devices()` shows what is available. `crtblas.matmul`, `crtblas.eigh` and `crtblas.solve` are
+shortcuts that use one shared default device.
 
 - **`matmul(a, b, *, out=None)`**: product of two 2-D arrays. When both inputs are `DeviceArray` instances on
   this device, the product runs entirely on the GPU without copying over PCIe (writing into `out` if
@@ -110,12 +110,47 @@ use one shared default device.
 - **`eigh(a)`**: all eigenvalues (ascending) and eigenvectors of a real symmetric matrix, in FP128. Like
   `numpy.linalg.eigh`, it uses the lower triangle and returns eigenvectors in columns. Errors are about
   1e-34 times the largest eigenvalue, so eigenvalues much smaller than that have fewer correct digits.
+- **`solve(a, b)`**: solution `x` of the linear system `a @ x = b` in FP128, for a square real matrix `a`. Like
+  `numpy.linalg.solve`, it takes a vector `b` or a matrix with one right-hand side in each column. See
+  [Linear systems](#linear-systems).
 - **`close()`**: frees the GPU memory (including any open `DeviceArray` buffers belonging to this device).
   Leaving the `with` block does this.
 
-`accuracy="fast"` is accurate relative to the largest entries of each row of `a` and column of `b`.
-`"accurate"` raises an error if those entries differ so much in size that a result could lose many
-digits. `"strict"` raises one if any input digit would be lost.
+`accuracy` applies to `matmul`. `"fast"` is accurate relative to the largest entries of each row of `a` and
+column of `b`. `"accurate"` raises an error if those entries differ so much in size that a result could lose
+many digits. `"strict"` raises one if any input digit would be lost.
+
+## Linear systems
+
+`solve` also works for matrices that are too ill-conditioned for FP64:
+
+```python
+import math
+
+import numpy as np
+
+import crtblas
+
+# A multiple of the Hilbert matrix. All entries are integers, so even FP64 stores them exactly.
+i = np.arange(20)
+a = math.lcm(*range(1, 40)) // (i[:, None] + i + 1)
+b = a.sum(axis=1)  # so all entries of x are 1
+
+print(abs(np.linalg.solve(a, b) - 1).max())        # more than 10: no digit is right
+print(float(abs(crtblas.solve(a, b) - 1).max()))   # at most about 1e-34
+```
+
+- **Accuracy:** errors are about 1e-34 times the largest entry in the same column of `x`, so much smaller
+  entries have fewer correct digits. If the columns of `a` differ a lot in size, compare the terms
+  `a[:, j] * x[j]` instead of the entries.
+- **Limit:** condition numbers up to about 1e30. Above that, `solve` raises `numpy.linalg.LinAlgError`, as it
+  does for a singular matrix.
+- **Your numbers count:** `x` solves the system with exactly the `a` and `b` that you pass. If they are only
+  known to FP64 precision and the matrix is ill-conditioned, the solution of your real problem can be far away.
+- **Speed:** on a GTX 1080, 1,000 unknowns take about 0.4 s. For fewer than about 200, a CPU library such as
+  python-flint is faster. See the
+  [benchmarks](https://github.com/rudygt/crtblas/blob/main/docs/benchmarks.md#6-fp128-linear-systems-python) and
+  [how it works](https://github.com/rudygt/crtblas/blob/main/docs/algorithm.md#linear-systems).
 
 ## Errors and limits
 
@@ -123,7 +158,7 @@ digits. `"strict"` raises one if any input digit would be lost.
 large for the device, or inputs refused by the accuracy mode. There is no silent fallback to the CPU.
 
 - Products of NumPy arrays that are too large for the GPU are computed in blocks, with the same result.
-  Products of `DeviceArray`s and `eigh` are not: GPU memory and the driver's buffer limits apply to them.
+  Products of `DeviceArray`s, `eigh` and `solve` are not: GPU memory and the driver's buffer limits apply to them.
 - The inner dimension of a product is limited to 131071 (65535 for complex products with `"strict"`).
 - Calls from several threads are safe and run one after another.
 - crtblas cannot be used in a process forked from one that already used it. Use the "spawn" start
