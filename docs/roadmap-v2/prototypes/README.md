@@ -25,6 +25,8 @@ On a Mac with an Apple chip, `build.sh` needs only Apple's command line tools. I
 | `cpu_qgemm.cpp` | Complete FP128 products on the CPU, with the same bits as `crtblas` |
 | `fp128_exact_check.py` | Compares FP128 results of the library with exact integers, up to K = 2048 |
 | `soft_quad.hpp` | FP128 numbers for compilers without `__float128`. `soft_quad_check.cpp` compares them with GCC |
+| `bigint_bench.cpp` | [Exact products of big integers](../library.md#more-digits-than-fp128) with up to 5760 bits on a GPU. `bigint_check.py` checks every result and times FLINT, a CPU library |
+| `light-scattering/` | The test with a [real program](../users.md#light-scattering-by-small-particles), see [below](#light-scattering) |
 | `moduli.py` | Counts the channels for each kind of multiplier and format, and the products needed for complex numbers |
 
 From the root of the repository:
@@ -35,8 +37,10 @@ cd build/roadmap-v2
 ./gpu_bench 1080 kernels 256 131072 "dp4a mads madu"  # the largest K. fp32 only works up to K = 8192
 OMP_NUM_THREADS=8 ./cpu_channel_avx2                  # threads = number of cores
 ./cpu_qgemm libopenblas.so ../libcrtblas.so 1080      # any BLAS library. The last two compare the bits with a GPU
+OMP_NUM_THREADS=8 ./bigint_bench 1080 kernels 2048 1024    # N, bits. With more threads than cores it is much slower
 cd ../..
 python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.so 1080
+python3 docs/roadmap-v2/prototypes/bigint_check.py flint 2048 1024 16      # N, bits, threads. Needs python-flint
 ```
 
 `cpu_qgemm` works with the OpenBLAS file from the folder `numpy.libs` next to an installed NumPy. On Linux, add this folder to `LD_LIBRARY_PATH`, because the file can need others from there.
@@ -52,6 +56,33 @@ cd build/roadmap-v2
 ./cpu_qgemm /System/Library/Frameworks/Accelerate.framework/Accelerate
 ```
 
+## Light scattering
+
+`light-scattering/` tests `crtblas` in [TransitionMatrices.jl](https://github.com/JuliaRemoteSensing/TransitionMatrices.jl) (MIT license):
+
+| File | What it does |
+| --- | --- |
+| `transition-matrices.patch` | Lets the package call other functions for matrix products and linear systems in FP128 |
+| `refine.jl` | [Solves linear systems in FP128](../library.md#linear-systems-in-fp128) with nothing but products |
+| `particle.jl` | Calculates one particle with 320 bits, in FP64, in FP128 and with `crtblas` |
+| `solver_bench.jl` | Compares `refine.jl` with LU in FP128 on the CPU |
+| `other_methods.jl` | Compares the methods of the package that need more digits with those that don't |
+
+From the root of the repository, with Julia 1.10 or later:
+
+```bash
+git clone https://github.com/JuliaRemoteSensing/TransitionMatrices.jl build/TransitionMatrices.jl
+git -C build/TransitionMatrices.jl checkout 40925a5d302e404a442707b842323d79df4cb17d
+git -C build/TransitionMatrices.jl apply $PWD/docs/roadmap-v2/prototypes/light-scattering/transition-matrices.patch
+julia --project=build/light -e 'using Pkg; Pkg.develop([PackageSpec(path = "build/TransitionMatrices.jl"), PackageSpec(path = "julia")]); Pkg.add("Quadmath")'
+
+export CRTBLAS_LIBRARY=$PWD/build/libcrtblas.so
+cd docs/roadmap-v2/prototypes/light-scattering
+julia -t 16 --project=../../../../build/light particle.jl 1080 20 40 60 400       # GPU, radius, height, order, points
+julia -t 16 --project=../../../../build/light solver_bench.jl 1080 100 640        # GPU, order, points
+julia -t 16 --project=../../../../build/light other_methods.jl 10 60 400 320 50,60,72 60
+```
+
 ## Patches
 
 | Patch | What it does | Status |
@@ -60,7 +91,7 @@ cd build/roadmap-v2
 | `patches/no-float128.patch` | Builds the library with compilers that have no `__float128` | Tested on a Mac. For ARM64 Linux it uses `long double`, which is not tested |
 | `patches/dp4a-tile-128.patch` | [128 × 128 tiles](../library.md#choose-the-tile-size) for the dot product | Experiment, not ready: faster for large products, slower for small ones, and two tests with very large K fail if a buffer can only have 128 MB |
 
-They apply to `main` at `26f90d4`, alone or together, in any order:
+These patches are for the library. They apply to `main` at `26f90d4`, alone or together, in any order:
 
 ```bash
 git apply docs/roadmap-v2/prototypes/patches/fp128-without-fp64.patch
@@ -108,10 +139,12 @@ python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.dylib M
 | `results/patches.txt` | Both patches compared with `main` |
 | `results/fp128-exact-check.txt` | Exact check of FP128, with and without FP64 |
 | `results/moduli.txt` | Output of `moduli.py` |
+| `results/bigint.txt` | Products of big integers on two GPUs and with FLINT |
+| `results/light-scattering.txt` | Everything that was measured with TransitionMatrices.jl |
 
 ## Test system
 
-- **CPU:** Ryzen 7 7800X3D with 8 cores, GCC 11.4, OpenBLAS 0.3.20
+- **CPU:** Ryzen 7 7800X3D with 8 cores, GCC 11.4, OpenBLAS 0.3.20, FLINT 3.6.0 (python-flint 0.9.0), Julia 1.13.5
 - **GPUs:** RTX 4070 Ti SUPER, GTX 1080 limited to 150 W, and the graphics unit of the CPU (2 compute units, called RAPHAEL in the results)
 - **Drivers:** NVIDIA 580.196.07, Mesa RADV 23.2.1
 - **System:** Ubuntu 22.04 with Linux 6.8

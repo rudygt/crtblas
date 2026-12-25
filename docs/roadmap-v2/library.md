@@ -66,8 +66,23 @@ So the matrix product step could get up to 1.8 times faster. A complex product i
 
 - **alpha and beta:** `crtblas_qgemm` handles values other than alpha = ±1 and beta = 0 on the CPU, with one thread. `crtblas_qgemm_dev` refuses them. Solvers need C − A × B all the time, so this should run on the GPU.
 - **A × Aᵀ:** `crtblas_dsyrk` saves almost half of the work in FP64. FP128 has no such function.
-- **Linear solver** (Cholesky or LU): both existing roadmaps have it. It needs the two points above.
+- **Linear solver** (Cholesky or LU): both existing roadmaps have it. It needs the two points above. A [simpler way](#linear-systems-in-fp128) needs only the products of today.
+- **Numbers of very different size:** `accurate` mode refuses a row or column whose numbers differ by more than 32 bits in size. In FP64, a second check then decides whether the result is good enough. FP128 has no such check, so it refuses the matrices of a [real program](users.md#light-scattering-by-small-particles), for which `fast` mode is exact enough.
 - **[numpy-quaddtype](https://github.com/numpy/numpy-quaddtype)** is the FP128 type that the Python package uses. Its own fast matrix product is switched off on Windows. It could call `crtblas`, or the [CPU backend](cpu.md).
+
+## Linear systems in FP128
+
+A [test with a real program](users.md#light-scattering-by-small-particles) shows that fast products are not enough: linear systems took about 70% of its FP128 time.
+
+[`refine.jl`](prototypes/light-scattering/refine.jl) solves them with nothing but FP128 products. The method is known as iterative refinement:
+
+1. Multiply the rows and columns of the matrix by powers of two, so that the largest entry of each is about 1.
+2. Factor this matrix in FP64 with LAPACK, and solve.
+3. Compute with an FP128 product what is still missing, solve for that in FP64, and add it to the result. Repeat this until nothing changes any more.
+
+Each round adds as many correct digits as FP64 gets right for this matrix. In the test, this solved all 439 systems, in 4 to 5 rounds on average, and the results are as exact as those of LU in FP128. With all 8 cores of the CPU at work on both sides and a GTX 1080 for the products, it was 2.8 times faster than LU for systems with up to 120 unknowns, and 4.4 times for up to 200.
+
+If FP64 gets no digit right, the method fails. `refine.jl` notices this and uses LU in FP128 on the CPU instead. This did not happen in the test.
 
 ## More digits than FP128
 
@@ -78,6 +93,7 @@ With moduli up to 256, the method ends at 49 channels, which is enough for 164-b
 | FP128 | 34 channels | 20 channels |
 | 256-bit numbers | Impossible | 38 channels |
 | 512-bit numbers | Impossible | 81 channels |
+| 1024-bit numbers | Impossible | 161 channels |
 
 There are users for this. SDPB, a program for theoretical physics, multiplies large matrices with hundreds of bits and already uses the same idea on CPUs, with FP64 instead of integers ([arXiv 2411.15300](https://arxiv.org/abs/2411.15300)). Computer algebra needs exact products modulo a number ([arXiv 2601.07508](https://arxiv.org/abs/2601.07508)). For both, a function that returns exact integer products would be enough.
 
@@ -88,7 +104,24 @@ SDPB is getting a GPU version as well (pull requests [319](https://github.com/da
 - **Speed:** the authors measured 3.6 s per iteration on one NVIDIA H200, and 71.7 s with 620 CPU processes.
 - **Limits:** it needs CUDA. The authors call the code experimental, because no human has reviewed it yet.
 
-This shows that the need is real, and that NVIDIA's data center GPUs will probably be covered. A version for other GPUs would still be new. Before writing one, find somebody who would use it.
+This shows that the need is real, and that NVIDIA's data center GPUs will probably be covered. A version for other GPUs would still be new.
+
+[`bigint_bench.cpp`](prototypes/bigint_bench.cpp) is a first prototype. It multiplies matrices of whole numbers with up to 5760 bits, and all results that were checked are exact. The times below are for complete products. [FLINT](https://flintlib.org) 3.6 is a CPU library for big numbers and used all 8 cores of a Ryzen 7 7800X3D:
+
+| N | Bits | GTX 1080 | Graphics of a Ryzen 7000 | FLINT |
+| --- | --- | --- | --- | --- |
+| 512 | 256 | 0.07 s | | 0.09 s |
+| 512 | 1024 | 0.33 s | 0.35 s | 0.41 s |
+| 1024 | 256 | 0.30 s | | 0.59 s |
+| 1024 | 1024 | 1.3 s | 1.9 s | 2.6 s |
+| 2048 | 1024 | 5.2 s | | 18.2 s |
+
+In the last row, the GTX 1080 needs only 0.7 s for the matrix products. Most of the rest is the work of the CPU, which computes the remainders and puts the results together, and copies. This is what a real function still needs:
+
+- **Remainders and results on the GPU.** Both are matrix products too, and SDPB computes them on the GPU.
+- **Numbers with an exponent.** The prototype only knows whole numbers. Rows and columns can be scaled as in FP128.
+- **A format to pass the numbers,** such as that of MPFR or Arb.
+- **A first user.** [users.md](users.md) has two candidates: the program for light scattering, because FP128 is not enough for extreme shapes, and ClusteredLowRankSolver.jl.
 
 ## Tests
 

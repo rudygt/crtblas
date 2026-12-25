@@ -1,0 +1,90 @@
+TransitionMatrices.jl 0.9.0 (commit 40925a5) with transition-matrices.patch, Julia 1.13.5 with 16 threads.
+Ryzen 7 7800X3D (8 cores), GTX 1080. The particles are cylinders of ice (refractive index 1.311, no absorption).
+Lengths are in units of wavelength / 2 pi. Errors are relative to the calculation with 320 bits.
+
+== particle.jl
+Radius 5, height 10, order 24, 160 points, 16 threads
+reference   0.60 s, of it linear systems  0.27 s. Scattered: 380.02495639405. Scattered and removed light differ by 8e-09
+fp64        0.01 s, of it linear systems  0.00 s. Scattered: 380.02495639405 (error 6.0e-15, largest error of a matrix 3.7e-14). Scattered and removed light differ by 8e-09
+fp128       0.21 s, of it linear systems  0.12 s. Scattered: 380.02495639405 (error 4.0e-33, largest error of a matrix 4.0e-32). Scattered and removed light differ by 8e-09
+accurate: entries within a row of A or a column of B differ too much in size for this accuracy mode
+fast        0.25 s, of it linear systems  0.12 s. Scattered: 380.02495639405 (error 5.2e-33, largest error of a matrix 3.6e-32). Scattered and removed light differ by 8e-09. 396 products in 0.06 s
+solver      0.21 s, of it linear systems  0.06 s. Scattered: 380.02495639405 (error 3.9e-33, largest error of a matrix 1.8e-33). Scattered and removed light differ by 8e-09. 469 products in 0.07 s. 3.9 steps for each of 25 systems, 0 solved in FP128
+Radius 20, height 40, order 60, 400 points, 16 threads
+reference  18.56 s, of it linear systems  9.63 s. Scattered: 3527.2532182296. Scattered and removed light differ by 1e-07
+fp64        0.07 s, of it linear systems  0.01 s. Scattered: 3527.2532182313 (error 4.6e-13, largest error of a matrix 1.7e-10). Scattered and removed light differ by 1e-07
+fp128       5.89 s, of it linear systems  3.99 s. Scattered: 3527.2532182296 (error 9.9e-32, largest error of a matrix 1.8e-28). Scattered and removed light differ by 1e-07
+accurate: entries within a row of A or a column of B differ too much in size for this accuracy mode
+fast        5.25 s, of it linear systems  3.95 s. Scattered: 3527.2532182296 (error 4.7e-32, largest error of a matrix 1.4e-28). Scattered and removed light differ by 1e-07. 972 products in 0.30 s
+solver      2.27 s, of it linear systems  0.83 s. Scattered: 3527.2532182296 (error 4.0e-33, largest error of a matrix 2.5e-29). Scattered and removed light differ by 1e-07. 1154 products in 0.35 s. 4.0 steps for each of 61 systems, 0 solved in FP128
+Radius 10, height 60, order 60, 400 points, 16 threads
+reference  18.63 s, of it linear systems  9.61 s. Scattered: 1860.6619205354. Scattered and removed light differ by 9e-07
+fp64        0.06 s, of it linear systems  0.01 s. Scattered: 12728881981415 (error 6.8e+09, largest error of a matrix 4.9e+08). Scattered and removed light differ by 9e+09
+fp128       5.67 s, of it linear systems  3.92 s. Scattered: 1860.6619205323 (error 1.7e-12, largest error of a matrix 1.4e-10). Scattered and removed light differ by 9e-07
+solver      2.38 s, of it linear systems  0.89 s. Scattered: 1860.6619205321 (error 1.8e-12, largest error of a matrix 1.4e-10). Scattered and removed light differ by 9e-07. 1162 products in 0.39 s. 4.1 steps for each of 61 systems, 0 solved in FP128
+Radius 8, height 80, order 64, 400 points, 16 threads
+reference  23.44 s, of it linear systems 12.43 s. Scattered: 2624.2519088528. Scattered and removed light differ by 4e-06
+fp64        0.07 s, of it linear systems  0.01 s. Scattered: 7.1944368777293e+24 (error 2.7e+21, largest error of a matrix 4.6e+18). Scattered and removed light differ by 1e+17
+fp128       7.22 s, of it linear systems  5.03 s. Scattered: 735779790.95108 (error 2.8e+05, largest error of a matrix 8.3e+03). Scattered and removed light differ by 3e+05
+solver      3.17 s, of it linear systems  1.41 s. Scattered: 30357951.353011 (error 1.2e+04, largest error of a matrix 1.3e+03). Scattered and removed light differ by 1e+04. 1247 products in 0.45 s. 4.2 steps for each of 65 systems, 0 solved in FP128
+Radius 40, height 16, order 64, 400 points, 16 threads
+reference  23.39 s, of it linear systems 12.27 s. Scattered: 5558.3709706694. Scattered and removed light differ by 8e-06
+fp64        0.09 s, of it linear systems  0.01 s. Scattered: 9.1807917585898e+16 (error 1.7e+13, largest error of a matrix 1.2e+07). Scattered and removed light differ by 2e+11
+fp128       7.37 s, of it linear systems  5.08 s. Scattered: 44364.834846893 (error 7.0e+00, largest error of a matrix 8.6e+00). Scattered and removed light differ by 7e+00
+solver      3.53 s, of it linear systems  1.68 s. Scattered: 43162.024718407 (error 6.8e+00, largest error of a matrix 7.5e+00). Scattered and removed light differ by 7e+00. 1319 products in 0.50 s. 5.4 steps for each of 65 systems, 0 solved in FP128
+
+== solver_bench.jl: all linear systems of a cylinder with radius = order / 3 and height = 2 * radius, best of 3 runs
+Order 60: 61 systems with up to 120 unknowns, 16 threads
+  refine.jl, one thread:        0.70 s, 4.0 steps for each system, 0 solved in FP128
+  refine.jl, all threads:       0.13 s
+  LU in FP128, all threads:     0.36 s
+  largest difference:         1.4e-28
+  LU in FP128, one thread:      3.92 s
+Order 100: 101 systems with up to 200 unknowns, 16 threads
+  refine.jl, one thread:        3.74 s, 4.1 steps for each system, 0 solved in FP128
+  refine.jl, all threads:       0.56 s
+  LU in FP128, all threads:     2.46 s
+  largest difference:         4.0e-23
+
+== other_methods.jl
+Radius 5, height 10, 240 points, 16 threads
+  EBCM, 53 bits, order 16                      0.02 s. Scattered: 379.96185. Scattered and removed light differ by 1e-07
+  EBCM, 53 bits, order 20                      0.00 s. Scattered: 380.00632. Scattered and removed light differ by 2e-08
+  EBCM, 53 bits, order 24                      0.01 s. Scattered: 380.02496. Scattered and removed light differ by 8e-09
+  EBCM, 53 bits, order 30                      0.01 s. Scattered: 380.03846. Scattered and removed light differ by 2e-09
+  IITM, FP64, order 20, 200 x 240              0.14 s. Scattered: 379.57399. Scattered and removed light differ by 4e-15
+  IITM, FP64, order 20, 800 x 240              0.40 s. Scattered: 379.59852. Scattered and removed light differ by 1e-15
+  ConformalIITM, FP64, order 20, 60 x 200      0.10 s. Scattered: 379.62031. Scattered and removed light differ by 8e-15
+  ConformalIITM, FP64, order 20, 120 x 400     0.32 s. Scattered: 379.62032. Scattered and removed light differ by 5e-15
+  IITM, FP64, order 40, 200 x 240              0.69 s. Scattered: 379.85047. Scattered and removed light differ by 7e-15
+  IITM, FP64, order 40, 800 x 240              2.52 s. Scattered: 379.87421. Scattered and removed light differ by 1e-15
+  ConformalIITM, FP64, order 40, 60 x 200      0.89 s. Scattered: 379.89646. Scattered and removed light differ by 1e-14
+  ConformalIITM, FP64, order 40, 120 x 400     2.22 s. Scattered: 379.89652. Scattered and removed light differ by 8e-15
+  IITM, FP64, order 60, 200 x 240              2.62 s. Scattered: 379.9121. Scattered and removed light differ by 5e-15
+  IITM, FP64, order 60, 800 x 240             10.59 s. Scattered: 379.93504. Scattered and removed light differ by 5e-15
+  ConformalIITM, FP64, order 60, 60 x 200      3.12 s. Scattered: 379.95741. Scattered and removed light differ by 3e-15
+  ConformalIITM, FP64, order 60, 120 x 400     6.27 s. Scattered: 379.9576. Scattered and removed light differ by 3e-15
+Radius 10, height 60, 400 points, 16 threads
+  EBCM, 320 bits, order 50                     9.69 s. Scattered: 1860.8957. Scattered and removed light differ by 9e-06
+  EBCM, 320 bits, order 60                    18.18 s. Scattered: 1860.6619. Scattered and removed light differ by 9e-07
+  EBCM, 320 bits, order 72                    35.24 s. Scattered: 1860.6661. Scattered and removed light differ by 2e-07
+  IITM, FP64, order 60, 200 x 400              3.06 s. Scattered: 1865.8216. Scattered and removed light differ by 5e-14
+  IITM, FP64, order 60, 800 x 400             11.63 s. Scattered: 1867.8117. Scattered and removed light differ by 4e-14
+  ConformalIITM, FP64, order 60, 60 x 200      6.36 s. Scattered: 1868.6992. Scattered and removed light differ by 4e-07
+  ConformalIITM, FP64, order 60, 120 x 400    12.89 s. Scattered: 1867.9486. Scattered and removed light differ by 4e-10
+Radius 8, height 80, 400 points, 16 threads
+  EBCM, 320 bits, order 56                    14.23 s. Scattered: 2626.9475. Scattered and removed light differ by 4e-04
+  EBCM, 320 bits, order 64                    23.32 s. Scattered: 2624.2519. Scattered and removed light differ by 4e-06
+  EBCM, 320 bits, order 72                    35.83 s. Scattered: 2623.9204. Scattered and removed light differ by 7e-07
+  IITM, FP64, order 64, 200 x 400              3.93 s. Scattered: 2632.3424. Scattered and removed light differ by 7e-14
+  IITM, FP64, order 64, 800 x 400             15.06 s. Scattered: 2643.0203. Scattered and removed light differ by 8e-14
+  ConformalIITM, FP64, order 64, 60 x 200      8.59 s. Scattered: 2652.4115. Scattered and removed light differ by 3e-05
+  ConformalIITM, FP64, order 64, 120 x 400    17.07 s. Scattered: 2644.3731. Scattered and removed light differ by 4e-08
+Radius 40, height 16, 400 points, 16 threads
+  EBCM, 320 bits, order 56                    14.08 s. Scattered: 5550.3757. Scattered and removed light differ by 8e-04
+  EBCM, 320 bits, order 64                    23.03 s. Scattered: 5558.371. Scattered and removed light differ by 8e-06
+  EBCM, 320 bits, order 72                    35.23 s. Scattered: 5556.9089. Scattered and removed light differ by 2e-06
+  IITM, FP64, order 64, 200 x 400              4.00 s. Scattered: 5584.2668. Scattered and removed light differ by 1e-13
+  IITM, FP64, order 64, 800 x 400             15.44 s. Scattered: 5598.8978. Scattered and removed light differ by 1e-13
+  ConformalIITM, FP64, order 64, 60 x 200      8.58 s. Scattered: 9280.6244. Scattered and removed light differ by 7e-01
+  ConformalIITM, FP64, order 64, 120 x 400    17.03 s. Scattered: 5599.9777. Scattered and removed light differ by 2e-09

@@ -1,0 +1,51 @@
+diff --git a/src/EBCM/axisymmetric.jl b/src/EBCM/axisymmetric.jl
+index 46cf5be..ea90c10 100644
+--- a/src/EBCM/axisymmetric.jl
++++ b/src/EBCM/axisymmetric.jl
+@@ -246,10 +246,19 @@ _ebcm_factor(𝐐::AbstractMatrix) = lu(𝐐)
+ _ebcm_rdiv(𝐀, 𝐐⁻¹::AbstractMatrix) = 𝐀 * 𝐐⁻¹
+ _ebcm_rdiv(𝐀, F) = 𝐀 / F
+ 
++# Hooks for crtblas: a function that computes transpose(L) * (R_re + im * R_im), and one that
++# computes 𝐏 / 𝐐. With `nothing`, the package uses its own code.
++const PRODUCT = Ref{Any}(nothing)
++const SOLVER = Ref{Any}(nothing)
++const SOLVE_NS = Ref(0) # time spent in the linear systems
++
+ function 𝐓_from_𝐏_and_𝐔(𝐏, 𝐔)
+     𝐐 = @. 𝐏 + 1im * 𝐔
++    start = time_ns()
+     # 𝐓 = -𝐏 𝐐⁻¹, via a factorization instead of an explicit inverse.
+-    return -_ebcm_rdiv(𝐏, _ebcm_factor(𝐐))
++    𝐓 = SOLVER[] === nothing ? -_ebcm_rdiv(𝐏, _ebcm_factor(𝐐)) : -SOLVER[](𝐏, 𝐐)
++    SOLVE_NS[] += time_ns() - start
++    return 𝐓
+ end
+ 
+ function ∂𝐓_from_𝐏_and_𝐔(𝐏, 𝐔, ∂𝐏, ∂𝐔)
+@@ -334,6 +343,7 @@ end
+         R_im::Matrix{T}) where {T <: Union{Float32, Float64}}
+     return complex.(transpose(L) * R_re, transpose(L) * R_im)
+ end
++_ebcm_rmul(L::Matrix, R_re::Matrix, R_im::Matrix) = PRODUCT[](L, R_re, R_im)
+ 
+ function _ebcm_diagonal_integrals!(𝐏₁₁, 𝐏₂₂, 𝐔₁₁, 𝐔₂₂, nₘᵢₙ, nₘₐₓ, ng, w, wr′, inv_mkr2,
+         a, A, s, d, πₘₙ, τ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, zerofn)
+@@ -410,7 +420,7 @@ function ebcm_matrices_m₀(s::AbstractAxisymmetricShape{T, CT}, λ, nₘₐₓ,
+     _ebcm_diagonal_integrals!(𝐏₁₁, 𝐏₂₂, 𝐔₁₁, 𝐔₂₂, 1, nₘₐₓ, ng, w, wr′, inv_mkr2,
+         a, A, s, d, πₘₙ, τ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, zerofn)
+ 
+-    if T <: Union{Float32, Float64} && CT <: Complex{T}
++    if (T <: Union{Float32, Float64} || PRODUCT[] !== nothing) && CT <: Complex{T}
+         L_τψ = Matrix{T}(undef, ng, nₘₐₓ)
+         L_dψ = Matrix{T}(undef, ng, nₘₐₓ)
+         L_τψ′ = Matrix{T}(undef, ng, nₘₐₓ)
+@@ -639,7 +649,7 @@ function _transition_matrix_m_core(m, s::AbstractAxisymmetricShape{T, CT}, k, n
+     _ebcm_diagonal_integrals!(𝐏₁₁, 𝐏₂₂, 𝐔₁₁, 𝐔₂₂, nₘᵢₙ, nₘₐₓ, ng, w, wr′, inv_mkr2,
+         a, A, s, d, πₘₙ, τ, ψ, ψ′, χ, χ′, ψₛ, ψₛ′, zerofn)
+ 
+-    if T <: Union{Float32, Float64} && CT <: Complex{T}
++    if (T <: Union{Float32, Float64} || PRODUCT[] !== nothing) && CT <: Complex{T}
+         L_πψ = Matrix{T}(undef, ng, nn)
+         L_πψ′ = Matrix{T}(undef, ng, nn)
+         L_τψ = Matrix{T}(undef, ng, nn)

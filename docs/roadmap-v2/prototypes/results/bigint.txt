@@ -1,0 +1,30 @@
+Products of matrices of big integers, N = M = K. Ryzen 7 7800X3D (8 cores), GTX 1080, and the graphics unit of the CPU
+(RAPHAEL, 2 compute units).
+
+== Every result compared with Python's integers: bigint_bench with a file name, then bigint_check.py check
+GTX 1080: N = 64, numbers with up to 64 bits: 0 of 4096 results wrong
+RAPHAEL:  N = 64, numbers with up to 64 bits: 0 of 4096 results wrong
+GTX 1080: N = 64, numbers with up to 1024 bits: 0 of 4096 results wrong
+RAPHAEL:  N = 64, numbers with up to 1024 bits: 0 of 4096 results wrong
+GTX 1080: N = 64, numbers with up to 5760 bits: 0 of 4096 results wrong
+RAPHAEL:  N = 64, numbers with up to 5760 bits: 0 of 4096 results wrong
+
+== Complete products. OMP_NUM_THREADS=8 bigint_bench, one run each. The CPU computes the remainders and the results
+NVIDIA GeForce GTX 1080, N = 512, 256 bits, 41 primes: 0.07 s = 3.68 GFLOPS (remainders 0.02, GPU 0.04 with 0.00 for the products, results 0.01 s), 0 of 200 wrong
+NVIDIA GeForce GTX 1080, N = 512, 1024 bits, 161 primes: 0.33 s = 0.80 GFLOPS (remainders 0.10, GPU 0.15 with 0.02 for the products, results 0.08 s), 0 of 200 wrong
+NVIDIA GeForce GTX 1080, N = 1024, 256 bits, 41 primes: 0.30 s = 7.24 GFLOPS (remainders 0.10, GPU 0.15 with 0.03 for the products, results 0.05 s), 0 of 200 wrong
+NVIDIA GeForce GTX 1080, N = 1024, 1024 bits, 161 primes: 1.25 s = 1.71 GFLOPS (remainders 0.41, GPU 0.58 with 0.09 for the products, results 0.27 s), 0 of 200 wrong
+NVIDIA GeForce GTX 1080, N = 1024, 4096 bits, 669 primes: 7.23 s = 0.30 GFLOPS (remainders 2.65, GPU 2.39 with 0.39 for the products, results 2.20 s), 0 of 200 wrong
+NVIDIA GeForce GTX 1080, N = 2048, 1024 bits, 161 primes: 5.20 s = 3.30 GFLOPS (remainders 1.61, GPU 2.57 with 0.71 for the products, results 1.02 s), 0 of 200 wrong
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = 512, 1024 bits, 161 primes: 0.35 s = 0.76 GFLOPS (remainders 0.10, GPU 0.17 with 0.14 for the products, results 0.08 s), 0 of 200 wrong
+AMD Unknown (RADV RAPHAEL_MENDOCINO), N = 1024, 1024 bits, 161 primes: 1.86 s = 1.16 GFLOPS (remainders 0.40, GPU 1.19 with 1.09 for the products, results 0.26 s), 0 of 200 wrong
+
+== The same products on the CPU: bigint_check.py flint, best of 5 runs, for N >= 1024 best of 2
+FLINT 3.6.0, N = 512, 256 bits, 8 threads: 0.09 s = 2.88 GFLOPS
+FLINT 3.6.0, N = 512, 256 bits, 16 threads: 0.09 s = 2.97 GFLOPS
+FLINT 3.6.0, N = 512, 1024 bits, 8 threads: 0.46 s = 0.58 GFLOPS
+FLINT 3.6.0, N = 512, 1024 bits, 16 threads: 0.41 s = 0.66 GFLOPS
+FLINT 3.6.0, N = 1024, 256 bits, 16 threads: 0.59 s = 3.61 GFLOPS
+FLINT 3.6.0, N = 1024, 1024 bits, 8 threads: 2.79 s = 0.77 GFLOPS
+FLINT 3.6.0, N = 1024, 1024 bits, 16 threads: 2.56 s = 0.84 GFLOPS
+FLINT 3.6.0, N = 2048, 1024 bits, 16 threads: 18.18 s = 0.94 GFLOPS

@@ -1,8 +1,8 @@
 # Roadmap v2: more hardware, same bits
 
-How `crtblas` could run on older GPUs, on GPUs without FP64, on plain CPUs, on Macs and on some unusual chips. It is written so that the work can continue on another computer. Nothing here is decided or promised.
+How `crtblas` could run on older GPUs, on GPUs without FP64, on plain CPUs, on Macs and on some unusual chips, and which programs it could help. It is written so that the work can continue on another computer. Nothing here is decided or promised.
 
-State: 25 December 2026, `main` at `26f90d4`. This branch changes no library code. It adds these documents, the prototypes behind them, three patches and the raw results.
+State: 25 December 2026, `main` at `26f90d4`. This branch changes no library code. It adds these documents, the prototypes behind them, three patches for the library and the raw results.
 
 | Document | Content |
 | --- | --- |
@@ -10,6 +10,7 @@ State: 25 December 2026, `main` at `26f90d4`. This branch changes no library cod
 | [cpu.md](cpu.md) | A CPU backend with the same bits as the GPU |
 | [other-hardware.md](other-hardware.md) | Macs, NPUs, Intel AMX, what to skip, and what the vendors' libraries cover |
 | [library.md](library.md) | Improvements that don't need new hardware |
+| [users.md](users.md) | Programs that could use the library, and a test with one of them |
 | [prototypes/](prototypes/README.md) | Programs, patches and raw results |
 
 ## Main idea
@@ -28,6 +29,9 @@ New GPUs are well served, because NVIDIA and AMD now have their own FP64 emulati
 - **On a small Mac, the processor is almost as fast as the GPU.** The matrix product step reaches 60 GFLOPS on the CPU of an M2 and 75 on its GPU, with a [new Metal kernel](other-hardware.md#macs). A Metal version is interesting for the Max and Ultra chips and for the M5.
 - **Long products may be stopped by the operating system.** Windows and Linux from 6.19 on (with AMD GPUs) allow 2 seconds per GPU job by default, and `crtblas` sends a whole product as one job. Slow GPUs reach this limit, and those are the ones to add.
 
+- **Small scientific programs need this.** One that calculates how ice crystals scatter light is wrong by many orders of magnitude in FP64 for some shapes, and right in FP128. For such a shape, `crtblas` and a simple solver shorten the FP128 calculation from 5.7 to 2.4 seconds. [users.md](users.md) has the details and the limits.
+- **The method also works for much longer numbers.** A prototype multiplies matrices of 1024-bit numbers exactly. At N = 2048, a GTX 1080 is more than 3 times faster than a CPU library for such numbers. See [More digits than FP128](library.md#more-digits-than-fp128).
+
 ## Proposed order
 
 | | Step | Opens up | State |
@@ -35,19 +39,21 @@ New GPUs are well served, because NVIDIA and AMD now have their own FP64 emulati
 | 1 | [FP128 without FP64](gpus.md#fp128-without-fp64), together with a [time limit per GPU job](library.md#limit-the-time-of-one-gpu-job) | Intel Iris Xe, UHD 7xx, Arc A-series, Meteor Lake and Arrow Lake. With an ARM64 build also Snapdragon X, and on Linux boards with an RK3588 | Patch works, also on an Apple M2, whose GPU has no FP64. Needs a test with Intel's Windows driver |
 | 2 | [FP128 with an emulated dot product](gpus.md#fp128-with-an-emulated-dot-product) | Radeon RX 400 to RX 5700, Vega, GeForce GTX 750 to 900, Intel graphics before Iris Xe | All tests pass on an Iris Plus 655 and an Apple M2. Needs a few lines |
 | 3 | [CPU backend](cpu.md) | Every PC and every Mac, also as a fallback, for CI, and to check GPU results | Prototype has the same bits. Measured on three processors |
-| 4 | [13-bit channels](gpus.md#13-bit-channels) | More speed on older discrete cards, and the Radeon HD 7000 on Windows | Kernels measured. First run them on a real card of this kind, then write the rest |
-| 5 | [Metal version](other-hardware.md#macs) | The GPUs of large Macs, and the INT8 units of the M5 | One kernel measured on an M2 |
-| 6 | [FP64 products without FP64 hardware](gpus.md#fp64-products-without-fp64-hardware) | FP64 on the GPUs of step 1, mostly for the Arc A-series | Design only |
-| 7 | Matrix units through `VK_KHR_cooperative_matrix` | More speed on AMD RDNA3 and RDNA4 and on Intel Arc | Exists on `feat/khr-coopmat`. Needs tests on this hardware |
-| 8 | [More FP128 operations](library.md#gaps-in-fp128) and [more digits](library.md#more-digits-than-fp128) | Programs that need more than plain products | Ideas |
-| 9 | [No 64-bit integers](gpus.md#no-64-bit-integers) | The GPU of the Raspberry Pi 5 | The browser version already works like this. Its CPU is the better target |
+| 4 | [Linear systems in FP128](library.md#linear-systems-in-fp128), and the Julia package in [Julia's registry](users.md#what-it-would-take) | Small scientific programs that need more digits than FP64 | A simple solver works in one of these programs |
+| 5 | [13-bit channels](gpus.md#13-bit-channels) | More speed on older discrete cards, and the Radeon HD 7000 on Windows | Kernels measured. First run them on a real card of this kind, then write the rest |
+| 6 | [More digits than FP128](library.md#more-digits-than-fp128), with the kernels of step 5 | Programs for which FP128 is not enough | Prototype is exact up to 5760 bits. The GPU should do more of the work |
+| 7 | [Metal version](other-hardware.md#macs) | The GPUs of large Macs, and the INT8 units of the M5 | One kernel measured on an M2 |
+| 8 | [FP64 products without FP64 hardware](gpus.md#fp64-products-without-fp64-hardware) | FP64 on the GPUs of step 1, mostly for the Arc A-series | Design only |
+| 9 | Matrix units through `VK_KHR_cooperative_matrix` | More speed on AMD RDNA3 and RDNA4 and on Intel Arc | Exists on `feat/khr-coopmat`. Needs tests on this hardware |
+| 10 | The other [gaps in FP128](library.md#gaps-in-fp128) | Programs that need more than plain products | Ideas |
+| 11 | [No 64-bit integers](gpus.md#no-64-bit-integers) | The GPU of the Raspberry Pi 5 | The browser version already works like this. Its CPU is the better target |
 
-Steps 1 and 2 only relax requirements and need no new kernels. Step 3 reaches the most people and can be tested on any computer. With the moduli of today's GPU code, both can check each other channel by channel.
+Steps 1 and 2 only relax requirements and need no new kernels. Step 3 reaches the most people and can be tested on any computer. With the moduli of today's GPU code, both can check each other channel by channel. Step 4 is where the first real users are likely.
 
 ## Relation to the other plans
 
 - `ROADMAP.md` on `feat/khr-coopmat` lists features: faster copies, batches, solvers, `crtblas-run` on Windows. `ROADMAP.md` on `docs/roadmap` is an older and longer list of the same kind. This folder only adds the hardware side and does not repeat them.
-- `feat/khr-coopmat` also contains a function that times two kernels when a device is opened and keeps the faster one (`coopmat_is_faster`). Step 4 needs the same for more kernels, so it is best to merge that branch before.
+- `feat/khr-coopmat` also contains a function that times two kernels when a device is opened and keeps the faster one (`coopmat_is_faster`). Step 5 needs the same for more kernels, so it is best to merge that branch before.
 - `ROADMAP.md` on `feat/khr-coopmat` also expects 75 to 100 GFLOPS in FP128 as the best case for the GPU of an M2. The measurements here agree.
 - All patches apply to `main` and, with `git apply --3way`, to `feat/khr-coopmat`. The FP64 patch was tested on both.
 - `feat/khr-coopmat` does not build with the packages of Ubuntu 22.04: its Vulkan headers, `glslangValidator` and `spirv-val` don't know the extension. It builds with headers 1.3.275 (the version in Ubuntu 24.04) and glslang 16.7.
