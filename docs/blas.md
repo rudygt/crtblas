@@ -73,14 +73,16 @@ The plugins use the FlexiBLAS 3.x hook interface and pass declined calls on to t
 
 ## Environment variables
 
-These apply to both the shim and the hook plugin. `CRTBLAS_DEVICE`, `CRTBLAS_NO_COOPMAT` and `CRTBLAS_ALLOW_SOFT_DP4A` also apply to programs that use the C or Python API.
+These apply to both the shim and the hook plugin. `CRTBLAS_DEVICE`, `CRTBLAS_NO_COOPMAT`, `CRTBLAS_COOPMAT`, `CRTBLAS_DEBUG` and `CRTBLAS_ALLOW_SOFT_DP4A` also apply to programs that use the C or Python API.
 
 - `CRTBLAS_DEVICE` — Device index (`0`, `1`, `2`) or case-insensitive substring (`4070`, `1080`, `radv`). Auto-selects the first discrete DP4A GPU if unset.
 - `CRTBLAS_MIN_OPS` — Minimum number of real multiply-adds to offload to GPU: $M \cdot N \cdot K$ for `DGEMM`, $\frac{1}{2} N^2 K$ for `DSYRK`, $4 \cdot M \cdot N \cdot K$ for `ZGEMM` (default: `134217728`, which is $N = 512$ for square `DGEMM` and $N \approx 323$ for square `ZGEMM`). Smaller calls pass through to CPU BLAS.
 - `CRTBLAS_MIN_AI` — Minimum arithmetic intensity in FLOPs/byte, $\frac{2MNK}{8(MK + KN + MN)}$ for `DGEMM`, $\frac{N^2 K}{8(NK + N^2)}$ for `DSYRK` and $\frac{8MNK}{16(MK + KN + MN)}$ for `ZGEMM`, to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
 - `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; runs on the CPU if a result could lose too many digits, see [Accuracy](accuracy.md))*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
 - `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
-- `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on Tensor Core GPUs.
+- `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on GPUs with matrix units.
+- `CRTBLAS_COOPMAT` — Testing only: `khr` uses `VK_KHR_cooperative_matrix` even if DP4A is faster, `nv` uses `VK_NV_cooperative_matrix`.
+- `CRTBLAS_DEBUG=1` — Print how fast the matrix units are when a device is opened, and whether they are used. Please include this in reports about AMD and Intel GPUs.
 - `CRTBLAS_ALLOW_SOFT_DP4A=1` — Testing only: accept devices without hardware-accelerated DP4A, such as `llvmpipe`.
 - `CRTBLAS_VERBOSE` — `0` hides the message about repeatedly refused products. `1` logs per-call timings and exit summary to `stderr`, or a notice if the program loaded a BLAS library but no `DGEMM`, `DSYRK` or `ZGEMM` call was intercepted.
 - `CRTBLAS_DISABLE=1` — Bypass GPU offload completely.
