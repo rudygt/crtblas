@@ -351,3 +351,17 @@ Water, index 7.99+2.21i, m = 0. How much the T-matrix lacks to be symmetric, wit
 spheroid, axis ratio 2, size 12: 1e+00 for orders from 70 to 130, and 4e-07 (order 100)
 spheroid, axis ratio 3, size 6:  1e+00 for orders from 60 to 100, and 2e-05 (order 70)
 spheroid, axis ratio 2, size 16: not tried in FP64, and 4e-07 (order 130)
+
+== The program in Python, version of 2026-12-25 (local branch light-scattering), GTX 1080 unless noted
+Largest size for an error below 1e-3, ice with index 1.311, in steps of 10 %. FP64 is the same program with everything in FP64.
+spheroids, ratio 3: FP64 15, FP128 40. 5: 8 and 20. 10: 4 and 10. 1/3: 12 and 28.6. 1/5: 5.5 and 12. 1/10: 2.1 and 5
+cylinders, ratio 3: FP64 8.8, FP128 20.6. 1/3: 6.6 and 14.3. 1: 36, and 60 works in 11 s (larger ones not tried)
+Best of 5 runs, ddelt 1e-3, with the search for the order:
+flat ice, ratio 3, size 10: 0.09 s, 30: 0.40 s, 40: 0.68 s. With the FP128 products of NumPy on the CPU: 0.14, 0.94 and 1.92 s
+long cylinder of ice, ratio 1/3, size 12: 0.44 s. Water, index 7.99+2.21i, ratio 2, size 8: 0.65 s, size 12: 4.5 s
+flat ice, size 30, 6 particles in each process: 1 process 0.40 s for each, 2: 0.22 s, 4: 0.21 s, 8: 0.30 s
+NASA's FP128 program, 16 particles at once, size 30, without its search: 1.21 and 1.57 s for each in two runs
+Random particles: 333 spheroids with ddelt 1e-3 and 308 with 1e-5: true error / estimate at most 0.3 and 0.4
+46 cylinders, true error / ddelt, against values extrapolated from orders 36 to 76: at most 2.8 for 1e-2, 1.2 for 3e-3, 2.3 for 1e-3
+(one more had no reliable extrapolated value)
+Integration points for an error of 1e-6, tiny spheroids of order 4: ratio 0.02: 34, 0.05: 22, 0.1: 16, 0.5: 6, 3: 8, 10: 12, 50: 16

@@ -105,39 +105,43 @@ NASA's FP128 program needs no GPU. It was built with GCC's Fortran compiler and 
 
 ### The program in Python
 
-A first version works. It is a single Python file of about 500 lines on the local branch `light-scattering`, which is not on GitHub yet.
+A first version works. It is a single Python file of 570 lines on the local branch `light-scattering`, which is not on GitHub yet.
 
 - **What it does:** it calculates spheroids and cylinders, also those that absorb light. It looks for the right order on its own and estimates the error.
 - **Same use as pytmatrix:** names, angles and signs are the same. So the helper functions of rustmatrix work with it: cross sections, radar values, averages over orientations and size distributions. They give the same results with both programs, to about 10⁻⁶.
-- **Checks:** it agrees with NASA's FP128 program on 11 particles, among them very flat and very long spheroids, cylinders, and water at radar wavelengths (refractive index 7.99 + 2.21i). The amplitude matrices agree to 3 × 10⁻⁴ or better, and the light that is removed and scattered to 2 × 10⁻⁵ or better. It was also compared with rustmatrix on 300 random particles that are easy for FP64. The amplitude matrices agree to 5 × 10⁻⁶ or better for spheroids, and to 7 × 10⁻³ or better for cylinders, for which only an accuracy of 10⁻³ was wanted.
+- **Checks:** it agrees with NASA's FP128 program on 11 particles, among them very flat and very long spheroids, cylinders, and water at radar wavelengths (refractive index 7.99 + 2.21i). The light that is removed and scattered agrees to 2 × 10⁻⁷ or better for spheroids, and to about 10⁻⁴ for cylinders, for which an accuracy of 10⁻³ was wanted. The amplitude matrices agree to 4 × 10⁻⁴ or better. It was also compared with rustmatrix on 200 random particles that are easy for FP64. The amplitude matrices agree to 2 × 10⁻⁶ or better for spheroids, and to about 10⁻² or better for cylinders.
 
 Time for one spheroid on a GTX 1080. This includes the search for the order:
 
 | Particle | Wanted accuracy | Time |
 | --- | --- | --- |
-| Ice, axis ratio 3, size 10 | 10⁻³ | 0.07 s |
+| Ice, axis ratio 3, size 10 | 10⁻³ | 0.09 s |
 | Ice, axis ratio 3, size 30 | 10⁻³ | 0.4 s |
-| Ice, axis ratio 3, size 40 | 10⁻³ | 0.6 s |
-| Water at radar wavelengths, axis ratio 2, size 12 | 10⁻³ | 5.3 s |
-| Water at radar wavelengths, axis ratio 2, size 12 | 10⁻⁵ | 24 s |
+| Ice, axis ratio 3, size 40 | 10⁻³ | 0.7 s |
+| Water at radar wavelengths, axis ratio 2, size 12 | 10⁻³ | 4.5 s |
+| Water at radar wavelengths, axis ratio 2, size 12 | 10⁻⁵ | 5 s |
 
-For ice of size 30 and the same setting for the accuracy, NASA's program needs 20 seconds on one core, 5 of them for the search. When all cores work on 16 particles at once, it needs 1.2 seconds for each, without the search. The new program has not been timed with several particles at once. On the graphics unit of the Ryzen, it needs 0.5 seconds, so the GPU is not the limit here either.
+For ice of size 30 and the same setting for the accuracy, NASA's program needs 20 seconds on one core, 5 of them for the search. When all cores work on 16 particles at once, it needs 1.2 to 1.6 seconds for each, without the search. The new program needs 0.2 seconds for each with two processes, and more processes don't help. On the graphics unit of the Ryzen, it needs 0.5 seconds. With the FP128 products of NumPy on the CPU, and no GPU at all, it needs 0.95 seconds. So most of the gain over NASA's program comes from the method, and the GPU adds a factor of 2 to 3.
 
 What was learned from it:
 
 - **One power of two for each integration point** gives `fast` mode its full accuracy back, at no cost in speed. `fast` keeps 120 bits below the largest number of a row, but the numbers in one row differ by more than that here. The powers of two are multiplied into one matrix and divided out of the other, so the product stays the same. For ice of size 40, the error of the scattered light falls from 8 × 10⁻⁴ to 7 × 10⁻⁸.
-- **Few points are enough with another variable of integration.** 2 points for each order are enough for all tested particles, with axis ratios from 0.05 to 20. With the usual variable, the cosine of the angle, 4 are still too few for a spheroid with a ratio of 20.
+- **Few points are enough with another variable of integration.** 2 points for each order are enough for all tested particles, with axis ratios from 0.05 to 20. With the usual variable, the cosine of the angle, 4 are still too few for a spheroid with a ratio of 20. Particles much smaller than the wavelength have a low order, so they need 16 more points. Without them, the amplitudes of very long needles (axis ratio 0.02) were up to 16 % wrong, and the estimated error didn't show it.
 - **FP64 can solve most of the linear systems,** once the integrals are computed in FP128. For the ordinary particles that were tested, the result differs by 10⁻⁶ or less from the one in FP128. Particles that absorb light and have a high refractive index are the exception. For the water in the table, no digit is right in FP64, and [`crtblas.solve`](library.md#linear-systems-in-fp128) is needed.
+- **Edges make the order matter more than the digits.** For cylinders, the error falls only like 1 / order^2.2, and like 1 / order^1.35 if they absorb much light. For spheroids, it falls much faster. So the change from one order to the next says little about the error of a cylinder. The program compares with all orders between 0.7 and 0.8 of the current one instead.
+- **Several processes need `OPENBLAS_NUM_THREADS=1`.** Otherwise their threads block each other, and they were about 50 times slower.
 
 Its limits:
 
 - **FP128 has an end.** If the program can't reach the wanted accuracy, it stops with an error that names the best one it found. For an accuracy of 10⁻³, this happens for ice spheroids with an axis ratio of 10 from about size 11 on. A cylinder of ice that is five times as long as wide, with size 6, reaches 3 × 10⁻⁴, but not 10⁻⁴.
-- **The estimated error is not a guarantee.** For 106 random particles and a wanted accuracy of 10⁻³, the true error was at most 3.4 times as large as wanted. For 10⁻⁴, it was up to 20 times as large, for cylinders with a high refractive index.
+- **The estimated error is not a guarantee.** For 641 random spheroids, the true error was at most 0.4 times the estimate. For about 45 random cylinders, it was up to 3 times as large as wanted. With the refractive index of a metal (0.2 + 3.4i), one cylinder was 3 % off, and the estimate was 0.7 %.
+- **Raindrops don't need it.** The same program in FP64 works for water up to a size of 17 or more at radar wavelengths, and the largest drops have a size of about 8. The program is for flat and long particles, such as ice crystals and dust.
+- **It is not the best method for very flat spheroids.** The FP64 method `stable = true` in TransitionMatrices.jl works for an axis ratio of 10 at size 20. This program stops at about size 10.
 
 ### The plan
 
 1. **Done:** [`crtblas.solve`](library.md#linear-systems-in-fp128) is published in version 0.3.0 of the Python package.
-2. **Finish the program and put it on GitHub.** Still missing are a better error estimate for cylinders with a high refractive index and a test on Windows. The better method for spheroids could be computed in FP128 too, to reach larger ones. This is only an idea.
+2. **Finish the program and put it on GitHub.** It has tests and a document. Still missing are a test on Windows and the decision whether it stays an example or becomes its own package. The better method for spheroids could be computed in FP128 too, to reach larger ones. This is only an idea.
 3. **Then show it** to the people in issues 10 and 28, and to the author of rustmatrix. That program could switch to FP128 for particles that don't work in FP64. Mention the other ways as well: NASA's FP128 program for people without a GPU, and `stable = true` for spheroids.
 
 ## How many programs are there?
