@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='%23a8d672'/></svg>">
+<title>Lost in the fog: FP64 vs FP128 on your GPU</title>
+<meta name="description" content="A photo disappears in fog. Double precision cannot bring it back, quad precision can. Runs on your own GPU, in the browser.">
+<meta property="og:title" content="This photo got lost in the fog. Your GPU can bring it back.">
+<meta property="og:description" content="FP64 vs FP128, live on your own GPU in the browser.">
+<meta property="og:image" content="https://rudygt.github.io/crtblas/preview.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root { color-scheme: dark; --bg: #11150f; --panel: #1a2017; --line: #323b2d; --text: #e9ede4; --dim: #a3ad9a; --good: #a8d672; --bad: #f08a6c; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.55 system-ui, sans-serif; }
+main { max-width: 1480px; margin: 0 auto; padding: 40px 20px 64px; }
+h1 { font-size: clamp(30px, 5vw, 50px); line-height: 1.08; letter-spacing: -0.02em; margin: 0 0 12px; text-wrap: balance; }
+h2 { font-size: 21px; margin: 0 0 6px; }
+p { margin: 0 0 12px; max-width: 68ch; }
+a { color: var(--good); }
+.dim, figcaption span { color: var(--dim); }
+.controls { display: flex; flex-wrap: wrap; gap: 14px 36px; align-items: end; margin: 24px 0 20px; max-width: 1040px; }
+.controls label { flex: 1 1 280px; }
+label b { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; }
+output { font-variant-numeric: tabular-nums; color: var(--dim); font-weight: 400; }
+input[type=range] { width: 100%; height: 32px; margin: 0; accent-color: var(--good); }
+button { font: inherit; font-weight: 600; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 16px; cursor: pointer; }
+button:hover { border-color: var(--dim); }
+:focus-visible { outline: 2px solid var(--good); outline-offset: 2px; }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+figure { margin: 0; min-width: 0; }
+canvas { display: block; width: 100%; aspect-ratio: 4 / 3; background: var(--panel); border-radius: 6px; }
+figcaption { padding-top: 8px; font-weight: 600; line-height: 1.35; }
+figcaption span { display: block; }
+figcaption span { font-weight: 400; font-variant-numeric: tabular-nums; }
+.good { color: var(--good) !important; } .bad { color: var(--bad) !important; }
+#speed { margin: 24px 0 36px; font-size: 19px; min-height: 3.1em; }
+#speed strong { color: var(--good); font-variant-numeric: tabular-nums; }
+.text { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 26px 40px; border-top: 1px solid var(--line); padding-top: 28px; }
+code { background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 2px 7px; font-size: 15px; }
+#error { border-left: 3px solid var(--bad); padding: 4px 0 4px 14px; margin: 20px 0; }
+[hidden] { display: none !important; }
+@media (max-width: 1000px) { .grid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 560px) { .grid { gap: 14px 10px; } figcaption { font-size: 14px; } main { padding-top: 24px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>This photo got lost in the fog.<br>Your GPU can bring it back.</h1>
+  <p>The fog blurs the photo until it looks like an empty wall. Undoing it is simple math, but it needs more digits than computers normally use. All of this runs live on your own GPU, in this page.</p>
+  <p id="error" hidden></p>
+
+  <div class="controls">
+    <label><b>Fog <output id="fogText"></output></b><input id="fog" type="range" min="2" max="33" step="1" value="30"></label>
+    <label><b>Precision of the third picture <output id="bitsText"></output></b><input id="bits" type="range" min="24" max="113" step="1" value="53"></label>
+    <button id="pick" type="button">Use your own photo</button>
+    <input id="file" type="file" accept="image/*" hidden>
+  </div>
+
+  <div class="grid">
+    <figure><canvas id="photo" width="512" height="384"></canvas><figcaption>Photo</figcaption></figure>
+    <figure><canvas id="fogged" width="512" height="384"></canvas><figcaption>In the fog</figcaption></figure>
+    <figure><canvas id="low" width="512" height="384"></canvas><figcaption><div id="lowName"></div><span id="lowError"></span></figcaption></figure>
+    <figure><canvas id="high" width="512" height="384"></canvas><figcaption><div>Undone with 34 digits (FP128)</div><span id="highError"></span></figcaption></figure>
+  </div>
+  <p id="speed" aria-live="polite">Starting your GPU…</p>
+
+  <div class="text">
+    <section>
+      <h2>Why does it need so many digits?</h2>
+      <p>Fog hides fine detail by making it tiny: here, up to <span id="factor"></span> times weaker than the bright areas. A normal double-precision number (FP64) keeps about 16 digits, so the detail is rounded away. Quad precision (FP128) keeps 34.</p>
+    </section>
+    <section>
+      <h2>Can it sharpen my blurry photos?</h2>
+      <p>Sadly, no. It works here because the foggy picture is kept with all 34 digits. A photo file stores fewer than 3 digits per color, so its lost detail is really gone. Physics and chemistry simulations do keep their digits, and that is where this helps.</p>
+    </section>
+    <section>
+      <h2>How can a GPU do this?</h2>
+      <p>No GPU has quad-precision hardware. <a href="https://github.com/rudygt/crtblas">crtblas</a> splits every number into 34 small remainders, multiplies those with the fast 8-bit units made for AI, and puts the exact result back together.</p>
+      <p>This page uses the same method, rewritten for browsers. The full library works from Python, Julia and C++: <code>pip install crtblas</code></p>
+    </section>
+  </div>
+  <p class="dim" style="margin-top:28px"><a href="https://pixnio.com/fauna-animals/raccoons/raccoon-procyon-lotor">Raccoon photo</a>: public domain. Your own photo stays on your device.</p>
+</main>
+<script type="module" src="demo.js"></script>
+</body>
+</html>
