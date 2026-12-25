@@ -47,11 +47,46 @@ So a large part of the gain comes from using all cores. The GPU helps more with 
 - **Few users.** The package has 22 stars on GitHub (December 2026).
 - **`accurate` mode refuses these products,** because numbers in the same row differ too much in size. The results above come from `fast` mode, the default of the Julia package. See [Gaps in FP128](library.md#gaps-in-fp128).
 
-### What it would take
+### Why this stays a test
 
-1. **Register the Julia package `CrtBLAS`.** Registered packages can't depend on unregistered ones ([rules](https://github.com/JuliaRegistries/General#can-my-package-in-this-registry-depend-on-unregistered-packages)). There are also [rules for code written with AI tools](https://github.com/JuliaRegistries/General#is-there-any-policy-regarding-the-use-of-llms-in-registered-packages): the README has to mention it, and a person has to review and understand all of the code.
-2. **Add the solver** to the library or to the Julia package.
-3. **Ask the author** whether an optional extension for `crtblas` would be welcome. The package already has one for `Quadmath`.
+The package could offer `crtblas` as an option only if the Julia package `CrtBLAS` were in Julia's registry too ([rules](https://github.com/JuliaRegistries/General#can-my-package-in-this-registry-depend-on-unregistered-packages)). For code written with AI tools, a person has to review and understand all of it before that ([rules](https://github.com/JuliaRegistries/General#is-there-any-policy-regarding-the-use-of-llms-in-registered-packages)). That takes more time than this project has, so `CrtBLAS` stays out of the registry. The plan is to help the same kind of program in Python instead.
+
+## Light scattering in Python
+
+[pytmatrix](https://github.com/jleinonen/pytmatrix) does this kind of calculation in Python and also has functions for weather radar. It has 130 stars on GitHub, and PyPI counts 624 downloads in the last month (December 2026). Its core is a Fortran program from NASA that computes in FP64. The last change is from May 2023.
+
+Its users run into two problems:
+
+- **Large or flat particles don't work.** A user reports that particles with an axis ratio of 3 stop at a size of about 18 ([issue 28](https://github.com/jleinonen/pytmatrix/issues/28)). The author wrote in 2020 that the best solution would be a new core in Python and NumPy, but that there was no time for it, and left the issue open for someone who wants to try ([issue 10](https://github.com/jleinonen/pytmatrix/issues/10#issuecomment-646163667)).
+- **It is hard to install.** NumPy's tools for Fortran are gone since Python 3.12 ([issue 32](https://github.com/jleinonen/pytmatrix/issues/32)).
+
+[rustmatrix](https://github.com/swnesbitt/rustmatrix) solves the second problem. It is a translation of pytmatrix to Rust from 2026 and is still being worked on. But it computes in FP64 as well, and a test shows that it stops at about the same size.
+
+More digits are a known remedy. NASA also offers its [Fortran programs](https://www.giss.nasa.gov/staff/mmishchenko/tmatrix/) in FP128, and says that these are 5 to 8 times slower and reach particles 2 to 3 times as large. pytmatrix and rustmatrix don't include them.
+
+### FP128 doubles the size
+
+How much light a flat particle of ice scatters. It is a spheroid with an axis ratio of 3, as in issue 28. Its size is the radius of a sphere with the same volume. All lengths are in units of wavelength / 2π, and correct results are bold:
+
+| Size | rustmatrix 2.3.0 | FP64 | FP128 |
+| --- | --- | --- | --- |
+| 10 | Works | **1205.7** | **1205.7** |
+| 20 | Stops with an error | **3315.0** | **3315.7** |
+| 30 | Stops with an error | 7426 | **8045.1** |
+| 40 | Stops with an error | 28,557 | **13,336.4** |
+
+The values for FP64 and FP128 come from TransitionMatrices.jl. In FP64, a finer calculation (a higher order) can make the result worse, so 7 or 8 orders were tried for each size from 20 on, and the table shows the best one. rustmatrix works up to size 18, and at sizes 10, 15 and 18 it agrees with TransitionMatrices.jl to 0.4% or better.
+
+How the correct values are known: this ice absorbs nothing, so a particle has to scatter exactly as much light as it takes out of the beam. In FP128, the two values agree to 7 digits or more. This was also used to choose the best order in FP64, where they differ by 3% for size 30 and by 100% for size 40. A calculation with 320 bits confirms the value for size 40, which is about the limit of FP128.
+
+For the largest particle, FP128 takes 18 seconds, and 8 with `crtblas` and a GTX 1080.
+
+### The plan
+
+1. **Publish the [solver](library.md#linear-systems-in-fp128)** with the next version of the Python package. It is finished.
+2. **Time NASA's program in FP128** for the particles in the table. It was not tested here. If it is fast enough, `crtblas` is not needed for them.
+3. **Write a small program in Python** that calculates spheroids and cylinders in FP128, with products and linear systems from `crtblas`. It should take the same inputs as pytmatrix, so that people can use it without learning anything new. The table above and rustmatrix are there to check it.
+4. **Then show it** to the people in issues 10 and 28, and to the author of rustmatrix. That program could switch to FP128 for particles that don't work in FP64.
 
 ## How many programs are there?
 
@@ -70,7 +105,7 @@ Two of them look suitable. Neither was tested:
 | [Loraine.jl](https://github.com/kocvara/Loraine.jl) | Semidefinite optimization | MultiFloats | FP128 products and a solver. The Julia package of `crtblas` already accepts these numbers |
 | [ClusteredLowRankSolver.jl](https://github.com/nanleij/ClusteredLowRankSolver.jl) | Semidefinite optimization | Arblib, with any number of digits | [Products with more digits than FP128](library.md#more-digits-than-fp128). A comment in its code says that less precise matrix products make it faster |
 
-[numpy-quaddtype](library.md#gaps-in-fp128) is the way to reach programs in Python.
+Python has no such list. But NumPy has an FP128 type, [numpy-quaddtype](https://github.com/numpy/numpy-quaddtype), and the Python package of `crtblas` uses it too. NumPy's own linear algebra refuses this type. In February 2026, a maintainer of SciPy wrote there that a quad precision linear solver "would be very helpful" ([comment](https://github.com/numpy/numpy-quaddtype/issues/68#issuecomment-3850384267)). The answer was that NumPy itself needs a big change first. So this is a good place to show the [solver](library.md#linear-systems-in-fp128) once it is published.
 
 ## Checked, but not a match
 

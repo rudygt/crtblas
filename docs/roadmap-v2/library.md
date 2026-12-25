@@ -66,7 +66,7 @@ So the matrix product step could get up to 1.8 times faster. A complex product i
 
 - **alpha and beta:** `crtblas_qgemm` handles values other than alpha = ±1 and beta = 0 on the CPU, with one thread. `crtblas_qgemm_dev` refuses them. Solvers need C − A × B all the time, so this should run on the GPU.
 - **A × Aᵀ:** `crtblas_dsyrk` saves almost half of the work in FP64. FP128 has no such function.
-- **Linear solver** (Cholesky or LU): both existing roadmaps have it. It needs the two points above. A [simpler way](#linear-systems-in-fp128) needs only the products of today.
+- **Linear solver** (Cholesky or LU): both existing roadmaps have it. It needs the two points above. A [simpler way](#linear-systems-in-fp128) needs only the products of today, and is finished for Python.
 - **Numbers of very different size:** `accurate` mode refuses a row or column whose numbers differ by more than 32 bits in size. In FP64, a second check then decides whether the result is good enough. FP128 has no such check, so it refuses the matrices of a [real program](users.md#light-scattering-by-small-particles), for which `fast` mode is exact enough.
 - **[numpy-quaddtype](https://github.com/numpy/numpy-quaddtype)** is the FP128 type that the Python package uses. Its own fast matrix product is switched off on Windows. It could call `crtblas`, or the [CPU backend](cpu.md).
 
@@ -74,15 +74,34 @@ So the matrix product step could get up to 1.8 times faster. A complex product i
 
 A [test with a real program](users.md#light-scattering-by-small-particles) shows that fast products are not enough: linear systems took about 70% of its FP128 time.
 
-[`refine.jl`](prototypes/light-scattering/refine.jl) solves them with nothing but FP128 products. The method is known as iterative refinement:
+They need no new GPU code. FP64 gives a rough solution, an FP128 product shows what is still missing, and this is solved in the same way and added, until nothing changes any more. The method is known as iterative refinement.
 
-1. Multiply the rows and columns of the matrix by powers of two, so that the largest entry of each is about 1.
-2. Factor this matrix in FP64 with LAPACK, and solve.
-3. Compute with an FP128 product what is still missing, solve for that in FP64, and add it to the result. Repeat this until nothing changes any more.
+### In Python
 
-Each round adds as many correct digits as FP64 gets right for this matrix. In the test, this solved all 439 systems, in 4 to 5 rounds on average, and the results are as exact as those of LU in FP128. With all 8 cores of the CPU at work on both sides and a GTX 1080 for the products, it was 2.8 times faster than LU for systems with up to 120 unknowns, and 4.4 times for up to 200.
+`crtblas.solve(a, b)` works like `numpy.linalg.solve`, but in FP128. It is finished on the branch `python-solve`, with tests and documentation, but this branch is not on GitHub yet.
 
-If FP64 gets no digit right, the method fails. `refine.jl` notices this and uses LU in FP128 on the CPU instead. This did not happen in the test.
+- **All digits are right.** An ordinary solver loses more digits the closer a matrix is to a singular one (the higher its condition number). This one doesn't, because it knows exactly what is still missing. Most digits cancel in `b - a @ x`, so FP128 would normally be too short for that. But the library adds up exactly and rounds only once, so it is enough to compute the difference as one product: `[a, b] @ [-x, 1]`.
+- **FP64 may fail completely.** Above a condition number of about 10¹⁶, no digit of the FP64 inverse is right. But multiplying the matrix by it makes the condition number up to 10¹⁶ times smaller, and this can be repeated ([Rump 2009](https://doi.org/10.1007/BF03186534)). `solve` works up to a condition number of about 10³⁰ and reports an error above that.
+
+[`solve_check.py`](prototypes/solve_check.py) compared 1,904 solutions with FLINT at 2500 bits. The largest error is 3.6 × 10⁻³⁴, and errors above 3 × 10⁻³⁴ only occur for condition numbers of 10³¹ and 10³². `solve` also refused all of 400 matrices that are exactly singular.
+
+Time for one system with a condition number of 10²⁰, including transfers. FLINT and mpmath need 192 bits for the same accuracy:
+
+| Unknowns | `crtblas.solve`, GTX 1080 | FLINT, 16 threads | mpmath |
+| --- | --- | --- | --- |
+| 100 | 0.020 s | **0.009 s** | 1.1 s |
+| 200 | **0.032 s** | 0.041 s | 8.1 s |
+| 500 | **0.11 s** | 0.29 s | Not measured |
+| 1000 | **0.37 s** | 1.4 s | Not measured |
+| 2000 | **1.4 s** | 6.8 s | Not measured |
+
+It takes only real matrices, because there are no complex FP128 numbers for NumPy. A complex system can be written as a real one of twice the size.
+
+### In Julia
+
+[`refine.jl`](prototypes/light-scattering/refine.jl) is the first version, written for the light scattering test. It also takes complex matrices, but it loses as many digits as an ordinary solver, and it uses LU in FP128 on the CPU if FP64 gets no digit right. This did not happen in the test.
+
+It solved all 439 systems, in 4 to 5 rounds on average, and the results are as exact as those of LU in FP128. With all 8 cores of the CPU at work on both sides and a GTX 1080 for the products, it was 2.8 times faster than LU for systems with up to 120 unknowns, and 4.4 times for up to 200.
 
 ## More digits than FP128
 

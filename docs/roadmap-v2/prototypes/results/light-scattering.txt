@@ -88,3 +88,56 @@ Radius 40, height 16, 400 points, 16 threads
   IITM, FP64, order 64, 800 x 400             15.44 s. Scattered: 5598.8978. Scattered and removed light differ by 1e-13
   ConformalIITM, FP64, order 64, 60 x 200      8.58 s. Scattered: 9280.6244. Scattered and removed light differ by 7e-01
   ConformalIITM, FP64, order 64, 120 x 400    17.03 s. Scattered: 5599.9777. Scattered and removed light differ by 2e-09
+
+== spheroid.jl: spheroids of ice with axis ratio 3, 16 threads
+size 10, order 26, FP128, crtblas   0.22 s. Scattered: 1205.737291     differs from removed light by 4e-11. S_vv -10.139+25.727i, S_hh -10.678+29.755i
+size 10, order 26, FP128            0.25 s. Scattered: 1205.737291     differs from removed light by 4e-11. S_vv -10.139+25.727i, S_hh -10.678+29.755i
+size 20, order 44, FP128, crtblas   0.92 s. Scattered: 3315.677076     differs from removed light by 4e-09. S_vv 13.915+175.384i, S_hh -3.389+187.367i
+size 20, order 44, FP128            1.68 s. Scattered: 3315.677076     differs from removed light by 4e-09. S_vv 13.915+175.384i, S_hh -3.389+187.367i
+size 30, order 68, FP128, crtblas   3.18 s. Scattered: 8045.068104     differs from removed light by 1e-12. S_vv -57.057+412.793i, S_hh -77.189+404.320i
+size 30, order 68, FP128            8.13 s. Scattered: 8045.068104     differs from removed light by 1e-12. S_vv -57.057+412.793i, S_hh -77.189+404.320i
+size 40, order 84, FP128, crtblas   8.17 s. Scattered: 13336.36309     differs from removed light by 1e-07. S_vv -82.863+697.857i, S_hh -103.772+690.717i
+size 40, order 84, FP128           18.20 s. Scattered: 13336.3641      differs from removed light by 1e-07. S_vv -82.862+697.857i, S_hh -103.772+690.717i
+An earlier run of the same calculation:
+size  40, order  92, 320 bit   91.21 s. Scattered: 13336.36008 differs from removed light by 8e-16
+
+FP64 with different orders, 4 threads for each size at the same time:
+size 10, order 26, FP64             0.00 s. Scattered: 1205.737291     differs from removed light by 4e-11. S_vv -10.139+25.727i, S_hh -10.678+29.755i
+size 20, order 28, FP64             0.11 s. Scattered: 2550.285012     differs from removed light by 1e-01. S_vv 13.410+166.128i, S_hh 3.670+170.724i
+size 20, order 32, FP64             0.06 s. Scattered: 2984.419493     differs from removed light by 9e-03. S_vv 17.219+177.977i, S_hh -2.317+188.720i
+size 20, order 36, FP64             0.11 s. Scattered: 3283.368399     differs from removed light by 7e-04. S_vv 12.692+175.872i, S_hh -4.225+187.647i
+size 20, order 38, FP64             0.06 s. Scattered: 3309.780819     differs from removed light by 6e-05. S_vv 13.727+175.389i, S_hh -3.482+187.354i
+size 20, order 40, FP64             0.36 s. Scattered: 3314.998837     differs from removed light by 4e-06. S_vv 13.895+175.382i, S_hh -3.397+187.361i
+size 20, order 42, FP64             0.35 s. Scattered: 3316.064337     differs from removed light by 1e-04. S_vv 13.959+175.360i, S_hh -3.386+187.365i
+size 20, order 44, FP64             0.42 s. Scattered: 3371.438197     differs from removed light by 2e-02. S_vv 13.679+175.239i, S_hh -3.413+187.495i
+size 30, order 40, FP64             0.02 s. Scattered: 11303.42834     differs from removed light by 9e-01. S_vv -85.077+368.437i, S_hh -114.478+369.289i
+size 30, order 44, FP64             0.13 s. Scattered: 8296.659423     differs from removed light by 2e-01. S_vv -37.208+425.134i, S_hh -79.632+433.075i
+size 30, order 48, FP64             0.17 s. Scattered: 7426.126316     differs from removed light by 3e-02. S_vv -44.830+406.183i, S_hh -72.411+403.697i
+size 30, order 52, FP64             0.04 s. Scattered: 8886.161378     differs from removed light by 1e-01. S_vv -61.681+399.514i, S_hh -87.739+396.183i
+size 30, order 56, FP64             0.19 s. Scattered: 139661.4008     differs from removed light by 2e+01. S_vv -5.102+503.639i, S_hh -111.051+401.444i
+size 30, order 60, FP64             1.00 s. Scattered: 28287414.2      differs from removed light by 4e+03. S_vv -187.497+442.116i, S_hh -32.705+389.581i
+size 30, order 68, FP64             1.01 s. Scattered: 217319872       differs from removed light by 3e+04. S_vv -114.162+332.068i, S_hh -434.868+722.683i
+size 40, order 40, FP64             0.02 s. Scattered: 123446.8753     differs from removed light by 2e+01. S_vv -81.185+1016.467i, S_hh -138.592+893.588i
+size 40, order 44, FP64             0.26 s. Scattered: 59708.77188     differs from removed light by 7e+00. S_vv 125.965+674.381i, S_hh 100.995+695.850i
+size 40, order 48, FP64             0.17 s. Scattered: 41440.53308     differs from removed light by 4e+00. S_vv 10.195+829.328i, S_hh -96.806+739.326i
+size 40, order 52, FP64             1.17 s. Scattered: 46627.81385     differs from removed light by 4e+00. S_vv 289.174+661.446i, S_hh 91.960+765.647i
+size 40, order 56, FP64             1.09 s. Scattered: 31599.88801     differs from removed light by 2e+00. S_vv -37.363+599.776i, S_hh -55.205+631.951i
+size 40, order 60, FP64             0.07 s. Scattered: 28557.3255      differs from removed light by 1e+00. S_vv -87.133+593.140i, S_hh -112.944+657.393i
+size 40, order 68, FP64             0.07 s. Scattered: 25041392.12     differs from removed light by 2e+03. S_vv -68.728+601.979i, S_hh -92.886+717.687i
+size 40, order 84, FP64             0.12 s. Scattered: 7.231489626e+11 differs from removed light by 1e+08. S_vv -556.003+620.630i, S_hh 81.400+511.153i
+
+The sizes that also work in rustmatrix, at the same time as the runs in FP64:
+size 10, order 30, FP128, crtblas   0.35 s. Scattered: 1205.737299     differs from removed light by 2e-15. S_vv -10.139+25.727i, S_hh -10.678+29.755i
+size 15, order 38, FP128, crtblas   1.05 s. Scattered: 2285.56953      differs from removed light by 1e-12. S_vv -37.751+137.944i, S_hh -48.560+131.377i
+size 18, order 42, FP128, crtblas   2.79 s. Scattered: 2843.855701     differs from removed light by 9e-11. S_vv -32.266+111.079i, S_hh -25.407+117.358i
+
+== rustmatrix_test.py: the same particles in rustmatrix 2.3.0, while other tests were running
+size  5: S_vv 8.808+24.771j, S_hh 4.768+27.859j, removed light 350.087. 0.00 s
+size 10: S_vv -10.149+25.724j, S_hh -10.693+29.743j, removed light 373.763. 0.03 s
+size 15: S_vv -37.762+137.866j, S_hh -48.580+131.326j, removed light 1650.3. 0.11 s
+size 18: S_vv -32.149+111.500j, S_hh -25.276+116.916j, removed light 1469.21. 0.20 s
+size 20: PanicException: NGAUSS exceeds NPNG1 = 300. 8.83 s
+size 22: PanicException: NGAUSS exceeds NPNG1 = 300. 5.04 s
+size 25: PanicException: NGAUSS exceeds NPNG1 = 300. 4.53 s
+size 30: PanicException: NGAUSS exceeds NPNG1 = 300. 4.23 s
+size 40: PanicException: NGAUSS exceeds NPNG1 = 300. 3.99 s

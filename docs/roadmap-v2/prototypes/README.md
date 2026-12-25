@@ -26,7 +26,8 @@ On a Mac with an Apple chip, `build.sh` needs only Apple's command line tools. I
 | `fp128_exact_check.py` | Compares FP128 results of the library with exact integers, up to K = 2048 |
 | `soft_quad.hpp` | FP128 numbers for compilers without `__float128`. `soft_quad_check.cpp` compares them with GCC |
 | `bigint_bench.cpp` | [Exact products of big integers](../library.md#more-digits-than-fp128) with up to 5760 bits on a GPU. `bigint_check.py` checks every result and times FLINT, a CPU library |
-| `light-scattering/` | The test with a [real program](../users.md#light-scattering-by-small-particles), see [below](#light-scattering) |
+| `solve_check.py` | Compares [`crtblas.solve`](../library.md#in-python) with FLINT at 2500 bits |
+| `light-scattering/` | Tests with [real programs](../users.md#light-scattering-by-small-particles), see [below](#light-scattering) |
 | `moduli.py` | Counts the channels for each kind of multiplier and format, and the products needed for complex numbers |
 
 From the root of the repository:
@@ -41,7 +42,10 @@ OMP_NUM_THREADS=8 ./bigint_bench 1080 kernels 2048 1024    # N, bits. With more 
 cd ../..
 python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.so 1080
 python3 docs/roadmap-v2/prototypes/bigint_check.py flint 2048 1024 16      # N, bits, threads. Needs python-flint
+python3 docs/roadmap-v2/prototypes/solve_check.py 1080 conditioned         # or named, scaled, singular. Needs python-flint
 ```
+
+`solve_check.py` needs the Python package from the branch `python-solve`.
 
 `cpu_qgemm` works with the OpenBLAS file from the folder `numpy.libs` next to an installed NumPy. On Linux, add this folder to `LD_LIBRARY_PATH`, because the file can need others from there.
 
@@ -67,6 +71,8 @@ cd build/roadmap-v2
 | `particle.jl` | Calculates one particle with 320 bits, in FP64, in FP128 and with `crtblas` |
 | `solver_bench.jl` | Compares `refine.jl` with LU in FP128 on the CPU |
 | `other_methods.jl` | Compares the methods of the package that need more digits with those that don't |
+| `spheroid.jl` | Calculates the [flat particles](../users.md#fp128-doubles-the-size) that don't work in pytmatrix |
+| `rustmatrix_test.py` | The same particles in rustmatrix, a port of pytmatrix to Rust |
 
 From the root of the repository, with Julia 1.10 or later:
 
@@ -81,6 +87,8 @@ cd docs/roadmap-v2/prototypes/light-scattering
 julia -t 16 --project=../../../../build/light particle.jl 1080 20 40 60 400       # GPU, radius, height, order, points
 julia -t 16 --project=../../../../build/light solver_bench.jl 1080 100 640        # GPU, order, points
 julia -t 16 --project=../../../../build/light other_methods.jl 10 60 400 320 50,60,72 60
+julia -t 16 --project=../../../../build/light spheroid.jl 1080 64,128 20:44:200    # GPU, number types, size:order:points
+python3 rustmatrix_test.py                                                         # after pip install rustmatrix
 ```
 
 ## Patches
@@ -140,7 +148,8 @@ python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.dylib M
 | `results/fp128-exact-check.txt` | Exact check of FP128, with and without FP64 |
 | `results/moduli.txt` | Output of `moduli.py` |
 | `results/bigint.txt` | Products of big integers on two GPUs and with FLINT |
-| `results/light-scattering.txt` | Everything that was measured with TransitionMatrices.jl |
+| `results/light-scattering.txt` | Everything that was measured with TransitionMatrices.jl and rustmatrix |
+| `results/solve.txt` | Accuracy and speed of `crtblas.solve` |
 
 ## Test system
 

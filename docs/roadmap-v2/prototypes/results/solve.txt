@@ -1,0 +1,50 @@
+crtblas.solve from the branch python-solve, Python 3.13.18, NumPy 2.5.5, numpy-quaddtype 1.1.0, python-flint 0.9.0 with
+FLINT 3.6.0, mpmath 1.4.1 with gmpy2 2.3.2. Ryzen 7 7800X3D (8 cores), GTX 1080.
+
+== solve_check.py on the GTX 1080
+conditioned: 868 solutions. Largest error 3.6e-34, median 4.8e-35
+  5 unknowns, condition number 1e31, one small: largest error 3.6e-34
+  5 unknowns, condition number 1e32, evenly spread: largest error 3.0e-34
+  5 unknowns, condition number 1e32, one small: refused
+  5 unknowns, condition number 1e32, one large: refused
+  5 unknowns, condition number 1e33, evenly spread: refused
+  5 unknowns, condition number 1e33, one small: refused
+  5 unknowns, condition number 1e33, one large: refused
+  5 unknowns, condition number 1e35, evenly spread: refused
+  5 unknowns, condition number 1e35, one small: refused
+  5 unknowns, condition number 1e35, one large: refused
+  60 unknowns, condition number 1e32, evenly spread: largest error 3.5e-34
+  60 unknowns, condition number 1e32, one small: refused
+  60 unknowns, condition number 1e32, one large: refused
+  60 unknowns, condition number 1e33, evenly spread: refused
+  60 unknowns, condition number 1e33, one small: refused
+  60 unknowns, condition number 1e33, one large: refused
+  60 unknowns, condition number 1e35, evenly spread: refused
+  60 unknowns, condition number 1e35, one small: refused
+  60 unknowns, condition number 1e35, one large: refused
+named: 476 solutions. Largest error 9.8e-35, median 2.3e-36
+  Hilbert 23: refused
+  Hilbert 26: refused
+  Vandermonde 40: refused
+  Vandermonde transposed 40: refused
+  Gaussian kernel 30, 3: refused
+  Gaussian kernel 60, 3: refused
+scaled: 560 solutions. Largest error 9.6e-35, median 3.4e-35
+singular: solve refused 400 of 400 matrices
+
+== benchmarks/bench_solve.py from the same branch: one system with condition number 1e20, best of up to 5 runs
+N =  100, NVIDIA GeForce GTX 1080: 0.020 s, error 4e-35
+N =  100, FLINT, 192 bits, 16 threads: 0.009 s, error 5e-41
+N =  100, mpmath, 192 bits: 1.057 s, error 1e-43
+N =  200, NVIDIA GeForce GTX 1080: 0.032 s, error 4e-35
+N =  200, FLINT, 192 bits, 16 threads: 0.041 s, error 5e-41
+N =  200, mpmath, 192 bits: 8.131 s, error 4e-43
+N =  500, NVIDIA GeForce GTX 1080: 0.110 s, error 5e-35
+N =  500, FLINT, 192 bits, 16 threads: 0.287 s, error 7e-41
+N = 1000, NVIDIA GeForce GTX 1080: 0.369 s, error 5e-35
+N = 1000, FLINT, 192 bits, 16 threads: 1.381 s, error 9e-41
+N = 2000, NVIDIA GeForce GTX 1080: 1.353 s, error 9e-35
+N = 2000, FLINT, 192 bits, 16 threads: 6.795 s, error 1e-40
+N =  200, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.045 s, error 4e-35
+N =  500, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.163 s, error 5e-35
+N = 1000, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.573 s, error 5e-35
