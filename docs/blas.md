@@ -28,6 +28,7 @@ crtblas-run -v python your_program.py
 - `-v` prints every product computed on the GPU and a summary, `-d 4070` chooses the device, and `-a fast` the accuracy mode. The [environment variables](#environment-variables) below work as well.
 - Programs that yours starts use the GPU too.
 - Without a usable GPU, it says so and runs the program on the CPU. This includes WSL2 if it has no Vulkan driver for the GPU.
+- **Tune CPU BLAS threads on mixed CPU/GPU workloads:** On SMT CPUs such as the Ryzen 7800X3D, default 16-thread OpenBLAS can stall CPU steps between GPU calls (e.g., PySCF crystal RPA's `ecorr_w`), leaving the GPU below 10% duty cycle so it downclocks (`P0 → P3`). Setting `OPENBLAS_NUM_THREADS=7 OMP_NUM_THREADS=7` cut a 16-Si `KRPA` run on an RTX 4070 Ti SUPER from `6.89 s` to `3.50 s` (see [Benchmarks](benchmarks.md)).
 
 ## `LD_PRELOAD` shim
 
