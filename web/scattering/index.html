@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><ellipse cx='8' cy='8' rx='7' ry='3' fill='%23a8d672'/></svg>">
+<title>Flat ice crystals: FP64 vs FP128 light scattering</title>
+<meta name="description" content="Flatten an ice crystal and double precision explodes into noise. Quad precision (FP128) on your GPU keeps the scattering physics intact.">
+<meta property="og:title" content="Flatten an ice crystal. Watch double precision explode.">
+<meta property="og:description" content="Live T-matrix light scattering in FP64 vs FP128 on your GPU in the browser.">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #11150f;
+  --panel: #1a2017;
+  --panel-hi: #21291d;
+  --line: #323b2d;
+  --text: #e9ede4;
+  --dim: #a3ad9a;
+  --good: #a8d672;
+  --bad: #f08a6c;
+  --beam: #d9ecff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16.5px/1.55 system-ui, -apple-system, sans-serif; }
+main { max-width: 1320px; margin: 0 auto; padding: 36px 20px 64px; }
+h1 { font-size: clamp(28px, 4.6vw, 48px); line-height: 1.08; letter-spacing: -0.02em; margin: 0 0 12px; text-wrap: balance; }
+h2 { font-size: 20px; margin: 0 0 6px; }
+p { margin: 0 0 12px; max-width: 70ch; }
+a { color: var(--good); }
+.dim { color: var(--dim); }
+.controls { display: flex; flex-wrap: wrap; gap: 14px 32px; align-items: end; margin: 22px 0 16px; }
+.controls label { flex: 1 1 260px; max-width: 400px; }
+label b { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; font-size: 15px; }
+output { font-variant-numeric: tabular-nums; color: var(--dim); font-weight: 400; }
+input[type=range] { width: 100%; height: 32px; margin: 0; accent-color: var(--good); }
+.presets { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 22px; }
+button {
+  font: inherit; font-size: 14px; font-weight: 600; color: var(--text);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  padding: 7px 13px; cursor: pointer;
+}
+button:hover { border-color: var(--dim); background: var(--panel-hi); }
+button.active { border-color: var(--good); color: var(--good); }
+:focus-visible { outline: 2px solid var(--good); outline-offset: 2px; }
+
+.stage { display: grid; grid-template-columns: 1fr 1.25fr; gap: 18px; margin-bottom: 18px; }
+figure {
+  margin: 0; min-width: 0; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; overflow: hidden; display: flex; flex-direction: column;
+}
+canvas { display: block; width: 100%; height: 400px; background: #0d110c; }
+figcaption { padding: 10px 14px; font-size: 14px; color: var(--dim); border-top: 1px solid var(--line); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.legend { display: inline-flex; gap: 14px; align-items: center; }
+.swatch { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+.swatch.good { background: var(--good); }
+.swatch.bad { border-top: 3px dashed var(--bad); height: 0; }
+
+.meters { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-bottom: 20px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; }
+.card.bad-card { border-color: rgba(240, 138, 108, 0.45); }
+.card.good-card { border-color: rgba(168, 214, 114, 0.45); }
+.card-title { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); margin-bottom: 4px; }
+.card-value { font-size: clamp(22px, 3vw, 30px); font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.card-sub { font-size: 14px; color: var(--dim); font-variant-numeric: tabular-nums; margin-top: 4px; }
+.good { color: var(--good); }
+.bad { color: var(--bad); }
+
+#status { margin: 0 0 32px; font-size: 16px; color: var(--dim); font-variant-numeric: tabular-nums; min-height: 1.8em; }
+#status strong { color: var(--good); }
+.text { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 24px 36px; border-top: 1px solid var(--line); padding-top: 26px; }
+code { background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 2px 6px; font-size: 14px; }
+#error { border-left: 3px solid var(--bad); padding: 4px 0 4px 14px; margin: 16px 0; }
+[hidden] { display: none !important; }
+@media (max-width: 900px) {
+  .stage, .meters { grid-template-columns: 1fr; }
+  canvas { height: 320px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>Flatten an ice crystal.<br>Watch double precision explode.</h1>
+  <p>Atmospheric models compute how sunlit ice crystals scatter light using the T-matrix method. Non-absorbing ice (refractive index <code>1.311</code>) must scatter 100% of the light it removes. As the crystal flattens, standard double precision (<code>FP64</code>) breaks physics — quad precision (<code>FP128</code>) keeps it exact, live in this page.</p>
+  <p id="error" hidden></p>
+
+  <div class="controls">
+    <label><b>Axis ratio (flatness) <output id="epsText"></output></b><input id="eps" type="range" min="1.0" max="6.0" step="0.25" value="5.0"></label>
+    <label><b>Size parameter (x = k·r<sub>eq</sub>) <output id="sizeText"></output></b><input id="size" type="range" min="6" max="20" step="1" value="12"></label>
+  </div>
+
+  <div class="presets">
+    <button type="button" data-size="10" data-eps="1.0">Sphere (1:1)</button>
+    <button type="button" data-size="20" data-eps="3.0">pytmatrix issue #28 (x=20, 3:1)</button>
+    <button type="button" data-size="12" data-eps="5.0" class="active">Thin ice plate (x=12, 5:1)</button>
+    <button type="button" data-size="12" data-eps="6.0">Extreme plate (x=12, 6:1)</button>
+    <button type="button" data-size="20" data-eps="4.0">Large plate (x=20, 4:1)</button>
+  </div>
+
+  <div class="stage">
+    <figure>
+      <canvas id="crystal" width="560" height="400"></canvas>
+      <figcaption>
+        <span>Face-on cross-section (beam from left)</span>
+        <span id="geomMeta"></span>
+      </figcaption>
+    </figure>
+    <figure>
+      <canvas id="polar" width="700" height="400"></canvas>
+      <figcaption>
+        <span>Scattered intensity I(&theta;), log<sub>10</sub> scale (0&deg; forward &rarr; 180&deg; back)</span>
+        <span class="legend">
+          <span><i class="swatch good"></i>FP128</span>
+          <span><i class="swatch bad"></i>FP64</span>
+        </span>
+      </figcaption>
+    </figure>
+  </div>
+
+  <div class="meters">
+    <div class="card" id="card64">
+      <div class="card-title">FP64 (standard double precision)</div>
+      <div class="card-value" id="val64">—</div>
+      <div class="card-sub" id="sub64">Computing…</div>
+    </div>
+    <div class="card good-card" id="card128">
+      <div class="card-title">FP128 (34-digit reference via crtblas)</div>
+      <div class="card-value" id="val128">—</div>
+      <div class="card-sub" id="sub128">Computing…</div>
+    </div>
+  </div>
+
+  <p id="status" aria-live="polite">Initializing…</p>
+
+  <div class="text">
+    <section>
+      <h2>Why does FP64 blow up?</h2>
+      <p>The extended boundary condition method integrates spherical Hankel functions over the surface of the crystal. On a flat plate, the poles sit far closer to the center than the rim, making the linear system catastrophically ill-conditioned. Once the condition number crosses <code>10<sup>16</sup></code>, double precision loses every digit.</p>
+    </section>
+    <section>
+      <h2>How do we know FP128 is right?</h2>
+      <p>Pure ice absorbs zero light at visible wavelengths, so energy conservation requires <code>C<sub>sca</sub> = C<sub>ext</sub></code>. When FP64 claims the crystal scatters 200&times; or 1,000,000&times; more light than it removes from the beam, it has completely failed — while FP128 satisfies conservation to 6+ digits (limited only by the series truncation order <code>N</code>).</p>
+    </section>
+    <section>
+      <h2>Real scientific impact</h2>
+      <p>Popular Python tools like <code>pytmatrix</code> wrap NASA's FP64 Fortran code and stop working on flat ice crystals like <code>x=20, 3:1</code>. Using <code>crtblas</code> on a consumer GPU (<code>pip install crtblas</code>) runs FP128 T-matrix batches 3–4.5&times; faster than NASA's CPU FP128 code. Also see the <a href="../">fog deblurring demo</a> and <a href="https://github.com/rudygt/crtblas">GitHub repo</a>.</p>
+    </section>
+  </div>
+</main>
+<script type="module" src="demo.js"></script>
+</body>
+</html>
