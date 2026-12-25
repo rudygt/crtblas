@@ -1,0 +1,23 @@
+=== v0.2.0 Benchmarks on [1] NVIDIA GeForce GTX 1080 (CoopMat=0) ===
+
+--- DSYRK & self-product DGEMM (docs/benchmarks.md 4c shapes) ---
+  DSYRK 2000x6000 (ACCURATE)           wall=  92.09 ms | gpu=  46.96 ms | sym= 260.6 GF | dgemm_eq= 521.2 GF | flags=0x2 spread=29
+  DSYRK 2000x6000 (FAST)               wall=  90.01 ms | gpu=  45.29 ms | sym= 266.6 GF | dgemm_eq= 533.3 GF | flags=0x0 spread=29
+  DSYRK 4000x8000 (ACCURATE)           wall= 460.79 ms | gpu= 322.64 ms | sym= 277.8 GF | dgemm_eq= 555.6 GF | flags=0x2 spread=29
+  DSYRK 4000x8000 (FAST)               wall= 445.33 ms | gpu= 307.10 ms | sym= 287.4 GF | dgemm_eq= 574.8 GF | flags=0x0 spread=29
+  DGEMM A==B 4000x20000 (ACCURATE)     wall=1467.82 ms | gpu=1169.43 ms | eq_gf= 436.0 GF | gpu_eq= 547.3 GF | flags=0x2 spread=25
+  DGEMM A==B 4000x20000 (FAST)         wall=1388.22 ms | gpu=1096.39 ms | eq_gf= 461.0 GF | gpu_eq= 583.7 GF | flags=0x0 spread=25
+
+--- ZGEMM crystal RPA shape (docs/benchmarks.md 4c) ---
+  ZGEMM 1344x1344x6144 (ACCURATE)      wall= 289.01 ms | gpu= 173.64 ms | e2e= 307.2 GF | gpu= 511.3 GF | flags=0x2 spread=27
+  ZGEMM 1344x1344x6144 (FAST)          wall= 279.62 ms | gpu= 163.79 ms | e2e= 317.5 GF | gpu= 542.1 GF | flags=0x0 spread=27
+
+--- Blocked large DGEMM (8192x8192x8192) ---
+  DGEMM 8192x8192x8192 (ACCURATE)      wall=2526.51 ms | gpu=1862.87 ms | e2e= 435.2 GF | gpu= 590.2 GF | flags=0x2 spread=25
+  DGEMM 8192x8192x8192 (FAST)          wall=2420.36 ms | gpu=1759.74 ms | e2e= 454.3 GF | gpu= 624.8 GF | flags=0x0 spread=25
+
+--- GPU-resident DGEMM chain ---
+  10x DGEMM 2048x2048: host=668.41 ms (257.0 GF) | dev=315.01 ms (545.4 GF) | speedup=2.12x | max_diff=0.00e+00
+
+--- Result-checking ACCURATE mode (35e56b7) ---
+  ACCURATE w/ 1e-22 noise (spread=73): rc=0 flags=0x6 wall=13.03 ms gpu=4.15 ms

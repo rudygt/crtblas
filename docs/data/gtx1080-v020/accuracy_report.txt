@@ -1,0 +1,9 @@
+
+=== Independent Exact-Rational Accuracy Report (FP64, device=1080) ===
+  uniform [0.5,4] (spread<=3)    | recon_diff=0 | ulp=     0.5 | rel=1.05e-16 | comp_bw=3.44e-17 | norm_bw=4.30e-16 | cancel_fail=0 | spread= 2 trunc=no  | acc=GPU str=GPU
+  gaussian N(0,1)                | recon_diff=0 | ulp=      24 | rel=2.90e-15 | comp_bw=5.32e-17 | norm_bw=2.36e-16 | cancel_fail=0 | spread=12 trunc=YES | acc=GPU str=FB
+  wide row/col scales (tight row) | recon_diff=0 | ulp=     0.5 | rel=1.05e-16 | comp_bw=3.44e-17 | norm_bw=4.30e-16 | cancel_fail=0 | spread= 2 trunc=no  | acc=GPU str=GPU
+  reviewer cancel (spread=30)    | recon_diff=0 | ulp= 4.5e+15 | rel=1.00e+00 | comp_bw=7.45e-09 | norm_bw=1.39e-17 | cancel_fail=1 | spread=30 trunc=YES | acc=FB str=FB
+  reviewer anti-align (spread=30) | recon_diff=0 | ulp= 3.4e+07 | rel=7.45e-09 | comp_bw=7.45e-09 | norm_bw=1.39e-17 | cancel_fail=0 | spread=30 trunc=YES | acc=FB str=FB
+  near-cancel (spread=3 exact)   | recon_diff=0 | ulp=       0 | rel=0.00e+00 | comp_bw=0.00e+00 | norm_bw=0.00e+00 | cancel_fail=0 | spread= 3 trunc=no  | acc=GPU str=GPU
+  near-cancel cliff (spread=4)   | recon_diff=0 | ulp= 4.5e+15 | rel=1.00e+00 | comp_bw=1.11e-16 | norm_bw=1.39e-17 | cancel_fail=1 | spread= 4 trunc=YES | acc=GPU str=FB

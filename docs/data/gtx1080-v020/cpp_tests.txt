@@ -1,0 +1,29 @@
+=== Edge-Case Suite on [1] NVIDIA GeForce GTX 1080 (CoopMat=0) ===
+  PASS partial/boundary tiles (1x1x1 .. 255x257x131, exact integer match)
+  PASS all 8 (layout x transA x transB) with non-contiguous strides & canaries
+  PASS subnormals (incl. single-step RNE), extremes, alpha/beta/NaN, aliasing, limit guard, large-K, accuracy modes, ACCURATE error check
+ALL EDGE-CASE TESTS PASS!
+=== GPU-Resident Buffer Suite on [1] NVIDIA GeForce GTX 1080 (CoopMat=0) ===
+  PASS buffer lifecycle, offset transfers, bounds & cross-context guards
+  PASS crtblas_dgemm_dev bit-exact parity across all 8 layouts/transposes + strides & canaries
+  PASS crtblas_qgemm_dev all 8 layouts/transposes, A==B aliasing, GPU chain & host interleave
+  PASS aliasing, alpha/beta, NaN & accuracy-mode guards
+  PASS eigensolver falls back to the host path after each of 28 device operations
+ALL GPU-RESIDENT BUFFER TESTS PASS!
+=== Split Suite on [1] NVIDIA GeForce GTX 1080 ===
+  PASS DGEMM in blocks gives the same bits (4 shapes x 2 layouts x {N, T, C} x {N, T, C})
+  PASS ZGEMM in blocks gives the same bits (4 shapes x 2 layouts x {N, T, C} x {N, T, C})
+  PASS QGEMM in blocks gives the same bits (4 shapes x 2 layouts x {N, T, C} x {N, T, C})
+  PASS DGEMM in blocks: overlapping matrices, and C stays as it was after a refusal
+  PASS ZGEMM in blocks: overlapping matrices, and C stays as it was after a refusal
+  PASS QGEMM in blocks: overlapping matrices, and C stays as it was after a refusal
+  PASS ACCURATE checks every block
+  PASS DSYRK, and DGEMM with A = B, give the same bits as DGEMM, whole and in blocks
+ALL SPLIT TESTS PASS!
+=== ZGEMM Suite on [1] NVIDIA GeForce GTX 1080 (CoopMat=0) ===
+  PASS all 18 (layout x {N, T, C} x {N, T, C}) with non-contiguous strides & canaries
+  PASS real/imag scale mismatch (im_rel=1.95e-16), BLAS NaN semantics & accuracy fallback guards
+  PASS STRICT results are correctly rounded in all 18 variants, also under cancellation
+  PASS DGEMM and ZGEMM take turns when GPU memory is tight
+  PASS DGEMM and ZGEMM run in blocks when GPU memory is tight
+ALL ZGEMM TESTS PASS!

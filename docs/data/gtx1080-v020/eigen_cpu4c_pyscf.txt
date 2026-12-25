@@ -1,0 +1,56 @@
+=== fp128_eigen bench (1080) ===
+Device: NVIDIA GeForce GTX 1080
+eigenvalues                       N |  total s   FP64 s  QGEMM s  other s | steps |  err FP64 err FP128 | residual  orthog.
+random in [-1, 1]              1024 |    1.234    1.034    0.135    0.065 |     2 |   4.4e-16   1.9e-34 |  1.3e-35  9.6e-35
+10^-25 to 1, log-spaced        1024 |    1.468    0.987    0.328    0.153 |     5 |   5.7e-16   1.9e-34 |  5.9e-36  1.3e-35
+random in [-1, 1]              2048 |    8.873    7.786    0.825    0.262 |     2 |   1.4e-15   1.9e-34 |  7.0e-36  9.6e-35
+10^-25 to 1, log-spaced        2048 |   10.265    7.481    2.086    0.697 |     5 |   6.6e-16   9.6e-35 |  2.8e-36  7.4e-36
+=== fp128_eigen tunnel (1080) ===
+Device: NVIDIA GeForce GTX 1080
+  step 1: orthogonality 5.5e-15, largest correction 4.7e-07, unresolved groups 8 (largest 2)
+  step 2: orthogonality 2.2e-13, largest correction 2.5e-08, unresolved groups 2 (largest 2)
+  step 3: orthogonality 6.3e-16, largest correction 6.8e-19, unresolved groups 0 (largest 0)
+  step 4: orthogonality 3.0e-31, largest correction 1.8e-18, unresolved groups 0 (largest 0)
+Double well, g = 0.003, dense 1024 x 1024 Hamiltonian
+  E0 (FP128)            0.496958244883006449013316452009
+  E1 (FP128)            0.496958244883006449013331537343
+  E1 - E0, FP128        1.508533464453e-23
+  E1 - E0, theory       1.508533464697e-23  (relative difference 1.6e-10)
+  E1 - E0, FP64 LAPACK  3.577693696855e-13
+  1.401 s: FP64 LAPACK 1.007 s, crtblas_qgemm 0.295 s (16 calls), other CPU work 0.099 s
+=== CPU OpenBLAS 4c shapes ===
+CPU NumPy X1.T@X1 (6000x2000): 52.87 ms
+CPU NumPy X2.T@X2 (8000x4000): 277.18 ms
+CPU NumPy X3@X3.T (4000x20000): 667.74 ms
+CPU NumPy ZGEMM (1344x1344x6144): 160.86 ms
+=== PySCF GPU vs GPU (1080) ===
+cuBLAS 12 available on: [(0, 'NVIDIA GeForce RTX 4070 Ti SUPER'), (1, 'NVIDIA GeForce GTX 1080')]
+Extracting real PySCF DF-MP2 3-center MO integral slices L_i^T @ L_j...
+
+=== Naphthalene/cc-pVQZ (nao=790, L_i^T @ L_j = 756x756x1468, 300 pairs = 0.50 TFLOPs) ===
+  Backend                                     ms/call   GFLOPS  Proj(s)  vs cuBLAS  vs VkFP64   vs CPU  RelFrobErr
+  CPU OpenBLAS (16T AVX-512)                    3.215    522.0     0.96          -          -    1.00x         ref
+  GTX 1080 (cuBLAS 12 FP64)                     6.842    245.2     2.05      1.00x          -    0.47x    5.21e-16
+  GTX 1080 (Vulkan Native FP64)                 8.627    194.5     2.59      0.79x      1.00x    0.37x    1.13e-15
+  GTX 1080 (Ozaki-II DP4A)                      3.149    532.8     0.94      2.17x      2.74x    1.02x    4.58e-16
+
+=== Coronene/def2-TZVP (nao=816, L_i^T @ L_j = 737x737x2016, 1485 pairs = 3.25 TFLOPs) ===
+  Backend                                     ms/call   GFLOPS  Proj(s)  vs cuBLAS  vs VkFP64   vs CPU  RelFrobErr
+  CPU OpenBLAS (16T AVX-512)                    4.299    509.4     6.38          -          -    1.00x         ref
+  GTX 1080 (cuBLAS 12 FP64)                     9.284    235.9    13.79      1.00x          -    0.46x    4.57e-16
+  GTX 1080 (Vulkan Native FP64)                11.623    188.4    17.26      0.80x      1.00x    0.37x    1.36e-15
+  GTX 1080 (Ozaki-II DP4A)                      4.448    492.4     6.61      2.09x      2.61x    0.97x    5.14e-16
+
+=== Anthracene/cc-pVQZ (nao=1070, L_i^T @ L_j = 1023x1023x1994, 561 pairs = 2.34 TFLOPs) ===
+  Backend                                     ms/call   GFLOPS  Proj(s)  vs cuBLAS  vs VkFP64   vs CPU  RelFrobErr
+  CPU OpenBLAS (16T AVX-512)                    7.497    556.7     4.21          -          -    1.00x         ref
+  GTX 1080 (cuBLAS 12 FP64)                    18.001    231.9    10.10      1.00x          -    0.42x    1.33e-15
+  GTX 1080 (Vulkan Native FP64)                18.410    226.7    10.33      0.98x      1.00x    0.41x    1.33e-15
+  GTX 1080 (Ozaki-II DP4A)                      7.250    575.7     4.07      2.48x      2.54x    1.03x    4.84e-16
+
+=== Ovalene/def2-TZVP (nao=1076, L_i^T @ L_j = 971x971x2652, 2556 pairs = 12.78 TFLOPs) ===
+  Backend                                     ms/call   GFLOPS  Proj(s)  vs cuBLAS  vs VkFP64   vs CPU  RelFrobErr
+  CPU OpenBLAS (16T AVX-512)                   14.784    338.3    37.79          -          -    1.00x         ref
+  GTX 1080 (cuBLAS 12 FP64)                    23.883    209.4    61.04      1.00x          -    0.62x    1.63e-15
+  GTX 1080 (Vulkan Native FP64)                23.043    217.0    58.90      1.04x      1.00x    0.64x    1.63e-15
+  GTX 1080 (Ozaki-II DP4A)                      9.965    501.8    25.47      2.40x      2.31x    1.48x    5.39e-16
