@@ -10,6 +10,12 @@ Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are
 - **Reproducible:** the results are bit-identical on every GPU tested.
 - **Use it from Python, Julia or C/C++**, or let it speed up NumPy, SciPy and PySCF without changing them.
 
+## Try it in your browser
+
+[![A photo, the same photo in dense fog, noise after undoing the fog in FP64, and the photo recovered in FP128](web/preview.jpg)](https://rudygt.github.io/crtblas/)
+
+[This demo](https://rudygt.github.io/crtblas/) hides a photo in fog and brings it back, on your own GPU. `FP64` has too few digits for that, and `FP128` has enough. It uses the same method, [rewritten for WebGPU](web/README.md).
+
 ## Quick start (Python)
 
 ```bash

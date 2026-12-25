@@ -28,6 +28,7 @@ Build outputs in `build/`:
 make -j check                      # CPU Vulkan driver
 make -j check CHECK_DEVICE=4070    # real GPU, including the Tensor Core path
 make check-flexiblas FLEXIBLAS_LIBDIR=/usr/lib64   # live hook test; needs FlexiBLAS 3.x
+make check-web                     # browser engine in web/; needs Node.js and npm
 ```
 
 Per-device verification and benchmarks:
