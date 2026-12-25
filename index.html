@@ -79,6 +79,7 @@ code { background: var(--panel); border: 1px solid var(--line); border-radius: 5
       <h2>How can a GPU do this?</h2>
       <p>No GPU has quad-precision hardware. <a href="https://github.com/rudygt/crtblas">crtblas</a> splits every number into 34 small remainders, multiplies those with the fast 8-bit units made for AI, and puts the exact result back together.</p>
       <p>This page uses the same method, rewritten for browsers. The full library works from Python, Julia and C++: <code>pip install crtblas</code></p>
+      <p>Also try the <a href="scattering/">ice crystal demo</a>, where 16 digits make light come out of thin air.</p>
     </section>
   </div>
   <p class="dim" style="margin-top:28px"><a href="https://pixnio.com/fauna-animals/raccoons/raccoon-procyon-lotor">Raccoon photo</a>: public domain. Your own photo stays on your device.</p>

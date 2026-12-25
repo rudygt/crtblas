@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><ellipse cx='8' cy='8' rx='7' ry='3' fill='%23a8d672'/></svg>">
+<title>Flatten an ice crystal: FP64 vs FP128</title>
+<meta name="description" content="How does a flat ice crystal scatter light? With 16 digits (FP64) the answer never settles, with 34 digits (FP128) it does. The same calculation twice, live on your GPU.">
+<meta property="og:title" content="Flatten an ice crystal. With 16 digits, light comes out of thin air.">
+<meta property="og:description" content="FP64 vs FP128, live on your own GPU in the browser.">
+<meta property="og:image" content="https://rudygt.github.io/crtblas/scattering/preview.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #11150f;
+  --panel: #1a2017;
+  --line: #323b2d;
+  --text: #e9ede4;
+  --dim: #a3ad9a;
+  --good: #a8d672;
+  --bad: #f08a6c;
+  --warn: #e9c46a;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.55 system-ui, -apple-system, sans-serif; }
+main { max-width: 1360px; margin: 0 auto; padding: 40px 20px 64px; }
+h1 { font-size: clamp(30px, 5vw, 50px); line-height: 1.08; letter-spacing: -0.02em; margin: 0 0 12px; text-wrap: balance; }
+h2 { font-size: 20px; margin: 0 0 6px; }
+p { margin: 0 0 12px; max-width: 68ch; }
+a { color: var(--good); }
+.dim { color: var(--dim); }
+
+.slider-box { max-width: 520px; margin: 26px 0 22px; }
+.slider-box label b { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; }
+output { font-variant-numeric: tabular-nums; color: var(--dim); font-weight: 400; }
+input[type=range] { width: 100%; height: 34px; margin: 2px 0 0; accent-color: var(--good); cursor: pointer; }
+.slider-ends { display: flex; justify-content: space-between; font-size: 13px; color: var(--dim); margin-top: -2px; }
+:focus-visible { outline: 2px solid var(--good); outline-offset: 2px; }
+
+.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+figure { margin: 0; min-width: 0; }
+canvas { display: block; width: 100%; aspect-ratio: 4 / 3; background: #0d110c; border: 1px solid var(--line); border-radius: 10px; }
+canvas.bad-border { border-color: rgba(240, 138, 108, 0.55); }
+canvas.good-border { border-color: rgba(168, 214, 114, 0.45); }
+figcaption { padding-top: 10px; line-height: 1.35; }
+.cap-label { font-size: 14px; font-weight: 600; color: var(--dim); }
+.cap-big { font-size: clamp(20px, 2.3vw, 26px); font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.cap-sub { font-size: 14px; color: var(--dim); font-variant-numeric: tabular-nums; margin-top: 2px; }
+.good { color: var(--good); }
+.bad { color: var(--bad); }
+.warn { color: var(--warn); }
+
+#speed { margin: 22px 0 34px; font-size: 18px; color: var(--dim); font-variant-numeric: tabular-nums; min-height: 1.8em; }
+#speed strong { color: var(--good); }
+
+.text { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 24px 40px; border-top: 1px solid var(--line); padding-top: 28px; }
+code { background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 2px 6px; font-size: 14.5px; }
+
+details { margin-top: 30px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 14px 18px; }
+summary { cursor: pointer; font-weight: 600; font-size: 15px; color: var(--dim); }
+summary:hover { color: var(--text); }
+.details-body { margin-top: 16px; display: grid; grid-template-columns: 1.2fr 1fr; gap: 20px; align-items: start; }
+#polar { aspect-ratio: 7 / 4; }
+#triesTitle { margin-top: 34px; }
+#tries { aspect-ratio: auto; height: 300px; touch-action: pan-y; }
+#tryText { margin: 8px 0 0; font-size: 15px; font-variant-numeric: tabular-nums; }
+.key { display: inline-block; width: 18px; height: 6px; border-radius: 3px; background: currentColor; margin: 0 6px 3px 2px; }
+.key.bad { height: 3px; }
+.tech-stats { font-size: 14px; color: var(--dim); font-variant-numeric: tabular-nums; line-height: 1.7; }
+.tech-stats strong { color: var(--text); }
+#error { border-left: 3px solid var(--bad); padding: 4px 0 4px 14px; margin: 16px 0; }
+[hidden] { display: none !important; }
+
+@media (max-width: 900px) {
+  .grid, .details-body { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>Flatten an ice crystal.<br>With 16 digits, light comes out of thin air.</h1>
+  <p>Clear ice absorbs no light, so <strong>all the light that a crystal takes out of a sunbeam must come out again</strong>. This page computes how a crystal scatters light, twice, with the same code: once with 16 digits (<code>FP64</code>) and once with 34 digits (<code>FP128</code>), live on your GPU. Both work for round crystals. Flatten it and see what happens.</p>
+  <p id="error" hidden></p>
+
+  <div class="slider-box">
+    <label><b>Flatness <output id="epsText"></output></b><input id="eps" type="range" min="1.0" max="4.0" step="0.25" value="4.0"></label>
+    <div class="slider-ends"><span>Round ice ball (1:1)</span><span>Flat plate (4:1)</span></div>
+  </div>
+
+  <div class="grid">
+    <figure>
+      <canvas id="crystal" width="520" height="390"></canvas>
+      <figcaption>
+        <div class="cap-label">The ice crystal</div>
+        <div class="cap-big" id="shapeLabel">4:1 flat plate</div>
+        <div class="cap-sub">Sunlight arrives from the left</div>
+      </figcaption>
+    </figure>
+
+    <figure>
+      <canvas id="view64" width="520" height="390"></canvas>
+      <figcaption>
+        <div class="cap-label">Double precision (FP64, 16 digits)</div>
+        <div class="cap-big" id="val64">…</div>
+        <div class="cap-sub" id="sub64">Computing…</div>
+      </figcaption>
+    </figure>
+
+    <figure>
+      <canvas id="view128" width="520" height="390" class="good-border"></canvas>
+      <figcaption>
+        <div class="cap-label">Quad precision (FP128, 34 digits)</div>
+        <div class="cap-big good" id="val128">…</div>
+        <div class="cap-sub" id="sub128">Computing…</div>
+      </figcaption>
+    </figure>
+  </div>
+
+  <h2 id="triesTitle">Every try, from few waves to many</h2>
+  <p>The answer is a sum of waves. With more of them, it should settle: the line should climb to 100% and stay there. <span class="key good"></span><b>FP128</b> does. <span class="key bad"></span><b>FP64</b> follows it at first, and then its rounding errors take over.</p>
+  <canvas id="tries" role="img"></canvas>
+  <p id="tryText" class="dim"></p>
+  <p id="speed" aria-live="polite">Starting…</p>
+
+  <div class="text">
+    <section>
+      <h2>Why are 16 digits not enough?</h2>
+      <p>Each wave needs integrals in which huge numbers almost cancel. The flatter the crystal, the more waves it needs, and the larger these numbers get. At some point, the small rest is lost in the rounding errors, and the answer flies apart. With 34 digits, it settles before that happens.</p>
+    </section>
+    <section>
+      <h2>Is this fair to FP64?</h2>
+      <p>We tried. Both sides use the same formulas, chosen because they lose few digits, and FP64 shows the best of all its tries. Up to about 2.5:1, it is all you need. There are also special FP64 methods for exactly this shape that work here, for example in <a href="https://github.com/JuliaRemoteSensing/TransitionMatrices.jl">TransitionMatrices.jl</a>. More digits make the usual method work without them.</p>
+    </section>
+    <section>
+      <h2>Why does this matter?</h2>
+      <p>Satellites, weather radars and climate models need to know how ice crystals scatter light. Popular tools like <code>pytmatrix</code> use NASA's FP64 code and <a href="https://github.com/jleinonen/pytmatrix/issues/28">fail on large flat crystals</a>. In our test with 16 crystals, FP128 with crtblas on a consumer GPU was 3 to 4.5 times faster than NASA's FP128 code on the CPU.</p>
+    </section>
+    <section>
+      <h2>How can a GPU do 34-digit math?</h2>
+      <p>No GPU has quad-precision hardware. <a href="https://github.com/rudygt/crtblas">crtblas</a> splits every number into 34 small remainders, multiplies them with fast 8-bit integer units, and reconstructs the exact sum. It works from Python too: <code>pip install crtblas</code>. Also try the <a href="../">fog demo</a>.</p>
+    </section>
+  </div>
+
+  <details id="techDetails">
+    <summary>Technical details &amp; polar scattering plot (for optics specialists)</summary>
+    <div class="details-body">
+      <canvas id="polar" width="700" height="400"></canvas>
+      <div class="tech-stats">
+        <div id="techText"></div>
+      </div>
+    </div>
+  </details>
+</main>
+<script type="module" src="demo.js"></script>
+</body>
+</html>
