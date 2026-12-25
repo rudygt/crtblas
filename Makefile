@@ -61,7 +61,7 @@ LAPACK_LIBS ?= -llapack
 HAVE_LAPACK = $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }' | \
   $(CXX) -x c++ - -x none -o /dev/null $(LAPACK_LIBS) 2>/dev/null && echo yes)
 
-.PHONY: all clean packages check check-device check-flexiblas $(CHECKS)
+.PHONY: all clean packages check check-device check-flexiblas check-web $(CHECKS)
 
 all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_split build/test_zgemm build/test_qgemm
 
@@ -222,6 +222,19 @@ check-julia: check-device build/libcrtblas_eigh.so
 	fi
 
 # Not part of `check`: needs a FlexiBLAS 3.x installation (LP64 and/or ILP64).
+# Not part of `check`: needs Node.js and the WebGPU library of Chrome, which npm downloads.
+check-web: check-device build/libcrtblas_eigh.so
+	@test -d build/web/node_modules/webgpu || npm install --silent --no-audit --no-fund --prefix build/web webgpu
+	@python="$(QUAD_PYTHON)"; test -n "$$python" || { echo "check-web needs uv, or Python 3.12+ with numpy-quaddtype"; exit 1; }; \
+	  $(CHECK_ENV) CRTBLAS_LIBRARY=$(CURDIR)/build/libcrtblas_eigh.so PYTHONPATH=python NODE_PATH_WEBGPU=build/web \
+	  $$python tests/check_web.py "$(CHECK_DEVICE)"
+
+# The CPU part of the browser demo. The result is in the repository, so only a change of quad.cpp needs Zig.
+ZIG ?= zig
+web/quad.wasm: web/quad.cpp
+	$(ZIG) c++ -target wasm32-freestanding -mcpu=generic+simd128 -O3 -fno-exceptions -Wall -Wextra -Wl,--no-entry -Wl,--strip-all -o $@ $<
+	chmod 644 $@
+
 check-flexiblas: check-device
 	@test -n "$(FLEXIBLAS_LIBDIR)" || { echo "Usage: make check-flexiblas FLEXIBLAS_LIBDIR=/path/to/dir/with/libflexiblas.so"; exit 1; }
 	$(CHECK_ENV) CXX="$(CXX)" python3 tests/check_flexiblas.py "$(FLEXIBLAS_LIBDIR)" "$(CHECK_DEVICE)"
