@@ -159,13 +159,15 @@ The extra digits are only meaningful if the matrix itself is known to more than 
 
 Time of a complete `crtblas.solve` call for one right-hand side, including transfers and the FP64 work of NumPy on the CPU. The matrices are random with a condition number of `1e20`, so FP64 gets no digit right. All results have an error of at most `1e-34`, for which [FLINT](https://flintlib.org) 3.6 and [mpmath](https://mpmath.org) 1.4 (with gmpy2) need 192 bits:
 
-| `N` | GTX 1080 | AMD iGPU (Ryzen 7 7800X3D) | FLINT, 16 threads | mpmath |
-| ---: | ---: | ---: | ---: | ---: |
-| 100 | 0.020 s | | **0.009 s** | 1.1 s |
-| 200 | **0.032 s** | 0.045 s | 0.041 s | 8.1 s |
-| 500 | **0.11 s** | 0.16 s | 0.29 s | |
-| 1000 | **0.37 s** | 0.57 s | 1.4 s | |
-| 2000 | **1.4 s** | | 6.8 s | |
-| 4000 | **7.8 s** | | | |
+| `N` | RTX 4070 Ti SUPER | GTX 1080 | AMD iGPU (Ryzen 7 7800X3D) | FLINT, 16 threads | mpmath |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.009 s | 0.010 s | | **0.008 s** | 1.1 s |
+| 200 | **0.022 s** | 0.023 s | 0.040 s | 0.041 s | 8.1 s |
+| 500 | **0.097 s** | 0.10 s | 0.13 s | 0.28 s | |
+| 1000 | **0.19 s** | 0.22 s | 0.42 s | 1.4 s | |
+| 2000 | **0.49 s** | 0.69 s | | 6.8 s | |
+| 4000 | **2.7 s** | 4.4 s | | | |
 
-Each value is the best of up to five runs, measured with `python3 benchmarks/bench_solve.py 1080 crtblas,flint,mpmath 100,200`. The matrix with `N = 4000` was made in a different way, and its solution is known exactly.
+The CPU (Ryzen 7 7800X3D) does the FP64 inverses and prepares the FP128 data, so a faster GPU helps less than for products. With `N = 4000` on the RTX 4070 Ti SUPER, the products take only 0.2 s, but the FP64 inverses 1.6 s.
+
+Each value is the best of up to five runs on Ubuntu 22.04, measured with `python3 benchmarks/bench_solve.py 1080 crtblas,flint,mpmath 100,200`. The matrix with `N = 4000` was made in a different way, and its solution is known exactly.

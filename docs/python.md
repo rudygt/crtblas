@@ -147,7 +147,7 @@ print(float(abs(crtblas.solve(a, b) - 1).max()))   # at most about 1e-34
   does for a singular matrix.
 - **Your numbers count:** `x` solves the system with exactly the `a` and `b` that you pass. If they are only
   known to FP64 precision and the matrix is ill-conditioned, the solution of your real problem can be far away.
-- **Speed:** on a GTX 1080, 1,000 unknowns take about 0.4 s. For fewer than about 200, a CPU library such as
+- **Speed:** on a GTX 1080, 1,000 unknowns take about 0.2 s. For fewer than about 150, a CPU library such as
   python-flint is faster. See the
   [benchmarks](https://github.com/rudygt/crtblas/blob/main/docs/benchmarks.md#6-fp128-linear-systems-python) and
   [how it works](https://github.com/rudygt/crtblas/blob/main/docs/algorithm.md#linear-systems).

@@ -21,7 +21,8 @@ import os
 import sys
 import threading
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, NamedTuple, Self, overload
 
 import numpy as np
@@ -203,9 +204,34 @@ def _blas_layout(x: NDArray[Any]) -> tuple[NDArray[Any], int, int]:
     return x, _NO_TRANS, x.shape[1]
 
 
-def _power_of_two(x: NDArray[Any], axis: int) -> NDArray[Any]:
-    """Powers of two that scale the largest entries along the axis to between 0.5 and 1."""
-    largest = np.abs(x).max(axis=axis, keepdims=True)
+def _by_rows(function: Callable[..., NDArray[Any]], *arrays: NDArray[Any]) -> NDArray[Any]:
+    """Return function(*arrays), for functions that treat every row on its own.
+
+    NumPy computes in FP128 on one core only, so do blocks of rows in threads.
+    """
+    rows = len(arrays[0])
+    size = max(rows // 64 + 1, 50_000 * rows // arrays[0].size)  # threads do not pay off for smaller blocks
+    if size >= rows:
+        return function(*arrays)
+    first = function(*(x[:1] for x in arrays))
+    result = np.empty((rows, *first.shape[1:]), dtype=first.dtype)
+
+    def work(start: int) -> None:
+        block = slice(start, start + size)
+        result[block] = function(*(x[block] for x in arrays))
+
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(work, range(0, rows, size)))  # list() raises the errors of the threads
+    return result
+
+
+def _convert(x: NDArray[Any], dtype: Any) -> NDArray[Any]:
+    return x if x.dtype == dtype else _by_rows(lambda block: block.astype(dtype), x)
+
+
+def _row_scale(x: NDArray[Any]) -> NDArray[Any]:
+    """Powers of two, one for each row, that bring its largest entry to between 0.5 and 1."""
+    largest = _by_rows(lambda block: np.abs(block).max(axis=1, keepdims=True), x)
     return np.ldexp(np.ones_like(largest), -np.frexp(largest)[1])
 
 
@@ -691,58 +717,69 @@ class Device:
         block = max(n, 1000)
         if count > block:  # because the refinement needs a count x count matrix
             return np.hstack([self.solve(matrix, right[:, i : i + block]) for i in range(0, count, block)])
-        matrix, right = matrix.astype(quad, copy=False), right.astype(quad, copy=False)
-        if not (np.isfinite(matrix).all() and np.isfinite(right).all()):
+        matrix, right = _convert(matrix, quad), _convert(right, quad)
+        if not (_by_rows(np.isfinite, matrix).all() and _by_rows(np.isfinite, right).all()):
             raise CrtblasError("the input contains NaN or infinity")
 
+        buffers: dict[tuple[int, ...], tuple[DeviceArray, DeviceArray]] = {}
+
         def times(left: DeviceArray, x: NDArray[Any]) -> NDArray[Any]:
-            with self.upload(x) as on_gpu, self._matmul_dev(left, on_gpu, accuracy=_ACCURACY["fast"]) as result:
-                return result.to_numpy()
+            if x.shape not in buffers:
+                buffers[x.shape] = self.empty(x.shape, quad), self.empty((n, x.shape[1]), quad)
+            on_gpu, result = buffers[x.shape]
+            on_gpu.upload(x)
+            return self._matmul_dev(left, on_gpu, out=result, accuracy=_ACCURACY["fast"]).to_numpy()
 
         def approximate(rest: NDArray[Any]) -> NDArray[np.float64]:
             """Solve matrix @ x = rest to a few digits."""
             for left in inverses:
                 rest = times(left, rest)
-            return inverse @ rest.astype(np.float64)
+            return inverse @ _convert(rest, np.float64)
 
-        # Scaling by powers of two is exact, and brings all numbers into the range of FP64.
-        rows = _power_of_two(matrix, 1)
-        matrix, right = matrix * rows, right * rows
-        columns, units = _power_of_two(matrix, 0), _power_of_two(right, 0)
-        matrix, right = matrix * columns, right * units
+        # Scaling by powers of two is exact, and brings all numbers into the range of FP64. The largest entries of the
+        # matrix become about 1, and those of right at least n, so that the largest entries of x are at least 1.
+        rows = _row_scale(matrix)
+        matrix, right = _by_rows(np.multiply, matrix, rows), _by_rows(np.multiply, right, rows)
+        columns, units = _row_scale(matrix.T).T, _row_scale(right.T).T * 2 ** (2 * n - 1).bit_length()
+        matrix = _by_rows(lambda block: block * columns, matrix)
+
+        # What is left of a solution, right - matrix @ x, needs more digits than FP128 has, because most of them cancel.
+        # But crtblas adds up exactly and rounds only once, so [matrix, right] @ [-x, 1] is accurate. Two parts keep all
+        # digits of small entries: crtblas keeps at least 117 bits of a row, and next to 6144, FP128 rounds to
+        # multiples of 2^-100. Do this before the inverses: NumPy's BLAS threads keep the cores busy for a while.
+        system = _by_rows(lambda a, b: np.hstack([a, b * units]), matrix, right)
+        high = _by_rows(lambda block: block + 6144 - 6144, system)
+        low = _by_rows(np.subtract, system, high)
 
         # With a condition number above 1e16, no digit of the FP64 inverse is right. But multiplying the matrix by it
         # makes the condition number up to 1e16 times smaller. Repeat that until the inverses together solve systems
         # with known solutions to three digits. See docs/algorithm.md for the reference.
         inverses: list[DeviceArray] = []
-        product = self.upload(matrix)
+        product, gpu_product = matrix, self.upload(matrix)
         vectors = np.random.default_rng(0).uniform(-1, 1, (n, 8))
-        images = times(product, vectors.astype(quad))
+        images = times(gpu_product, vectors.astype(quad))
         for _ in range(4):
-            inverse = _fp64_inverse(product.to_numpy().astype(np.float64))
+            inverse = _fp64_inverse(_convert(product, np.float64))
             if np.abs(approximate(images) - vectors).max() < 1e-3:
                 break
-            inverses.append(self.upload(inverse.astype(quad)))
-            product = self._matmul_dev(inverses[-1], product, accuracy=_ACCURACY["fast"])
+            inverses.append(self.upload(_convert(inverse, quad)))
+            gpu_product = self._matmul_dev(inverses[-1], gpu_product, accuracy=_ACCURACY["fast"])
+            product = gpu_product.to_numpy()
         else:
             raise np.linalg.LinAlgError(_SINGULAR)
-        product.close()
+        gpu_product.close()
 
-        # Iterative refinement adds at least three digits per step, if it knows right - matrix @ x well enough. FP128
-        # is too short for that, because most digits cancel. But crtblas adds up exactly and rounds only once, so
-        # [matrix, right] @ [-x, 1] is accurate. Two parts keep all digits of small entries: crtblas keeps at least
-        # 117 bits of a row, and next to 6144, FP128 rounds to multiples of 2^-100.
-        scale = _power_of_two(approximate(right), 0)  # makes the largest entries of x about 1
-        system = np.hstack([matrix, right * scale])
-        high = (system + 6144) - 6144
-        gpu_high, gpu_low = self.upload(high), self.upload(system - high)
-        x = np.zeros_like(right)
+        # Iterative refinement: every step solves for what is left, which adds at least three digits.
+        gpu_high, gpu_low = self.upload(high), self.upload(low)
+        stacked = np.vstack([np.zeros_like(right), np.eye(count)])  # [-x, 1]
+        size = None
         for _ in range(40):
-            stacked = np.vstack([-x, np.eye(count)])
-            step = approximate(times(gpu_high, stacked) + times(gpu_low, stacked))
-            x = x + step
-            if np.abs(step).max() < 2.0**-111:
-                x = x * columns.T / (units * scale)
+            step = approximate(_by_rows(np.add, times(gpu_high, stacked), times(gpu_low, stacked)))
+            stacked[:n] = _by_rows(np.subtract, stacked[:n], step)
+            change = np.abs(step).max(axis=0)
+            size = change if size is None else size  # the first step finds x itself
+            if (change <= 2.0**-111 * size).all():
+                x = _by_rows(lambda block, column: -block * column / units, stacked[:n], columns.T)
                 return x[:, 0] if vector else x
         raise np.linalg.LinAlgError(_SINGULAR)
 

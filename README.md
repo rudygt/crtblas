@@ -93,7 +93,7 @@ RTX 4070 Ti SUPER, GPU time without transfers:
 - **Where cuBLAS is faster:** on large square random matrices, its `FP64` emulation beats `crtblas` by 15–25%.
 - **Without Tensor Cores (GTX 1080):** up to **617 GFLOPS** in `FP64` (2.5–2.8× native, 2.0–2.5× cuBLAS 12 on PySCF) and **280 GFLOPS** in `FP128` — faster in quad precision than the card's own native `FP64`.
 - **Eigenvalues:** all eigenvalues and eigenvectors of a 2048 × 2048 `FP128` matrix take 0.93 s in total, with errors of about `2e-34`.
-- **Linear systems:** on a GTX 1080, a system with 2,000 unknowns takes 1.4 s in total, 5× faster than the multiprecision library FLINT on 16 CPU threads. The error is about `1e-34`, even if the matrix is far too ill-conditioned for `FP64`.
+- **Linear systems:** on a GTX 1080, a system with 2,000 unknowns takes 0.7 s in total, 10× faster than the multiprecision library FLINT on 16 CPU threads. The error is about `1e-34`, even if the matrix is far too ill-conditioned for `FP64`.
 
 **What the extra digits are for:** the two lowest energy levels of a particle in a double well can be so close that `FP64` cannot tell them apart ([examples/tunnel.py](examples/tunnel.py)):
 
