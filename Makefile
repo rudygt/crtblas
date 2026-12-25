@@ -120,22 +120,23 @@ build/fp128_eigen: examples/fp128_eigen.cpp examples/fp128_eigen.hpp build/libcr
 
 # Not part of `all`: crtblas plus the FP128 eigensolver, used by the Python package. It depends on the
 # Makefile because packages install whatever is in build/.
-build/libcrtblas_eigh.so: src/crtblas.cpp src/eigh_capi.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
-	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -fext-numeric-literals -fopenmp -shared -o $@ src/crtblas.cpp src/eigh_capi.cpp $(VK_LIB) -lpthread
+build/libcrtblas_eigh.so: src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -fext-numeric-literals -fopenmp -shared -o $@ src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp $(VK_LIB) -lpthread
 
 # The same library for Windows, cross-compiled with MinGW-w64. The Vulkan import library is generated
 # from the functions that are used, because there is no Vulkan SDK for MinGW in Linux distributions.
 MINGW ?= x86_64-w64-mingw32-
 VK_HEADERS := $(abspath $(firstword $(wildcard third_party/vulkan-local/usr/include /usr/include)))
-build/crtblas_eigh.dll: src/crtblas.cpp src/eigh_capi.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
+build/crtblas_eigh.dll: src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
 	@mkdir -p build/mingw/include
 	ln -sfn $(VK_HEADERS)/vulkan build/mingw/include/vulkan
 	ln -sfn $(VK_HEADERS)/vk_video build/mingw/include/vk_video
 	$(MINGW)g++-posix $(filter-out -fPIC,$(BASE_CXXFLAGS)) $(CXXFLAGS) -Ibuild/mingw/include -c -o build/mingw/crtblas.o src/crtblas.cpp
 	$(MINGW)g++-posix $(filter-out -fPIC,$(BASE_CXXFLAGS)) $(CXXFLAGS) -fopenmp -c -o build/mingw/eigh_capi.o src/eigh_capi.cpp
+	$(MINGW)g++-posix $(filter-out -fPIC,$(BASE_CXXFLAGS)) $(CXXFLAGS) -c -o build/mingw/quad_ops.o src/quad_ops.cpp
 	{ echo "LIBRARY vulkan-1.dll"; echo EXPORTS; $(MINGW)nm -u build/mingw/crtblas.o | grep -o "vk[A-Z].*"; } > build/mingw/vulkan-1.def
 	$(MINGW)dlltool -d build/mingw/vulkan-1.def -l build/mingw/libvulkan-1.a
-	$(MINGW)g++-posix -shared -static -s -fopenmp -Wl,--export-all-symbols -o $@ build/mingw/crtblas.o build/mingw/eigh_capi.o build/mingw/libvulkan-1.a
+	$(MINGW)g++-posix -shared -static -s -fopenmp -Wl,--export-all-symbols -o $@ build/mingw/crtblas.o build/mingw/eigh_capi.o build/mingw/quad_ops.o build/mingw/libvulkan-1.a
 
 # Source, Linux and Windows Python packages in dist/. Needs Docker.
 packages:

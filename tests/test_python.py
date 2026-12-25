@@ -195,6 +195,25 @@ def integer_hilbert(n):
     return math.lcm(*range(1, 2 * n)) // (i[:, None] + i + 1)
 
 
+def test_quad_op():
+    # The steps of solve in C++ must give the same bits as NumPy, also for special values and views of arrays.
+    special = [0.0, -0.0, 1.0, -3.0, math.inf, -math.inf, 5e-324, 1.7e308]
+    others = np.ldexp(random_quad(1, 592)[0], RNG.integers(-16490, 16380, 592))  # some are below the normal range
+    values = np.concatenate([np.array(special).astype(quad), others])
+    a, b = values.reshape(30, 20), RNG.permutation(values).reshape(30, 20)
+    big = np.tile(a, (40, 20))  # large enough for threads
+    with np.errstate(all="ignore"):
+        for x, y in (a, b), (a[::-2, ::3], b[::-2, ::3]), (a.T, b.T), (a, b[:, :1]), (a, b[:1]), (big, big[::-1]):
+            for op, function in (0, np.add), (1, np.subtract), (2, np.multiply):
+                got, want = crtblas._quad_op(op, x, y), function(x, y)
+                assert (np.isnan(got) == np.isnan(want)).all()
+                assert np.where(np.isnan(got), 0, got).tobytes() == np.where(np.isnan(want), 0, want).tobytes()
+            assert crtblas._quad_op(4, x).tobytes() == x.astype(np.float64).tobytes()
+            assert crtblas._quad_op(3, x.astype(np.float64)).tobytes() == x.astype(np.float64).astype(quad).tobytes()
+            assert crtblas._quad_op(5, x).tobytes() == np.abs(x).max(axis=1, keepdims=True).tobytes()
+    assert np.isnan(crtblas._quad_op(5, np.array([[math.inf, -math.nan, 1]]).astype(quad))).all()
+
+
 def test_solve():
     for n in (90, 300):  # only the larger one is computed in threads
         a, b = random_quad(n, n), random_quad(n, 4)
