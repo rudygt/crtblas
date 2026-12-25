@@ -36,6 +36,25 @@ print(np.linalg.eigvalsh(a.astype(np.float64))[0])   # about -8.7e-18: even the 
 
 See the [Python guide](docs/python.md) for `FP128` arrays, accuracy modes and limits.
 
+## Speed up existing programs
+
+On Linux, `crtblas-run` (part of the Python package) starts a program with its large `FP64` matrix products on the GPU. You don't need to change the program, and it doesn't have to be written in Python:
+
+```bash
+crtblas-run -v python your_program.py     # -v shows what runs on the GPU
+```
+
+It helps programs that spend most of their time multiplying large, dense `FP64` matrices, such as quantum chemistry, genetics, and statistics on tables with thousands of columns. On an RTX 4070 Ti SUPER, compared with a good multithreaded CPU library:
+
+| Program | What gets faster | Speedup |
+| --- | --- | --- |
+| PySCF, large molecules | DF-MP2 energies, with `-a fast` | 1.5–2.5×, or up to 1.4× for the whole run |
+| PySCF, crystals | RPA energies, from about 16 atoms | about 2× (estimate) |
+| [GEMMA](https://github.com/genetics-statistics/GEMMA) 1.0, in development (genetics) | Whole analysis of 8,000 samples and 500,000 variants | about 2× (estimate) |
+| NumPy | `X.T @ X` and `np.cov`, from about 2,000 columns | 2–3× (estimate) |
+
+Small products, sparse matrices and solvers such as `np.linalg.solve` gain little or nothing. See [how this was measured](docs/benchmarks.md#4c-other-programs-estimates) and [all settings](docs/blas.md), which also describes a plugin for FlexiBLAS.
+
 ## Julia
 
 ```julia
@@ -94,27 +113,6 @@ crtblas_destroy(ctx);
 ```
 
 `crtblas_dgemm` does the same for `double`. The whole API is in [include/crtblas.h](include/crtblas.h), and [examples/fp128_eigen.hpp](examples/fp128_eigen.hpp) is the eigensolver.
-
-## Existing NumPy, SciPy and PySCF programs
-
-On Linux, `crtblas-run` starts a program with its large `FP64` products on the GPU. The rest stays on the CPU:
-
-```bash
-crtblas-run -v python your_program.py     # -v shows what runs on the GPU
-```
-
-What to expect from an RTX 4070 Ti SUPER, compared with a good multithreaded CPU library:
-
-| Program | What gets faster | Speedup |
-| --- | --- | --- |
-| PySCF, large molecules | DF-MP2 energies, with `CRTBLAS_ACCURACY=fast` | 1.5–2.5×, or up to 1.4× for the whole run |
-| PySCF, crystals | RPA energies, from about 16 atoms | about 2× (estimate) |
-| [GEMMA](https://github.com/genetics-statistics/GEMMA) 1.0, in development (genetics) | Whole analysis of 8,000 samples and 500,000 variants | about 2× (estimate) |
-| NumPy | `X.T @ X` and `np.cov`, from about 2,000 columns | 2–3× (estimate) |
-
-Small products, sparse matrices and solvers such as `np.linalg.solve` gain little or nothing. [How this was measured](docs/benchmarks.md#4c-other-programs-estimates).
-
-There is also a plugin for FlexiBLAS. See [Accelerating existing programs](docs/blas.md) for both and all settings.
 
 ## Accuracy
 

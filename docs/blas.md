@@ -2,6 +2,19 @@
 
 `crtblas` can take over the FP64 matrix products of programs such as NumPy, SciPy and PySCF without changing them: `DGEMM`, `ZGEMM` (complex), and `DSYRK`, which multiplies a matrix by its own transpose. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS.
 
+## What to expect
+
+This helps programs that spend most of their time multiplying large, dense `FP64` matrices. On an RTX 4070 Ti SUPER, compared with a good multithreaded CPU library:
+
+| Program | What gets faster | Speedup |
+| --- | --- | --- |
+| PySCF, large molecules | DF-MP2 energies, with `-a fast` | 1.5–2.5×, or up to 1.4× for the whole run |
+| PySCF, crystals | RPA energies, from about 16 atoms | about 2× (estimate) |
+| [GEMMA](https://github.com/genetics-statistics/GEMMA) 1.0, in development (genetics) | Whole analysis of 8,000 samples and 500,000 variants | about 2× (estimate) |
+| NumPy | `X.T @ X` and `np.cov`, from about 2,000 columns | 2–3× (estimate) |
+
+Little or nothing is gained by small products, sparse matrices and solvers such as `np.linalg.solve`. See [how this was measured](benchmarks.md#4c-other-programs-estimates).
+
 ## `crtblas-run`
 
 This works on Linux with programs that load their BLAS as a shared library:
