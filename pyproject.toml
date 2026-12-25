@@ -12,6 +12,9 @@ requires-python = ">=3.12"
 dependencies = ["numpy", "numpy-quaddtype>=1.1"]
 dynamic = ["version"]
 
+[project.optional-dependencies]
+multiprecision = ["mpmath"] # for solve_spd
+
 [project.scripts]
 crtblas-run = "crtblas_run:main"
 

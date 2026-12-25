@@ -22,6 +22,14 @@ Consumer GPUs are slow at FP64 and have no FP128 hardware, but they are very fas
 
 Before that, powers of two bring all rows and columns to a similar size.
 
+## Linear systems with up to 1024 bits
+
+`crtblas.solve_spd` is a Cholesky factorization of whole numbers. Powers of two bring the diagonal of the matrix to at most 1, so no entry of the matrix or its factor is larger than 1. Each can then be a whole number with a fixed number of bits after the binary point.
+
+- **On the GPU:** the products of finished blocks, modulo primes below 8192. There are as many primes as the exact result needs, so more bits only mean more primes. The shader uses ordinary 32-bit integers, not the INT8 kernels.
+- **On the CPU:** everything else. It puts the exact sums together from their remainders, computes the next 64 columns, and splits these into remainders again. The remainders of finished columns stay on the GPU, so every number is converted only once in each direction.
+- **Rounding** happens only once for each entry of the factor.
+
 ## References
 
 - K. Ozaki, Y. Uchino, and T. Imamura, *"Ozaki Scheme II: A GEMM-oriented emulation of floating-point matrix multiplication using an integer modular technique"*, [arXiv:2504.08009](https://arxiv.org/abs/2504.08009).
@@ -29,4 +37,5 @@ Before that, powers of two bring all rows and columns to a similar size.
 - T. Ogita and K. Aishima, *"Iterative refinement for symmetric eigenvalue decomposition"*, Japan J. Indust. Appl. Math. 35 (2018), [doi:10.1007/s13160-018-0310-3](https://doi.org/10.1007/s13160-018-0310-3), and *"II: clustered eigenvalues"*, 36 (2019), [doi:10.1007/s13160-019-00348-4](https://doi.org/10.1007/s13160-019-00348-4).
 - J. Demmel et al., *"Error bounds from extra-precise iterative refinement"*, ACM Trans. Math. Softw. 32 (2006), [doi:10.1145/1141885.1141894](https://doi.org/10.1145/1141885.1141894).
 - S. M. Rump, *"Inversion of extremely ill-conditioned matrices in floating-point"*, Japan J. Indust. Appl. Math. 26 (2009), [doi:10.1007/BF03186534](https://doi.org/10.1007/BF03186534).
+- V. I. Korobov, *"Coulomb three-body bound-state problem: Variational calculations of nonrelativistic energies"*, Phys. Rev. A 61 (2000), [arXiv:physics/9912052](https://arxiv.org/abs/physics/9912052) (helium example).
 - J. Zinn-Justin and U. D. Jentschura, *"Multi-instantons and exact results II"*, [arXiv:quant-ph/0501137](https://arxiv.org/abs/quant-ph/0501137) (tunnel splitting, eq. 8.13a).
