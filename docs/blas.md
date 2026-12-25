@@ -1,8 +1,24 @@
 # Accelerating existing programs
 
-`crtblas` can take over the FP64 matrix products of programs such as NumPy, SciPy and PySCF without changing them: `DGEMM`, `ZGEMM` (complex), and `DSYRK`, which multiplies a matrix by its own transpose. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS. There are two ways to do this, and both need the libraries from [building the project](development.md).
+`crtblas` can take over the FP64 matrix products of programs such as NumPy, SciPy and PySCF without changing them: `DGEMM`, `ZGEMM` (complex), and `DSYRK`, which multiplies a matrix by its own transpose. Large products run on the GPU; small ones, and any that the accuracy mode refuses, run on the program's own CPU BLAS.
+
+## `crtblas-run`
+
+This works on Linux with programs that load their BLAS as a shared library:
+
+```bash
+pip install crtblas            # or, for programs outside this environment: uv tool install crtblas
+crtblas-run -v python your_program.py
+```
+
+- The program does not need to be written in Python, or to use the same Python environment.
+- `-v` prints every product computed on the GPU and a summary, `-d 4070` chooses the device, and `-a fast` the accuracy mode. The [environment variables](#environment-variables) below work as well.
+- Programs that yours starts use the GPU too.
+- Without a usable GPU, it says so and runs the program on the CPU. This includes WSL2 if it has no Vulkan driver for the GPU.
 
 ## `LD_PRELOAD` shim
+
+`crtblas-run` preloads this library. After [building the project](development.md), you can also do that yourself:
 
 ```bash
 LD_PRELOAD=$PWD/build/libcrtblas_shim.so \
@@ -17,7 +33,7 @@ The shim intercepts `dgemm_`, `dsyrk_`, `zgemm_`, and their `cblas_` versions (3
 
 ## FlexiBLAS hook plugin
 
-Install `build/libflexiblas_hook_crtblas.so` and `build/libcrtblas.so` into your FlexiBLAS hook directory (e.g. `/usr/lib64/flexiblas/` or `$(flexiblas-config --libdir)/flexiblas/`), then enable with an environment variable or `~/.flexiblasrc`:
+[Build the project](development.md) and install `build/libflexiblas_hook_crtblas.so` and `build/libcrtblas.so` into your FlexiBLAS hook directory (e.g. `/usr/lib64/flexiblas/` or `$(flexiblas-config --libdir)/flexiblas/`), then enable with an environment variable or `~/.flexiblasrc`:
 
 ```bash
 FLEXIBLAS_HOOK=CRTBLAS CRTBLAS_DEVICE=4070 CRTBLAS_VERBOSE=1 ./your_flexiblas_app

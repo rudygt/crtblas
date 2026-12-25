@@ -12,12 +12,16 @@ requires-python = ">=3.12"
 dependencies = ["numpy", "numpy-quaddtype>=1.1"]
 dynamic = ["version"]
 
+[project.scripts]
+crtblas-run = "crtblas_run:main"
+
 [project.urls]
 Repository = "https://github.com/rudygt/crtblas"
 
 [tool.setuptools]
 package-dir = { "" = "python" }
 packages = ["crtblas"]
+py-modules = ["crtblas_run"]
 package-data = { crtblas = ["py.typed"] }
 
 [tool.setuptools.dynamic]
@@ -32,7 +36,9 @@ cache-keys = [
     { file = "include/*.h" },
     { file = "src/*.cpp" },
     { file = "src/*.hpp" },
+    { file = "src/*.map" },
     { file = "shaders/*.comp" },
+    { file = "python/*.py" },
     { file = "python/crtblas/*.py" },
     { file = "tools/*.py" },
     { file = "examples/*.hpp" },

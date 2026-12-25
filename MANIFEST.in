@@ -1,7 +1,7 @@
 include Makefile
 include packaging/BUNDLED_LICENSES.txt
 recursive-include include *.h
-recursive-include src *.cpp
+recursive-include src *.cpp *.hpp *.map
 recursive-include shaders *.comp
 recursive-include tools *.py
 recursive-include examples *.hpp *.py

@@ -10,6 +10,7 @@ import contextlib
 import faulthandler
 import gc
 import multiprocessing
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -379,6 +380,29 @@ def test_examples():
     # Both scripts end with their own assertions.
     subprocess.run([sys.executable, REPO / "examples/quickstart.py"], check=True, timeout=60, capture_output=True)
     subprocess.run([sys.executable, REPO / "examples/tunnel.py", "384"], check=True, timeout=60, capture_output=True)
+
+
+def test_crtblas_run():
+    if sys.platform != "linux":
+        return
+
+    def run(*args, **env):
+        env = os.environ | {"CRTBLAS_MIN_OPS": "1000", "CRTBLAS_MIN_AI": "0"} | env
+        return subprocess.run([sys.executable, "-m", "crtblas_run", *args], env=env, capture_output=True, text=True, timeout=60)
+
+    # A process started by the program uses the GPU as well.
+    product = "import numpy as np; a = np.eye(50) / 3; b = a.copy(); print((a @ b)[0, 0] == 1 / 3 * (1 / 3), (a.T @ a)[0, 1])"
+    script = f"import subprocess, sys; sys.exit(subprocess.call([sys.executable, '-c', {product!r}]) + 5)"
+    res = run("-v", "-a", "strict", sys.executable, "-c", script)
+    assert (res.returncode, res.stdout) == (5, "True 0.0\n"), res
+    assert "accuracy=strict" in res.stderr and "dgemm(50x50x50)" in res.stderr and "dsyrk(50x50x50)" in res.stderr, res
+    # The options after the command belong to it, and other preloaded libraries stay.
+    res = run("sh", "-c", "echo $LD_PRELOAD $0", "-v", LD_PRELOAD="libc.so.6")
+    assert res.stdout.endswith("libcrtblas_shim.so:libc.so.6 -v\n"), res
+    res = run("-d", "no such device", "sh", "-c", "echo $LD_PRELOAD")
+    assert res.stdout == "\n" and "Running on the CPU" in res.stderr and "'no such device'" in res.stderr, res
+    assert run("no-such-command").returncode == 127
+    assert run().returncode == 2
 
 
 def test_docs_show_the_real_quickstart():

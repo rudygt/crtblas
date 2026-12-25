@@ -25,6 +25,19 @@ uv add "crtblas @ git+https://github.com/rudygt/crtblas"
 uv add --editable /path/to/crtblas
 ```
 
+## Speed up existing programs
+
+On Linux, `crtblas-run` runs a program with its large FP64 matrix products on the GPU, without changes to
+the program. It works with NumPy, SciPy, PySCF and other programs that load their BLAS as a shared library:
+
+```sh
+crtblas-run -v python your_program.py
+```
+
+`-v` shows what runs on the GPU. See
+[Accelerating existing programs](https://github.com/rudygt/crtblas/blob/main/docs/blas.md) for what to
+expect and all settings.
+
 ## Quick start
 
 Run [examples/quickstart.py](https://github.com/rudygt/crtblas/blob/main/examples/quickstart.py). In a checkout on Linux,
