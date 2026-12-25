@@ -4,7 +4,7 @@
 
 Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are very fast at multiplying small integers. `crtblas` turns one into the other: it splits each matrix into many small-integer matrices, multiplies those exactly, and combines the results with a single rounding at the end ([how it works](docs/algorithm.md)).
 
-- **`FP128` with about 34 digits:** matrix products, and all eigenvalues and eigenvectors of symmetric matrices.
+- **`FP128` with about 34 digits:** matrix products, all eigenvalues and eigenvectors of symmetric matrices, and linear systems (only in Python).
 - **`FP64` faster than the GPU's own `FP64`:** up to 13× on an RTX 4070 Ti SUPER.
 - **Any vendor:** plain Vulkan 1.3, tested on NVIDIA and AMD. It uses NVIDIA's Tensor Cores when they are available.
 - **Reproducible:** the results are bit-identical on every GPU tested.
@@ -33,8 +33,9 @@ i = np.arange(16).astype(crtblas.quad)
 a = 1 / (i[:, None] + i + 1)
 
 with crtblas.Device() as gpu:
-    c = gpu.matmul(a, a)     # matrix product
-    w, v = gpu.eigh(a)       # all eigenvalues and eigenvectors
+    c = gpu.matmul(a, a)            # matrix product
+    w, v = gpu.eigh(a)              # all eigenvalues and eigenvectors
+    x = gpu.solve(a, np.ones(16))   # linear system a @ x = 1
 
 print(float(w[0]))                                   # 9.1974198206514...e-23, correct
 print(np.linalg.eigvalsh(a.astype(np.float64))[0])   # about -8.7e-18: even the sign is wrong
@@ -92,6 +93,7 @@ RTX 4070 Ti SUPER, GPU time without transfers:
 - **Where cuBLAS is faster:** on large square random matrices, its `FP64` emulation beats `crtblas` by 15–25%.
 - **Without Tensor Cores (GTX 1080):** up to **617 GFLOPS** in `FP64` (2.5–2.8× native, 2.0–2.5× cuBLAS 12 on PySCF) and **280 GFLOPS** in `FP128` — faster in quad precision than the card's own native `FP64`.
 - **Eigenvalues:** all eigenvalues and eigenvectors of a 2048 × 2048 `FP128` matrix take 0.93 s in total, with errors of about `2e-34`.
+- **Linear systems:** on a GTX 1080, a system with 2,000 unknowns takes 1.4 s in total, 5× faster than the multiprecision library FLINT on 16 CPU threads. The error is about `1e-34`, even if the matrix is far too ill-conditioned for `FP64`.
 
 **What the extra digits are for:** the two lowest energy levels of a particle in a double well can be so close that `FP64` cannot tell them apart ([examples/tunnel.py](examples/tunnel.py)):
 
