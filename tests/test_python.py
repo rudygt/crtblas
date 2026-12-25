@@ -17,6 +17,7 @@ import sys
 import warnings
 from fractions import Fraction
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -484,9 +485,100 @@ def test_close():
 
 
 def test_examples():
-    # Both scripts end with their own assertions.
+    # The scripts end with their own assertions.
     subprocess.run([sys.executable, REPO / "examples/quickstart.py"], check=True, timeout=60, capture_output=True)
     subprocess.run([sys.executable, REPO / "examples/tunnel.py", "384"], check=True, timeout=60, capture_output=True)
+    subprocess.run([sys.executable, REPO / "examples/scattering.py"], check=True, timeout=60, capture_output=True)
+
+
+def test_scattering():
+    sys.path.insert(0, str(REPO / "examples"))
+    import scattering
+    from scattering import Integrals, Scatterer, TMatrix, divide, spheroid
+
+    # Size, m, extinction and scattering of spheres, from Mie theory with 60 digits.
+    spheres = [
+        (1e-3, 1.311, 3.129334888057248e-19, 3.129334888057248e-19),
+        (3, 1.311, 44.182378605691945, 44.182378605691945),
+        (10, 1.5 + 0.1j, 772.7659853566113, 388.03199742831083),
+    ]
+    # Shape, axis ratio, size, m, accuracy, amplitude matrix, its tolerance, extinction and scattering. They come from
+    # the FP128 program amplq.lp.f of NASA GISS.
+    ice = [[-0.3889430 + 0.0419028j, -1.2040362 + 2.5512447j], [-0.7143417 - 0.2599314j, -1.4532713 + 2.1801905j]]
+    dust = [[1.7958229 - 0.4948010j, 1.3401494 + 0.3505259j], [-0.6493574 + 0.2117759j, 3.1443356 - 0.0107603j]]
+    water = [[0.5572039 - 0.9275731j, -0.2470824 - 0.5107767j], [-0.4505655 + 0.8473337j, -0.4168593 - 0.3090724j]]
+    particles = [
+        (Scatterer.SHAPE_SPHEROID, 3, 20, 1.311, 1e-6, ice, 1e-5, 3315.6800973, 3315.6800973),
+        (Scatterer.SHAPE_CYLINDER, 0.5, 5, 1.5 + 0.02j, 1e-3, dust, 1e-2, 322.68677, 288.40710),
+        (Scatterer.SHAPE_SPHEROID, 3, 3, 7.99 + 2.21j, 1e-5, water, 1e-5, 86.747856, 62.893921),
+    ]
+    unit = 2 * math.pi  # with this wavelength, sizes are in units of wavelength / 2 pi
+    with Device() as gpu:
+        for size, m, *expected in spheres:
+            t = Scatterer(gpu, radius=size, wavelength=unit, m=m)
+            assert np.allclose(t.random_cross_sections(), expected, rtol=1e-6, atol=0), (size, m)
+        for shape, ratio, size, m, accuracy, s, tolerance, *expected in particles:
+            t = Scatterer(gpu, shape=shape, axis_ratio=ratio, radius=size, wavelength=unit, m=m, ddelt=accuracy)
+            t.set_geometry((50, 70, 10, 80, 30, 40))
+            assert error(t.get_S(), np.array(s)) < tolerance and t.tmatrix.error < 2 * accuracy, (shape, size)
+            assert np.allclose(t.random_cross_sections(), expected, rtol=accuracy, atol=0), (shape, size)
+        s, z = t.get_SZ()
+        assert np.isclose(z[0, 0], (np.abs(s) ** 2).sum() / 2)
+
+        # A tiny needle, against the closed formula for particles much smaller than the wavelength
+        needle = Scatterer(gpu, axis_ratio=0.05, radius=1e-4, wavelength=unit, m=1.78 + 0.003j)
+        e, eps = math.sqrt(1 - 0.05**2), (1.78 + 0.003j) ** 2 - 1
+        along = 0.05**2 / e**2 * (math.atanh(e) / e - 1)
+        s = [1e-12 / 3 * eps / (1 + x * eps) for x in (along, (1 - along) / 2)]
+        assert np.allclose(np.abs(np.diag(needle.get_S())), np.abs(s), rtol=1e-5, atol=0)
+
+        # The waves inside of a metal sphere leave the range of FP64. The values are those of Mie theory.
+        t = Scatterer(gpu, radius=8, wavelength=unit, m=25 + 90j)
+        assert np.allclose(t.random_cross_sections(), (421.604, 418.087), rtol=1e-5)
+        try:
+            t.eps = 2  # an old name of axis_ratio in pytmatrix
+            raise AssertionError("no error for an unknown setting")
+        except AttributeError:
+            pass
+
+        # The error of particles with edges falls slowly. With orders 51, 61 and 71, the program of NASA gives 1.06335,
+        # 1.06387 and 1.06424 for the extinction of this cylinder, so the exact value is about 1.066.
+        t = Scatterer(gpu, shape=-2, axis_ratio=0.5, radius=0.5, wavelength=unit, m=3.1 + 1.7j, ddelt=3e-3)
+        assert abs(t.random_cross_sections()[0] / 1.066 - 1) < 5e-3
+
+        # The products must be as good as those of NumPy in FP128, although entries of the factors differ by 2^133.
+        surface = spheroid(80, *np.array([10, 1]).astype(quad))
+        t, reference = (TMatrix.solve(Integrals(x, surface, 1.5 + 0.1j, 40).groups(1), 1, 32)[0] for x in (gpu, np))
+        assert error(t, reference) < 3e-8
+
+        # A system that is too ill-conditioned for FP64. The exact solution x consists of small integers.
+        i = np.arange(12)
+        h = (math.lcm(*range(1, 24)) // (i[:, None] + i + 1)).astype(quad)
+        x, y = (i[:, None] - i).astype(quad), (i[:, None] * i % 7).astype(quad)
+        p, q = np.stack([x @ h - y @ h[::-1], x @ h[::-1] + y @ h]), np.stack([h, h[::-1]])
+        assert error(divide(p, q, gpu), x.astype(np.float64) + 1j * y.astype(np.float64)) < 1e-14
+        assert error(divide(p, q), x.astype(np.float64) + 1j * y.astype(np.float64)) > 1e-3
+
+        # If FP64 cannot solve the systems, the program must use the FP128 solver.
+        def only_fp128(p, q, gpu=None):
+            if gpu is None:
+                raise np.linalg.LinAlgError
+            return divide(p, q, gpu)
+
+        t, expected = (Scatterer(gpu, wavelength=unit, m=8 + 2j, axis_ratio=2) for _ in range(2))
+        with mock.patch.object(scattering, "divide", only_fp128):
+            assert t.tmatrix.error < 1e-3
+        assert np.allclose(t.random_cross_sections(), expected.random_cross_sections(), rtol=1e-3, atol=0)
+
+        # The average over all orientations, from the T-matrix and from S for many orientations.
+        t = Scatterer(gpu, radius=2, wavelength=unit, m=1.5 + 0.02j, axis_ratio=2, thet0=0, thet=0, phi=0, n_beta=12)
+        t.or_pdf = lambda beta: math.sin(math.radians(beta))
+        t.orient = lambda t: np.average([t.get_SZ_single(beta=b)[0] for b in t.beta_p], axis=0, weights=t.beta_w)
+        assert np.isclose(unit * np.trace(t.get_SZ()).imag, t.random_cross_sections()[0], rtol=1e-6)
+
+        raises(ArithmeticError, "FP128 is not enough", Scatterer(gpu, axis_ratio=8, m=1.5, ddelt=1e-14).get_S)
+        raises(ValueError, "imaginary part", Scatterer(gpu, m=1.5 - 0.1j).get_S)
+        raises(TypeError, "axis", lambda: Scatterer(gpu, axis=2))
 
 
 def test_crtblas_run():

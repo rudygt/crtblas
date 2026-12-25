@@ -75,6 +75,10 @@ assert error < 1e-9 and residual < 1e-32
 [examples/tunnel.py](https://github.com/rudygt/crtblas/blob/main/examples/tunnel.py) is a larger example: a quantum tunnelling gap of 1.5e-23
 that FP64 cannot see, checked against theory.
 
+[examples/scattering.py](https://github.com/rudygt/crtblas/blob/main/examples/scattering.py) is a complete program with the
+interface of pytmatrix. It calculates how small particles such as ice crystals scatter light. See
+[Light scattering by small particles](https://github.com/rudygt/crtblas/blob/main/docs/scattering.md).
+
 ## FP128 arrays
 
 FP128 arrays use the dtype `crtblas.quad`, which is `QuadPrecDType()` from NumPy's
