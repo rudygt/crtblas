@@ -60,7 +60,7 @@ The GTX 10, GTX 16 and RTX 20 series alone are 11.9% of all graphics cards in th
 
 [GEMMul8](https://github.com/RIKEN-RCCS/GEMMul8) is an open library with a similar method for NVIDIA and AMD, with CUDA and ROCm. It does FP64 but not FP128.
 
-For FP128, a search in December 2026 found no other library that multiplies matrices on a GPU.
+For true FP128, a search in December 2026 found no other library that multiplies matrices on a GPU. The closest one is [MPLAPACK](https://arxiv.org/abs/2109.13406). With CUDA, it multiplies double-double numbers: pairs of FP64 numbers with about 32 digits, while FP128 has 34 and a much larger range. Its manual reports 400 to 600 GFLOPS on the NVIDIA A100 and V100. These data center GPUs have fast FP64. Gaming GPUs don't, so double-double should be far slower there (not tested). For true FP128, MPLAPACK reports 2.5 GFLOPS on a CPU with 32 cores.
 
 ## Sources
 

@@ -16,7 +16,7 @@ State: 25 December 2026, `main` at `26f90d4`. This branch changes no library cod
 
 The method needs only one thing from the hardware: exact sums of products of small integers. Almost every processor can do that. Today the library also demands a fast INT8 dot product, FP64, 64-bit integers and Vulkan 1.3, and this excludes many GPUs that people still use.
 
-New GPUs are well served, because NVIDIA and AMD now have their own FP64 emulation for them. `crtblas` helps most where the vendors stopped: on older and cheaper hardware, and in FP128, where a search found no other GPU library for matrix products.
+New GPUs are well served, because NVIDIA and AMD now have their own FP64 emulation for them. `crtblas` helps most where the vendors stopped: on older and cheaper hardware, and in FP128. For true FP128, a search found no other library that multiplies matrices on a GPU. The closest one is [MPLAPACK](other-hardware.md#what-the-vendors-cover), with a similar format on NVIDIA data center GPUs.
 
 ## Main findings
 

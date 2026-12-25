@@ -81,6 +81,15 @@ With moduli up to 256, the method ends at 49 channels, which is enough for 164-b
 
 There are users for this. SDPB, a program for theoretical physics, multiplies large matrices with hundreds of bits and already uses the same idea on CPUs, with FP64 instead of integers ([arXiv 2411.15300](https://arxiv.org/abs/2411.15300)). Computer algebra needs exact products modulo a number ([arXiv 2601.07508](https://arxiv.org/abs/2601.07508)). For both, a function that returns exact integer products would be enough.
 
+SDPB is getting a GPU version as well (pull requests [319](https://github.com/davidsd/sdpb/pull/319), [320](https://github.com/davidsd/sdpb/pull/320) and [322](https://github.com/davidsd/sdpb/pull/322), all open in December 2026):
+
+- **Method:** residues modulo primes of 14 bits. Each residue is split into two halves, and three INT8 products replace one product of the larger numbers (Karatsuba's method). So the fast INT8 units also work beyond the limit of 49 channels.
+- **Size:** numbers with 704 to 1216 bits.
+- **Speed:** the authors measured 3.6 s per iteration on one NVIDIA H200, and 71.7 s with 620 CPU processes.
+- **Limits:** it needs CUDA. The authors call the code experimental, because no human has reviewed it yet.
+
+This shows that the need is real, and that NVIDIA's data center GPUs will probably be covered. A version for other GPUs would still be new. Before writing one, find somebody who would use it.
+
 ## Tests
 
 - The exact FP128 tests stop at K = 96. [`fp128_exact_check.py`](prototypes/fp128_exact_check.py) goes up to K = 2048 and finds no error. A test like that belongs in `make check`.
