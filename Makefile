@@ -46,7 +46,7 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-buffers check-split check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-fork check-eigen check-python check-julia
+CHECKS := check-edge check-buffers check-split check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-crtblas-run check-fork check-eigen check-python check-julia
 
 # Python with numpy-quaddtype, for check-python: python3 if it has it, else a temporary uv environment.
 # Without either, `make check` skips check-python.
@@ -57,7 +57,9 @@ JULIA ?= julia
 HAVE_JULIA = $(shell command -v $(JULIA) 2>/dev/null)
 
 # Only the FP128 eigensolver example needs LAPACK. Without it, `make check` skips check-eigen.
-LAPACK_LIBS ?= -llapack
+# Fall back to liblapack.so.3 when only the runtime package (no -dev symlink) is installed.
+LAPACK_SO3 := $(shell ldconfig -p 2>/dev/null | awk '/liblapack\.so\.3/{print $$NF; exit}')
+LAPACK_LIBS ?= $(if $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }' | $(CXX) -x c++ - -x none -o /dev/null -llapack 2>/dev/null && echo yes),-llapack,$(LAPACK_SO3))
 HAVE_LAPACK = $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }' | \
   $(CXX) -x c++ - -x none -o /dev/null $(LAPACK_LIBS) 2>/dev/null && echo yes)
 
@@ -190,6 +192,13 @@ endef
 
 check-shim: check-device
 	$(call run_shim,tests/test_numpy_shim.py,)
+	@grep -q "dsyrk(" build/$@.log || { echo "FAIL $@: no DSYRK was offloaded"; exit 1; }
+
+check-crtblas-run: check-device
+	@$(CHECK_ENV) CRTBLAS_LIBRARY=$(CURDIR)/build/libcrtblas.so \
+	  python3 python/crtblas_run.py -v python3 tests/test_numpy_shim.py >build/$@.log 2>&1 || { cat build/$@.log; exit 1; }
+	@cat build/$@.log
+	@grep -q "Summary: offloaded=[1-9]" build/$@.log || { echo "FAIL $@: no call was offloaded"; exit 1; }
 	@grep -q "dsyrk(" build/$@.log || { echo "FAIL $@: no DSYRK was offloaded"; exit 1; }
 
 check-fork: check-device
