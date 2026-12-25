@@ -16,6 +16,8 @@ Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are
 
 [This demo](https://rudygt.github.io/crtblas/) hides a photo in fog and brings it back, on your own GPU. `FP64` has too few digits for that, and `FP128` has enough. It uses the same method, [rewritten for WebGPU](web/README.md).
 
+In the [second demo](https://rudygt.github.io/crtblas/scattering/), sunlight hits a flat ice crystal. With `FP64`, more light can come out than went in. With `FP128`, the numbers add up.
+
 ## Quick start (Python)
 
 ```bash
