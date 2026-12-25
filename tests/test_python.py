@@ -195,14 +195,15 @@ def integer_hilbert(n):
 
 
 def test_solve():
-    a, b = random_quad(90, 90), random_quad(90, 4)
-    x = crtblas.solve(a, b)
-    assert x.dtype == quad and x.shape == (90, 4)
-    assert error(a @ x, b) < 1e-31 * float(np.abs(x).max())
-    assert error(crtblas.solve(np.asfortranarray(a), b[:, 1]), x[:, 1]) < 1e-32 * float(np.abs(x).max())
-    padded = np.full((180, 270), 99, dtype=quad)
-    padded[::2, ::3] = a
-    assert error(crtblas.solve(padded[::2, ::3], b), x) < 1e-32 * float(np.abs(x).max())
+    for n in (90, 300):  # only the larger one is computed in threads
+        a, b = random_quad(n, n), random_quad(n, 4)
+        x = crtblas.solve(a, b)
+        assert x.dtype == quad and x.shape == (n, 4)
+        assert error(a @ x, b) < 1e-31 * float(np.abs(x).max())
+        assert error(crtblas.solve(np.asfortranarray(a), b[:, 1]), x[:, 1]) < 1e-32 * float(np.abs(x).max())
+        padded = np.full((2 * n, 3 * n), 99, dtype=quad)
+        padded[::2, ::3] = a
+        assert error(crtblas.solve(padded[::2, ::3], b), x) < 1e-32 * float(np.abs(x).max())
 
 
 def test_solve_ill_conditioned():
