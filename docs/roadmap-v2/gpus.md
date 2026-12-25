@@ -54,7 +54,7 @@ From the source code of Mesa 27.0.0-devel:
 
 The Steam Deck should work today (not tested).
 
-## Step 1: FP128 without FP64
+## FP128 without FP64
 
 `shaders/reconstruct_f128.comp` uses FP64 in one place. It adds 34 fractions to find out which multiple of the product of all moduli it has to subtract. The scale rule keeps the true sum within 0.19 of a whole number, and the error of FP32 is below 0.0001. So FP32 gives the same whole number and the same bits.
 
@@ -64,19 +64,32 @@ The Steam Deck should work today (not tested).
 - returns `CRTBLAS_ERR_FALLBACK` from the FP64 functions on such GPUs and leaves C unchanged
 - adds `CRTBLAS_TEST_NO_FP64=1`, which treats every GPU as if it had no FP64. This makes the new path testable on any GPU.
 
-With this switch, the exact FP128 tests and the FP128 edge cases pass on an RTX 4070 Ti SUPER, a GTX 1080 and the graphics unit of a Ryzen 7000. The eigensolver was checked on the last two. The speed is the same on the NVIDIA cards. The Ryzen graphics get slightly faster, from 18.1 to 19.1 GFLOPS at N = 1024.
+With this switch, the exact FP128 tests and the FP128 edge cases pass on an RTX 4070 Ti SUPER, a GTX 1080, the graphics unit of a Ryzen 7000 and an Intel Iris Plus 655. The eigensolver was checked on the second and the third. The speed is the same on the NVIDIA cards. The Ryzen graphics get slightly faster, from 18.1 to 19.1 GFLOPS at N = 1024.
 
 Still to do:
 
-1. Test on a real GPU without FP64, first on an Intel one.
+1. Test on a real GPU without FP64. The Iris Plus 655 has FP64, so it only shows that the shaders work with Intel's Linux driver.
 2. `usable` in `python/crtblas/__init__.py` and `julia/src/CrtBLAS.jl` still asks for FP64. Users will want to see FP64 and FP128 separately.
 3. Update the requirements in the main `README.md`.
 4. [Limit the time of one GPU job](library.md#limit-the-time-of-one-gpu-job), because many of these GPUs are slow.
 5. For Snapdragon and small boards, build for ARM64. `src/crtblas.cpp` and `examples/fp128_eigen.hpp` use `__float128`, which GCC does not have on ARM. On ARM64 Linux, `long double` is the same format.
 
-**Expected speed (estimated).** FP128, matrix product step only: 50 to 120 GFLOPS on Iris Xe with 96 units and 400 to 1000 on an Arc A770. This assumes 20 to 50% of the peak INT8 rate. The three tested GPUs reach 19 to 65%.
+**Expected speed (estimated).** FP128, matrix product step only: 50 to 120 GFLOPS on Iris Xe with 96 units and 400 to 1000 on an Arc A770. This assumes 20 to 50% of the peak INT8 rate. The three tested GPUs with a fast dot product reach 19 to 65%. The only Intel GPU tested so far stays below 20% of its peak with similar kernels, so the lower numbers are more likely.
 
-## Step 2: 13-bit channels
+## FP128 with an emulated dot product
+
+A driver with Vulkan 1.3 can compute the INT8 dot product even if the GPU has no instruction for it. It then uses several ordinary instructions. `query_device_info` refuses such GPUs, unless `CRTBLAS_ALLOW_SOFT_DP4A=1` is set, which exists for tests on Mesa's CPU driver.
+
+On an Intel Iris Plus 655 (2018), all tests pass with this setting. The speed of complete products at N = 1024:
+
+| Format | `crtblas` with the emulated dot product | Without `crtblas` |
+| --- | --- | --- |
+| FP128 | 4.4 GFLOPS | 0.2 GFLOPS, plain `__float128` loop on all cores |
+| FP64 | 10 GFLOPS | 57 GFLOPS, the GPU's own FP64 |
+
+So these GPUs should be accepted for FP128, but not for FP64, and the automatic choice should prefer every other GPU. That takes only a few lines and no new kernels. It would open all GPUs in the tables above that miss only the fast dot product.
+
+## 13-bit channels
 
 A GPU without the INT8 dot product can still multiply and add ordinary integers. It then does one product per instruction instead of four, but the residues can be larger. With moduli up to 8191, FP64 needs 10 channels instead of 16, and FP128 needs 20 instead of 34.
 
@@ -87,10 +100,13 @@ A GPU without the INT8 dot product can still multiply and add ordinary integers.
 | GTX 1080 | 699 / 329 | 711 / 335 | 393 / 197 | 288 / 144 |
 | RTX 4070 Ti SUPER, without its matrix units | 2149 / 1011 | 2325 / 1094 | 1522 / 761 | 1121 / 561 |
 | Graphics of a Ryzen 7000 (2 units) | 61 / 29 | 91 / 43 | 32 / 16 | 21 / 11 |
+| Intel Iris Plus 655 | 11 / 5, emulated | 11 / 5, emulated | 15 / 8 | 13 / 7 |
 
-All kernels gave exact results, the integer ones also at the largest K of the library.
+All kernels gave exact results. On the first three GPUs, the integer kernels were also checked at the largest K of the library.
 
-**Estimated** for GPUs that need this step, from their peak rates and the share that the tested GPUs reach (57% on AMD, 45% on NVIDIA):
+**Old integrated graphics are not worth new kernels.** On the Iris Plus 655, they reach 8 GFLOPS in FP128, and the four processor cores on the same chip reach 19 with the [CPU kernels](cpu.md). The GPU stays below 20% of its peak, probably because its shared memory is slow. Even at its full peak (44 GFLOPS), it would only be about twice as fast as the processor. So this work is for discrete cards.
+
+**Estimated** for GPUs that need this step, from their peak rates and the share that the tested GPUs of the same vendor reach (57% on AMD, 45% on NVIDIA):
 
 | GPU | FP64 | FP128 | Native FP64, peak |
 | --- | --- | --- | --- |
@@ -100,7 +116,9 @@ All kernels gave exact results, the integer ones also at the largest K of the li
 | Radeon RX 5700 XT | 555 | 280 | 610 |
 | GeForce GTX 980 | 225 | 110 | 155 |
 
-So AMD cards gain only FP128, because their native FP64 is already as fast. On the GTX 750 to 900 series, FP64 gains too. Integrated graphics gain little: a Vega 8 would reach roughly 35 to 60 GFLOPS in FP128, which a [CPU backend](cpu.md) may reach as well.
+So AMD cards gain only FP128, because their native FP64 is already as fast. On the GTX 750 to 900 series, FP64 gains too.
+
+These estimates can be far off, as the Iris Plus shows. Run `gpu_bench` on a real card before writing the rest.
 
 ### What has to be written
 
@@ -120,21 +138,21 @@ On Apple M1 and M2, try the FP32 kernel too. Their GPUs are strong in FP32: esti
 - The results must have the same bits as those of the dot product on the same GPU.
 - For the speed, an RX 580 or RX 570 is a good first card. Among the GPUs that need this step, they are some of the most common ones in the [Steam survey](https://store.steampowered.com/hwsurvey/videocard/) (0.56% and 0.36% in November 2026).
 
-## Step 4: FP64 products without FP64 hardware
+## FP64 products without FP64 hardware
 
-The GPUs of step 1 cannot compute FP64 at all, and `crtblas` could give it to them. This is interesting mostly for the Arc A-series: on paper, an A770 would reach 850 to 2150 GFLOPS. Iris Xe would reach 100 to 260, which is about what the CPU next to it can do.
+Some GPUs cannot compute FP64 at all, and `crtblas` could give it to them. This is interesting mostly for the Arc A-series: on paper, an A770 would reach 850 to 2150 GFLOPS. Iris Xe would reach 100 to 260, which is about what the CPU next to it can do.
 
 | FP64 is used in | For | Replacement |
 | --- | --- | --- |
 | `split_matrix.comp` | Reading the bits | Read the matrix as `uvec2` |
-| `reconstruct.comp` | The multiple to subtract | FP32, as in step 1. The true sum stays within 0.22 of a whole number |
+| `reconstruct.comp` | The multiple to subtract | FP32, as in FP128. The true sum stays within 0.22 of a whole number |
 | `reconstruct.comp` | Rounding and output | Integers. Since `26f90d4`, the shader already writes the bits this way if alpha = 1 and beta = 0 |
 | `reconstruct.comp` | alpha and beta | Start with alpha = ±1 and beta = 0, and leave the rest to the CPU, as FP128 does |
 | `reconstruct.comp` | Error check of the `ACCURATE` mode | Compare integers. All values in the check are sums of 32-bit integers |
 
 This needs a second version of both shaders, for example through a `#define`. A shader that contains `double` anywhere is not allowed on these GPUs, even if that code never runs.
 
-## Step 7: No 64-bit integers
+## No 64-bit integers
 
 The GPU of the Raspberry Pi 5 has a fast INT8 dot product, but no 64-bit integers. [`web/crtblas-webgpu.js`](../../web/crtblas-webgpu.js) already computes FP64 and FP128 with 32-bit integers and FP32 only, with the same bits as the `fast` mode. Its shaders could be translated from WGSL to GLSL.
 

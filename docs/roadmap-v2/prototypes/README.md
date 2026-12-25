@@ -42,7 +42,7 @@ On Windows, use the `.exe` files and `build/crtblas_eigh.dll`.
 
 | Patch | What it does | Status |
 | --- | --- | --- |
-| `patches/fp128-without-fp64.patch` | [FP128 on GPUs without FP64](../gpus.md#step-1-fp128-without-fp64) | Tests pass on three GPUs with FP64 switched off. Not tested on a GPU that really has none |
+| `patches/fp128-without-fp64.patch` | [FP128 on GPUs without FP64](../gpus.md#fp128-without-fp64) | Tests pass on four GPUs with FP64 switched off. Not tested on a GPU that really has none |
 | `patches/dp4a-tile-128.patch` | [128 × 128 tiles](../library.md#choose-the-tile-size) for the dot product | Experiment, not ready: faster for large products, slower for small ones, and two tests with very large K fail if a buffer can only have 128 MB |
 
 They apply to `main` at `26f90d4`, alone or together:
@@ -58,7 +58,7 @@ For `feat/khr-coopmat`, add `--3way` to `git apply`.
 
 Tests with the patches:
 
-- **On real GPUs:** edge cases, buffers, splitting, complex products and FP128, and the exact tests for FP64 and FP128. All pass.
+- **On real GPUs:** edge cases, buffers, splitting, complex products and FP128, and the exact tests for FP64 and FP128. All pass, for the FP64 patch also on an Intel Iris Plus 655 with `CRTBLAS_ALLOW_SOFT_DP4A=1`.
 - **`make check` on Mesa's CPU driver, with both patches:** everything passes except `check-edge` and `check-zgemm`. Both pass with the FP64 patch alone, so the cause is the tile patch.
 - **Not run:** `check-eigen`, `check-python` and `check-julia`, because LAPACK, numpy-quaddtype and Julia were missing.
 
@@ -68,6 +68,7 @@ Tests with the patches:
 | --- | --- |
 | `results/gpu-channel.txt` | Speed of all GPU kernels, also at the largest K and for small N |
 | `results/cpu.txt` | Speed of the CPU kernels and of complete products |
+| `results/iris-plus-655.txt` | Everything that was measured on the second computer |
 | `results/patches.txt` | Both patches compared with `main` |
 | `results/fp128-exact-check.txt` | Exact check of FP128, with and without FP64 |
 | `results/moduli.txt` | Output of `moduli.py` |
@@ -78,3 +79,5 @@ Tests with the patches:
 - **GPUs:** RTX 4070 Ti SUPER, GTX 1080 limited to 150 W, and the graphics unit of the CPU (2 compute units, called RAPHAEL in the results)
 - **Drivers:** NVIDIA 580.196.07, Mesa RADV 23.2.1
 - **System:** Ubuntu 22.04 with Linux 6.8
+
+Second computer: Core i5-8279U (4 cores, 2018) with Intel Iris Plus Graphics 655, Ubuntu 24.04 with Linux 6.8 and Mesa 25.2.8.

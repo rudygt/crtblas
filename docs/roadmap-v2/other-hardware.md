@@ -18,7 +18,7 @@ Nothing on this page was tested with `crtblas`. The speeds are calculated from n
 - **Apple M5** is the most interesting one. Apple GPUs have no FP64 at all, so both formats would be new there. The speed comes from [measurements of one user](https://github.com/Samuel-Tucker/m5-max-128gb-physics): 4096 × 4096 × 4096 in 1.57 ms. [A pull request for Metal.jl](https://github.com/JuliaGPU/Metal.jl/pull/780) shows how to call the unit. It needs a Metal version of the library, which `ROADMAP.md` on `feat/khr-coopmat` already lists as a possible separate project. That entry was written with the M2 in mind, and the M5 changes the picture.
 - **Apple M1 to M4** have no such unit in the GPU. On the M4, the matrix unit of the CPU looks like a better target than the GPU, and it would be part of the [CPU backend](cpu.md). The speed is calculated from [measurements by the University of Jena](https://scalable.uni-jena.de/opt/sme/micro.html).
 - **Intel AMX** can be rented in most clouds. On paper, a few cores are enough to pass a GTX 1080 in FP128. A paper on FP64 products with AMX ([arXiv 2609.04663](https://arxiv.org/abs/2609.04663)) works with reduced accuracy and does not cover FP128.
-- **RK3588:** the speed comes from the [benchmarks of `rk-llama.cpp`](https://github.com/Mojo24x7/rk-llama.cpp) (1024 × 768 × 2048 in 2.06 ms). The GPU of the same chip becomes usable with [step 1](gpus.md#step-1-fp128-without-fp64).
+- **RK3588:** the speed comes from the [benchmarks of `rk-llama.cpp`](https://github.com/Mojo24x7/rk-llama.cpp) (1024 × 768 × 2048 in 2.06 ms). The GPU of the same chip becomes usable once [FP128 works without FP64](gpus.md#fp128-without-fp64).
 
 ## Not worth the time
 
@@ -35,9 +35,9 @@ Nothing on this page was tested with `crtblas`. The speeds are calculated from n
 | GeForce GTX 10, GTX 16, RTX 20 | None | GTX 10 works. The others should, but were not tested |
 | Radeon RX 7000, RX 9000 and the newest Ryzen graphics | hipBLASLt | Should work, not tested |
 | Radeon RX 6000 | None | Should work. Tested on Ryzen 7000 graphics, which are of the same generation |
-| Older Radeon cards | None | [Step 2](gpus.md#step-2-13-bit-channels) |
+| Older Radeon cards | None | [FP128 with an emulated dot product](gpus.md#fp128-with-an-emulated-dot-product), later [13-bit channels](gpus.md#13-bit-channels) |
 | Intel Arc B-series | None found, but there is a research project, [OS2-Xe](https://github.com/MacraMacra/OS2-Xe) | Should work, not tested |
-| Intel Arc A-series, Iris Xe, UHD 7xx | None found | [Steps 1](gpus.md#step-1-fp128-without-fp64) and [4](gpus.md#step-4-fp64-products-without-fp64-hardware) |
+| Intel Arc A-series, Iris Xe, UHD 7xx | None found | [FP128 without FP64](gpus.md#fp128-without-fp64), later [FP64 products](gpus.md#fp64-products-without-fp64-hardware) |
 
 The GTX 10, GTX 16 and RTX 20 series alone are 11.9% of all graphics cards in the [Steam survey](https://store.steampowered.com/hwsurvey/videocard/) of November 2026. NVIDIA's emulation leaves all of them out.
 

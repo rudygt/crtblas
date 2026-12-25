@@ -11,14 +11,15 @@ Names of functions refer to `src/crtblas.cpp` on `main` at `26f90d4`.
 | Windows | [2 seconds](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/tdr-registry-keys) |
 | Linux with an AMD GPU, up to 6.18 | [10 seconds](https://docs.kernel.org/6.18/gpu/amdgpu/module-parameters.html) |
 | Linux with an AMD GPU, from 6.19 on | [2 seconds](https://docs.kernel.org/6.19/gpu/amdgpu/module-parameters.html) |
+| Linux with an Intel GPU | The driver checks every 2.5 seconds whether the GPU still reacts (read on Linux 6.8) |
 
 Fast cards don't get there, because the memory limit splits such products first. Slow GPUs with enough memory do:
 
 | GPU | FP128 product that takes 2 seconds |
 | --- | --- |
 | Graphics of a Ryzen 7000 | N = 2,900. Measured: 1.7 seconds in one job at N = 2,700 |
-| Intel Iris Xe, after [step 1](gpus.md#step-1-fp128-without-fp64) | N = 3,700 to 4,900 (estimated) |
-| Radeon RX 580, after [step 2](gpus.md#step-2-13-bit-channels) | N = 5,600 (estimated) |
+| Intel Iris Xe, once [FP128 works without FP64](gpus.md#fp128-without-fp64) | N = 3,700 to 4,900 (estimated) |
+| Radeon RX 580, with [13-bit channels](gpus.md#13-bit-channels) | N = 5,600 (estimated) |
 
 A second reason: the screen can freeze while a long job runs on the GPU that draws it.
 
@@ -70,7 +71,7 @@ So the matrix product step could get up to 1.8 times faster. A complex product i
 
 ## More digits than FP128
 
-With moduli up to 256, the method ends at 49 channels, which is enough for 164-bit numbers. The 13-bit moduli of [step 2](gpus.md#step-2-13-bit-channels) go much further (at K = 2048):
+With moduli up to 256, the method ends at 49 channels, which is enough for 164-bit numbers. The [13-bit moduli](gpus.md#13-bit-channels) go much further (at K = 2048):
 
 | Format | 8-bit moduli | 13-bit moduli |
 | --- | --- | --- |

@@ -1,0 +1,61 @@
+Second computer: Core i5-8279U (4 cores, 2018) with Intel Iris Plus Graphics 655. Ubuntu 24.04, Linux 6.8, Mesa 25.2.8.
+Library: main at 26f90d4 with patches/fp128-without-fp64.patch, and CRTBLAS_ALLOW_SOFT_DP4A=1, because this GPU has no fast dot product.
+
+== Tests, all passed
+test_edge_cases, test_buffers, test_split, test_zgemm, test_qgemm --verify-edge, verify_all_gpus.py, verify_f128_all_gpus.py
+With CRTBLAS_TEST_NO_FP64=1: test_qgemm --verify-edge, verify_f128_all_gpus.py, fp128_exact_check.py:
+129 x 97 x 211:  Iris: 0 of 60 wrong
+200 x 150 x 512:  Iris: 0 of 60 wrong
+200 x 150 x 2048:  Iris: 0 of 60 wrong
+64 x 64 x 2000:  Iris: 0 of 60 wrong
+
+== One channel, matrix product step only: gpu_bench Iris kernels <N> 2048
+Intel(R) Iris(R) Plus Graphics 655 (CFL GT3), N = M = 2048, K = 2048
+  dp4a tile  64:  101.20 ms =   0.08 TMAC/s -> FP64    11, FP128     5 GFLOPS (0 of 1330 wrong, 5 runs)
+  dp4a tile  96:  100.29 ms =   0.09 TMAC/s -> FP64    11, FP128     5 GFLOPS (0 of 1330 wrong, 5 runs)
+  dp4a tile 128:  103.43 ms =   0.08 TMAC/s -> FP64    10, FP128     5 GFLOPS (0 of 1330 wrong, 5 runs)
+  mads tile  64:  132.10 ms =   0.07 TMAC/s -> FP64    13, FP128     7 GFLOPS (0 of 1330 wrong, 5 runs)
+  mads tile  96:  200.64 ms =   0.04 TMAC/s -> FP64     9, FP128     4 GFLOPS (0 of 1330 wrong, 5 runs)
+  mads tile 128:  125.92 ms =   0.07 TMAC/s -> FP64    14, FP128     7 GFLOPS (0 of 1330 wrong, 5 runs)
+  madu tile  64:  112.13 ms =   0.08 TMAC/s -> FP64    15, FP128     8 GFLOPS (0 of 1330 wrong, 5 runs)
+  madu tile  96:  175.68 ms =   0.05 TMAC/s -> FP64    10, FP128     5 GFLOPS (0 of 1330 wrong, 5 runs)
+  madu tile 128:  143.72 ms =   0.06 TMAC/s -> FP64    12, FP128     6 GFLOPS (0 of 1330 wrong, 5 runs)
+  fp32 tile  64:  128.48 ms =   0.07 TMAC/s -> FP64    10, FP128     5 GFLOPS (0 of 1330 wrong, 5 runs)
+  fp32 tile  96:   99.96 ms =   0.09 TMAC/s -> FP64    13, FP128     7 GFLOPS (0 of 1330 wrong, 5 runs)
+  fp32 tile 128:  119.41 ms =   0.07 TMAC/s -> FP64    11, FP128     6 GFLOPS (0 of 1330 wrong, 5 runs)
+
+Intel(R) Iris(R) Plus Graphics 655 (CFL GT3), N = M = 1024, K = 2048
+  dp4a tile  64:   25.50 ms =   0.08 TMAC/s -> FP64    11, FP128     5 GFLOPS (0 of 420 wrong, 14 runs)
+  dp4a tile  96:   26.30 ms =   0.08 TMAC/s -> FP64    10, FP128     5 GFLOPS (0 of 420 wrong, 14 runs)
+  dp4a tile 128:   26.55 ms =   0.08 TMAC/s -> FP64    10, FP128     5 GFLOPS (0 of 420 wrong, 14 runs)
+  mads tile  64:   32.18 ms =   0.07 TMAC/s -> FP64    13, FP128     7 GFLOPS (0 of 420 wrong, 11 runs)
+  mads tile  96:   47.42 ms =   0.05 TMAC/s -> FP64     9, FP128     5 GFLOPS (0 of 420 wrong, 8 runs)
+  mads tile 128:   32.92 ms =   0.07 TMAC/s -> FP64    13, FP128     7 GFLOPS (0 of 420 wrong, 11 runs)
+  madu tile  64:   27.85 ms =   0.08 TMAC/s -> FP64    15, FP128     8 GFLOPS (0 of 420 wrong, 13 runs)
+  madu tile  96:   42.46 ms =   0.05 TMAC/s -> FP64    10, FP128     5 GFLOPS (0 of 420 wrong, 9 runs)
+  madu tile 128:   36.80 ms =   0.06 TMAC/s -> FP64    12, FP128     6 GFLOPS (0 of 420 wrong, 10 runs)
+
+== Complete FP64 products with the emulated dot product: test_crtblas --bench Iris 5
+N      | Native(ms)  Nat GFLOP | Ozaki(ms)   Oz GFLOP  | Speedup | E2E(ms)    | Stages(split/gemm/crt ms)   
+256    |       0.737      45.5 |       4.079       8.2 |   0.18x |      4.707 | 0.41 / 3.36 / 0.29
+512    |       5.059      53.1 |      27.645       9.7 |   0.18x |     31.251 | 1.13 / 25.21 / 1.39
+1024   |      37.734      56.9 |     206.937      10.4 |   0.18x |    215.762 | 5.01 / 198.55 / 3.51
+
+== Complete FP128 products with the emulated dot product: test_qgemm --bench Iris 5
+N      | CPU(ms)     CPU GFLOP | GPU(ms)     GPU GFLOP  | vs CPU    | E2E(ms)    | Stages(split/gemm/crt ms)
+256    |      180.42      0.19 |      11.174        3.0 |     16.1x |     12.672 | 3.02 / 6.96 / 1.07
+512    |     1447.76      0.19 |      68.727        3.9 |     21.1x |     77.759 | 11.81 / 53.43 / 3.76
+1024   |           -         - |     483.493        4.4 |         - |    497.516 | 47.13 / 421.78 / 14.59
+
+== CPU kernels, one channel, matrix product step only: cpu_channel, 4 threads on 4 cores
+AVX2, 13 bits, N = 1024, 4 threads: 5.47 ms per channel = 0.20 TMAC/s. 20 channels: 20 FP128 GFLOPS for this step alone (0 of 300 wrong)
+AVX2, 13 bits, N = 2048, 4 threads: 44.53 ms per channel = 0.19 TMAC/s. 20 channels: 19 FP128 GFLOPS for this step alone (0 of 300 wrong)
+SSE2, 13 bits, N = 1024, 4 threads: 11.63 ms per channel = 0.09 TMAC/s. 20 channels: 9 FP128 GFLOPS for this step alone (0 of 300 wrong)
+SSE2, 13 bits, N = 2048, 4 threads: 99.15 ms per channel = 0.09 TMAC/s. 20 channels: 9 FP128 GFLOPS for this step alone (0 of 300 wrong)
+
+== Complete FP128 products on the CPU: cpu_qgemm with 8 threads and the OpenBLAS of NumPy
+CPU and Iris: 0 of 76609 results have different bits
+N =  512:   85.7 ms =   3.1 GFLOPS (split 15.1, products 42.6, reconstruction 27.9 ms)
+          plain __float128 loop: 1497 ms = 0.18 GFLOPS
+N = 1024:  351.8 ms =   6.1 GFLOPS (split 42.4, products 197.4, reconstruction 111.9 ms)
+N = 2048: 2172.5 ms =   7.9 GFLOPS (split 400.6, products 1482.3, reconstruction 289.6 ms)

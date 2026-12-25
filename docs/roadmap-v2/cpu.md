@@ -4,6 +4,7 @@
 
 - **It runs everywhere.** FP128 programs built on `crtblas` would work on computers without a suitable GPU, and on the oldest x86-64 processors.
 - **It is much faster than what programs use now.** GCC computes `__float128` in software, one operation at a time.
+- **It beats old integrated graphics.** On a laptop chip from 2018, the processor cores are more than twice as fast as the GPU next to them, even with [new GPU kernels](gpus.md#13-bit-channels).
 - **The results have the same bits as on a GPU.** A program can use the CPU for small products and the GPU for large ones without changing its results. It can also check a GPU against the CPU.
 - **Tests get simpler.** Many FP128 tests could run without a GPU or a Vulkan driver.
 
@@ -13,37 +14,38 @@ For FP64 there is no gain in speed: the CPU's own FP64 is faster. A CPU version 
 
 [`cpu_qgemm.cpp`](prototypes/cpu_qgemm.cpp) computes complete FP128 products on the CPU. It uses twelve primes of 22 bits and calls the `dgemm` of any BLAS library for each of them. It scales, cuts off and rounds like `crtblas`.
 
-- **Same bits:** 0 of 76,609 results differ from those of an RTX 4070 Ti SUPER, and none from those of a GTX 1080.
-- **Speed on a Ryzen 7 7800X3D** (8 cores, OpenBLAS 0.3.20), complete products:
+- **Same bits:** 0 of 76,609 results differ from those of an RTX 4070 Ti SUPER, a GTX 1080 and an Intel Iris Plus 655.
+- **Speed** of complete products with OpenBLAS, in GFLOPS:
 
-| N | Prototype | Plain `__float128` loop, 16 threads |
+| N | Ryzen 7 7800X3D (8 cores) | Core i5-8279U (4 cores, 2018) |
 | --- | --- | --- |
-| 512 | 7 GFLOPS | 0.7 GFLOPS |
-| 1024 | 20 GFLOPS | |
-| 2048 | 28 GFLOPS | |
+| 512 | 7.2 | 3.1 |
+| 1024 | 20 | 6.1 |
+| 2048 | 28 | 7.9 |
+| Plain `__float128` loop on all threads, N = 512 | 0.7 | 0.2 |
 
-At N = 2048, the matrix products take 78% of the time.
+At N = 2048, the matrix products take about 70 to 80% of the time.
 
 ## What is possible
 
-Integer kernels are faster than the detour through `dgemm`, because CPUs have good instructions for small integers too. [`cpu_channel.cpp`](prototypes/cpu_channel.cpp) times one channel with them. Ryzen 7 7800X3D, N = 2048, 8 threads, all results exact:
+Integer kernels are faster than the detour through `dgemm`, because CPUs have good instructions for small integers too. [`cpu_channel.cpp`](prototypes/cpu_channel.cpp) times one channel with them. FP128 speed of the matrix product step alone at N = 2048, in GFLOPS, one thread per core, all results exact:
 
-| Instructions | Processors | Residues | Channels for FP128 | FP128, matrix product step only |
-| --- | --- | --- | --- | --- |
-| AVX-512 VNNI | AMD from Ryzen 7000 on, Intel servers from 2019 on | 8 bits | 34 | 120 GFLOPS |
-| AVX-512 VNNI | The same | 13 bits | 20 | 98 GFLOPS |
-| AVX2 | Intel from 2013 on, AMD from 2015 on | 13 bits | 20 | 75 GFLOPS |
-| SSE2 | Every x86-64 processor | 13 bits | 20 | 36 GFLOPS |
+| Instructions | Processors | Residues | Channels for FP128 | Ryzen 7 7800X3D | Core i5-8279U |
+| --- | --- | --- | --- | --- | --- |
+| AVX-512 VNNI | AMD from Ryzen 7000 on, Intel servers from 2019 on | 8 bits | 34 | 120 | |
+| AVX-512 VNNI | The same | 13 bits | 20 | 98 | |
+| AVX2 | Intel from 2013 on, AMD from 2015 on | 13 bits | 20 | 75 | 19 |
+| SSE2 | Every x86-64 processor | 13 bits | 20 | 36 | 9 |
 
-`dgemm` in the prototype reaches 37 GFLOPS in the same step (17.2 billion operations in 470 ms). Even plain SSE2 is as fast as that.
+On the Ryzen, `dgemm` in the prototype reaches 37 GFLOPS in the same step (17.2 billion operations in 470 ms). Even plain SSE2 is as fast as that.
 
-**Estimated:** with the split and the reconstruction of the prototype, a complete product would reach about 55 GFLOPS with AVX-512 and 45 with AVX2.
+**Estimated:** with the split and the reconstruction of the prototype, a complete product on the Ryzen would reach about 55 GFLOPS with AVX-512 and 45 with AVX2.
 
 This also changes how the GPU numbers look. A GTX 1080 reaches about 275 GFLOPS in FP128 at N = 2048. That is hundreds of times faster than the plain loop, but only 5 to 10 times faster than a good CPU version. The comparison in `docs/benchmarks.md` should then show both.
 
 ## Plan
 
-1. **Use the 13-bit moduli of [step 2](gpus.md#step-2-13-bit-channels).** One set then serves AVX-512, AVX2, SSE2 and the new GPU kernels. The 8-bit version is only 20% faster on AVX-512 and needs its own split and reconstruction. It can come later.
+1. **Use the [13-bit moduli](gpus.md#13-bit-channels).** One set then serves AVX-512, AVX2, SSE2 and the new GPU kernels. The 8-bit version is only 20% faster on AVX-512 and needs its own split and reconstruction. It can come later.
 2. **Write the scalar version first,** without any special instructions: exponents of rows and columns, split, matrix product, reconstruction. Compare its bits with a GPU and with the exact tests. `cpu_qgemm.cpp` shows all these steps, but it does not handle subnormal numbers, infinities and NaN, and its primes are chosen for K ≤ 2048.
 3. **Add the fast kernels** and choose one when the program runs (`__builtin_cpu_supports`).
 4. **Offer it as a device,** for example `crtblas_create("cpu")`. Then Python, Julia and the eigensolver work with it without changes. `crtblas_ctx` holds Vulkan objects today, so the CPU version should be a separate file that the public functions call.
