@@ -16,7 +16,7 @@ layout(std430, binding = 2) readonly buffer InExpB {
 };
 
 layout(std430, binding = 3) buffer OutC {
-    double C[];
+    uvec2 C[]; // raw IEEE-754 binary64 bits (lo, hi) so alpha=1, beta=0 avoids FP64 FTZ
 };
 
 layout(std430, binding = 4) buffer OutFlags {
@@ -122,9 +122,9 @@ uint64_t rshift_rne_u128(uint64_t w1, uint64_t w0, int s) {
     return q;
 }
 
-double u128_to_double_exact(uint64_t w1, uint64_t w0, bool neg, int exp_shift) {
+uvec2 u128_to_double_bits(uint64_t w1, uint64_t w0, bool neg, int exp_shift) {
     if (w1 == 0ul && w0 == 0ul) {
-        return 0.0lf;
+        return uvec2(0u, 0u);
     }
 
     int hb = (w1 != 0ul) ? (64 + msb64(w1)) : msb64(w0);
@@ -144,7 +144,7 @@ double u128_to_double_exact(uint64_t w1, uint64_t w0, bool neg, int exp_shift) {
         // Note: if sub rounded up to 2^52 (0x00100000_00000000), bit 52 cleanly sets be=1, frac=0!
         uint lo = uint(sub);
         uint hi = sign_hi | uint(sub >> 32u);
-        return packDouble2x32(uvec2(lo, hi));
+        return uvec2(lo, hi);
     }
 
     // Normal range: single-step exact RNE to 53-bit significand
@@ -160,13 +160,13 @@ double u128_to_double_exact(uint64_t w1, uint64_t w0, bool neg, int exp_shift) {
     }
 
     if (be_raw >= 2047) {
-        return packDouble2x32(uvec2(0u, sign_hi | 0x7FF00000u));
+        return uvec2(0u, sign_hi | 0x7FF00000u);
     }
 
     uint64_t frac = sig & 0x000FFFFFFFFFFFFFul;
     uint lo = uint(frac);
     uint hi = sign_hi | (uint(be_raw) << 20u) | uint(frac >> 32u);
-    return packDouble2x32(uvec2(lo, hi));
+    return uvec2(lo, hi);
 }
 
 void main() {
@@ -251,7 +251,7 @@ void main() {
     uint64_t w1 = (u3 >> 7ul) | (u4 << 12ul) | (u5 << 31ul) | (u6 << 50ul);
 
     int exp_shift = exp_a[row] + exp_b[col] - 2 * pc.P;
-    double val = u128_to_double_exact(w1, w0, neg, exp_shift);
+    uvec2 val_bits = u128_to_double_bits(w1, w0, neg, exp_shift);
 
     // In units of 2^(exp_a + exp_b), splitting changed the element by at most
     //   2^-P * (sum |b| if row a was truncated, plus sum |a| if column b was truncated),
@@ -269,12 +269,18 @@ void main() {
     }
 
     uint c_idx = row * pc.stride_r + col * pc.stride_c;
-    precise double scaled = pc.alpha * val;
-    if (pc.beta == 0.0lf) {
-        C[c_idx] = scaled;
+    // Skip FP64 multiply/add when alpha=1, beta=0 so subnormal outputs stay bit-exact even if a driver flushes FP64 denorms.
+    if (pc.alpha == 1.0lf && pc.beta == 0.0lf) {
+        C[c_idx] = val_bits;
     } else {
-        precise double prev = pc.beta * C[c_idx];
-        precise double out_v = scaled + prev;
-        C[c_idx] = out_v;
+        double val = packDouble2x32(val_bits);
+        precise double scaled = (pc.alpha == 1.0lf) ? val : (pc.alpha * val);
+        if (pc.beta == 0.0lf) {
+            C[c_idx] = unpackDouble2x32(scaled);
+        } else {
+            precise double prev = pc.beta * packDouble2x32(C[c_idx]);
+            precise double out_v = scaled + prev;
+            C[c_idx] = unpackDouble2x32(out_v);
+        }
     }
 }
