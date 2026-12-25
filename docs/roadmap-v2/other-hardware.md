@@ -2,7 +2,24 @@
 
 The method fits every unit that multiplies small integers and returns **exact 32-bit sums**. That is the first thing to check. Many AI chips only return results rounded to 8 bits, and those are useless here.
 
-Nothing on this page was tested with `crtblas`. The speeds are calculated from numbers that others published: 2 × (INT8 multiply-adds per second) / 34 for FP128, and / 16 for FP64. They leave out the split and the reconstruction.
+## Macs
+
+Measured on an Apple M2 with 4 fast and 4 small CPU cores and 10 GPU cores. FP128, matrix product step only, N = 2048, all results exact:
+
+| Way | GFLOPS |
+| --- | --- |
+| `crtblas` through [MoltenVK](https://github.com/KhronosGroup/MoltenVK), which translates Vulkan to Metal | 11 |
+| The best [13-bit kernel](gpus.md#13-bit-channels) through MoltenVK | 39 |
+| CPU with 8-bit residues (`sdot`) | 60 |
+| [New Metal kernel](prototypes/metal_bench.swift) with FP32 and 10-bit residues | 75 |
+
+- **The library already works there** with [two patches](prototypes/README.md#the-library-on-a-mac), and all FP128 tests pass. FP64 is not possible yet, because Apple GPUs don't have it.
+- **Apple GPUs are slow with integers.** They do 0.44 trillion integer multiply-adds per second, and 1.54 trillion in FP32. So FP32 with 10-bit residues is the right choice, with 26 channels for FP128. The new kernel reaches 0.97 trillion and Apple's own FP32 product 1.33, so up to 100 GFLOPS may be possible.
+- **The CPU version should come first.** On a small chip it is almost as fast as the GPU, it needs neither MoltenVK nor Metal, and it is planned anyway.
+- **A Metal version pays off on large chips.** A Max chip has three to four times as many GPU cores as the M2, but only two to three times as many fast CPU cores. Estimated from the M2 and the peak FP32 rates: 220 GFLOPS on an M1 Max and 280 on an M2 Max. The M5 has INT8 matrix units in its GPU, see below.
+- **A good start for it** are the shaders of the [web demo](../../web/crtblas-webgpu.js), which use neither FP64 nor 64-bit integers.
+
+The speeds on the rest of this page were not measured with `crtblas`. They are calculated from numbers that others published: 2 × (INT8 multiply-adds per second) / 34 for FP128, and / 16 for FP64. They leave out the split and the reconstruction.
 
 ## Worth a try
 
@@ -16,7 +33,7 @@ Nothing on this page was tested with `crtblas`. The speeds are calculated from n
 | Google TPU | Yes, Google's `aqt` library uses such products | Not calculated | JAX |
 
 - **Apple M5** is the most interesting one. Apple GPUs have no FP64 at all, so both formats would be new there. The speed comes from [measurements of one user](https://github.com/Samuel-Tucker/m5-max-128gb-physics): 4096 × 4096 × 4096 in 1.57 ms. [A pull request for Metal.jl](https://github.com/JuliaGPU/Metal.jl/pull/780) shows how to call the unit. It needs a Metal version of the library, which `ROADMAP.md` on `feat/khr-coopmat` already lists as a possible separate project. That entry was written with the M2 in mind, and the M5 changes the picture.
-- **Apple M1 to M4** have no such unit in the GPU. On the M4, the matrix unit of the CPU looks like a better target than the GPU, and it would be part of the [CPU backend](cpu.md). The speed is calculated from [measurements by the University of Jena](https://scalable.uni-jena.de/opt/sme/micro.html).
+- **Apple M4:** the matrix unit of its CPU looks like a better target than the GPU, and it would be part of the [CPU backend](cpu.md). The GPUs of the M1 to M4 have no such unit. The speed is calculated from [measurements by the University of Jena](https://scalable.uni-jena.de/opt/sme/micro.html).
 - **Intel AMX** can be rented in most clouds. On paper, a few cores are enough to pass a GTX 1080 in FP128. A paper on FP64 products with AMX ([arXiv 2609.04663](https://arxiv.org/abs/2609.04663)) works with reduced accuracy and does not cover FP128.
 - **RK3588:** the speed comes from the [benchmarks of `rk-llama.cpp`](https://github.com/Mojo24x7/rk-llama.cpp) (1024 × 768 × 2048 in 2.06 ms). The GPU of the same chip becomes usable once [FP128 works without FP64](gpus.md#fp128-without-fp64).
 

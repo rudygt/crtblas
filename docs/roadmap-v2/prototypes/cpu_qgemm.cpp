@@ -3,10 +3,9 @@
 //
 //   cpu_qgemm <OpenBLAS or another BLAS library> [<crtblas library> <part of the device name>]
 //
+// On a Mac, the BLAS library is /System/Library/Frameworks/Accelerate.framework/Accelerate.
 // With a crtblas library, it first compares the bits of 76,609 results with those of the GPU. Then it measures the speed.
 // Subnormal numbers, infinities and NaN are not handled. The primes are chosen for K <= 2048.
-#include <omp.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,6 +14,15 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#ifdef __APPLE__ // its compiler has neither OpenMP nor __float128
+#include <dispatch/dispatch.h>
+#include "soft_quad.hpp"
+using quad = soft_quad;
+#elif defined(__aarch64__)
+using quad = long double; // the same format on ARM64 Linux
+#else
+using quad = __float128;
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -41,7 +49,6 @@ static void *find(void *lib, const char *name) { return dlsym(lib, name); }
 
 using u64 = uint64_t;
 using u128 = unsigned __int128;
-using quad = __float128;
 using Dgemm = void (*)(int, int, int, int64_t, int64_t, int64_t, double, const double *, int64_t, const double *,
                        int64_t, double, double *, int64_t);
 
@@ -52,6 +59,17 @@ static u64 crt[PRIMES], rest[PRIMES][5], product[5]; // rest[c] = product / prim
 
 static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Calls f(i) for 0 <= i < n on all cores
+template <class F>
+static void parallel(int64_t n, F f) {
+#ifdef __APPLE__
+    dispatch_apply_f(size_t(n), DISPATCH_APPLY_AUTO, &f, [](void *g, size_t i) { (*static_cast<F *>(g))(int64_t(i)); });
+#else
+#pragma omp parallel for
+    for (int64_t i = 0; i < n; ++i) f(i);
+#endif
 }
 
 static u64 pow_mod(u64 b, u64 e, u64 m) {
@@ -94,8 +112,7 @@ static void setup() {
 // Element k of vector i is X[i * row_step + k * step].
 static void split(const quad *X, int64_t rows, int64_t K, int64_t row_step, int64_t step, int P,
                   std::vector<double> *residues, std::vector<int> &exponent) {
-#pragma omp parallel for
-    for (int64_t i = 0; i < rows; ++i) {
+    parallel(rows, [&](int64_t i) {
         int largest = 0;
         u64 w[2];
         for (int64_t k = 0; k < K; ++k) {
@@ -126,7 +143,7 @@ static void split(const quad *X, int64_t rows, int64_t K, int64_t row_step, int6
                 }
             }
         }
-    }
+    });
 }
 
 // CRT, then one rounding to nearest even: the integer with residues r, times 2^e
@@ -194,8 +211,7 @@ static void qgemm(Dgemm dgemm, int64_t M, int64_t N, int64_t K, const quad *A, c
     const double t1 = now();
     for (int c = 0; c < PRIMES; ++c) dgemm(101, 111, 111, M, N, K, 1, a[c].data(), K, b[c].data(), N, 0, sum[c].data(), N);
     const double t2 = now();
-#pragma omp parallel for
-    for (int64_t i = 0; i < M; ++i) {
+    parallel(M, [&](int64_t i) {
         for (int64_t j = 0; j < N; ++j) {
             u64 r[PRIMES];
             for (int c = 0; c < PRIMES; ++c) {
@@ -204,7 +220,7 @@ static void qgemm(Dgemm dgemm, int64_t M, int64_t N, int64_t K, const quad *A, c
             }
             C[i * N + j] = reconstruct(r, ea[i] + eb[j] - 2 * P);
         }
-    }
+    });
     seconds[0] = t1 - t0;
     seconds[1] = t2 - t1;
     seconds[2] = now() - t2;
@@ -274,14 +290,13 @@ int main(int argc, char **argv) {
                     flop / best * 1e-9, part[0] * 1e3, part[1] * 1e3, part[2] * 1e3);
         if (N == 512) {
             const double start = now();
-#pragma omp parallel for
-            for (int64_t i = 0; i < N; ++i) {
+            parallel(N, [&](int64_t i) {
                 for (int64_t j = 0; j < N; ++j) {
                     quad x = 0;
                     for (int64_t k = 0; k < N; ++k) x += A[i * N + k] * B[k * N + j];
                     C[i * N + j] = x;
                 }
-            }
+            });
             const double t = now() - start;
             std::printf("          plain __float128 loop: %.0f ms = %.2f GFLOPS\n", t * 1e3, flop / t * 1e-9);
         }

@@ -3,7 +3,8 @@
 //   g++ -O3 -march=native -fopenmp cpu_channel.cpp -o cpu_channel
 //
 // -march selects the kernel: AVX-512 VNNI with 8-bit residues, else 13-bit residues with AVX2 (-march=haswell) or
-// SSE2 (-march=x86-64). -DUSE_13_BITS selects 13-bit residues for AVX-512 VNNI too.
+// SSE2 (-march=x86-64). -DUSE_13_BITS selects 13-bit residues for AVX-512 VNNI too, and -DUSE_8_BITS the 8-bit moduli for
+// AVX2 and SSE2. These have no fast instruction for INT8, so the residues are stored in 16 bits there.
 // Set OMP_NUM_THREADS to the number of cores, not of hardware threads.
 #include <immintrin.h>
 #include <omp.h>
@@ -29,7 +30,7 @@ constexpr int MR = 12, NR = 32;
 #else
 #define NAME "AVX-512 VNNI, 8 bits"
 #define DOT "vpdpbusd"
-#define USE_8_BITS
+#define BYTES
 #endif
 #define ZERO(i, l, r) "vpxord %%zmm" #l ", %%zmm" #l ", %%zmm" #l "\n vpxord %%zmm" #r ", %%zmm" #r ", %%zmm" #r "\n"
 #define LOAD "vmovdqu64 (%[b]), %%zmm30\n vmovdqu64 64(%[b]), %%zmm31\n"
@@ -42,7 +43,11 @@ constexpr int MR = 12, NR = 32;
 #elif defined(__AVX2__)
 constexpr int MR = 6, NR = 16;
 #define ROWS ROWS_6
+#ifdef USE_8_BITS
+#define NAME "AVX2, 8 bits"
+#else
 #define NAME "AVX2, 13 bits"
+#endif
 #define ZERO(i, l, r) "vpxor %%ymm" #l ", %%ymm" #l ", %%ymm" #l "\n vpxor %%ymm" #r ", %%ymm" #r ", %%ymm" #r "\n"
 #define LOAD "vmovdqu (%[b]), %%ymm12\n vmovdqu 32(%[b]), %%ymm13\n"
 #define MULTIPLY(i, l, r) "vpbroadcastd 4*" #i "(%[a]), %%ymm14\n" \
@@ -54,7 +59,11 @@ constexpr int MR = 6, NR = 16;
 #else
 constexpr int MR = 6, NR = 8;
 #define ROWS ROWS_6
+#ifdef USE_8_BITS
+#define NAME "SSE2, 8 bits"
+#else
 #define NAME "SSE2, 13 bits"
+#endif
 #define ZERO(i, l, r) "pxor %%xmm" #l ", %%xmm" #l "\n pxor %%xmm" #r ", %%xmm" #r "\n"
 #define LOAD "movdqu (%[b]), %%xmm12\n movdqu 16(%[b]), %%xmm13\n"
 #define MULTIPLY(i, l, r) "movd 4*" #i "(%[a]), %%xmm14\n pshufd $0, %%xmm14, %%xmm14\n movdqa %%xmm14, %%xmm15\n" \
@@ -64,11 +73,15 @@ constexpr int MR = 6, NR = 8;
     "xmm12", "xmm13", "xmm14", "xmm15"
 #endif
 
-#ifdef USE_8_BITS
+#ifdef BYTES
 // Signed residues of A times unsigned residues of B: the sums fit in 32 bits up to K = 65,793.
 using ElementA = int8_t;
 using ElementB = uint8_t;
 constexpr int MODULUS = 251, CHANNELS = 34, KC = 512, FIRST_B = 0;
+#elif defined(USE_8_BITS)
+using ElementA = int16_t;
+using ElementB = int16_t;
+constexpr int MODULUS = 251, CHANNELS = 34, KC = 512, FIRST_B = -(MODULUS / 2);
 #else
 // Signed residues below 2^12: 128 products fit in 32 bits, then the sums must be reduced.
 using ElementA = int16_t;
@@ -93,7 +106,7 @@ static void kernel(const ElementA *a, const ElementB *b, int32_t *t) {
 // Adds the sums, or for 13 bits a small number with the same remainder. The compiler vectorizes this.
 static void add(const int32_t *t, int32_t *sum) {
     for (int i = 0; i < MR * NR; ++i) {
-#ifdef USE_8_BITS
+#if defined(BYTES) || defined(USE_8_BITS)
         sum[i] += t[i];
 #else
         const float round = 12582912.0f; // 1.5 * 2^23

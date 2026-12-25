@@ -11,15 +11,20 @@ sh docs/roadmap-v2/prototypes/build.sh windows    # .exe files, with MinGW-w64 o
 
 The result is in `build/roadmap-v2/`, including the compiled kernels in `build/roadmap-v2/kernels/`. All `.exe` files build, but nobody has started them on Windows yet.
 
+On a Mac with an Apple chip, `build.sh` needs only Apple's command line tools. It builds `cpu_channel_arm`, `cpu_qgemm` and `metal_bench` there.
+
 ## Programs
 
 | File | What it does |
 | --- | --- |
 | `gpu_kernels.py` | Writes matrix product kernels for one channel: today's dot product, 13-bit integers (signed and unsigned) and FP32, each with tiles of 64, 96 and 128 |
 | `gpu_bench.cpp` | Times these kernels on a GPU and checks the results exactly |
+| `metal_bench.swift` | Kernels written for Apple GPUs in Metal, compared with Apple's own FP32 product |
 | `cpu_channel.cpp` | The same for the CPU, with AVX-512 VNNI, AVX2 or SSE2 |
+| `cpu_channel_arm.cpp` | The same for ARM64, with `smmla`, `sdot` or `smlal` |
 | `cpu_qgemm.cpp` | Complete FP128 products on the CPU, with the same bits as `crtblas` |
 | `fp128_exact_check.py` | Compares FP128 results of the library with exact integers, up to K = 2048 |
+| `soft_quad.hpp` | FP128 numbers for compilers without `__float128`. `soft_quad_check.cpp` compares them with GCC |
 | `moduli.py` | Counts the channels for each kind of multiplier and format, and the products needed for complex numbers |
 
 From the root of the repository:
@@ -38,14 +43,24 @@ python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.so 1080
 
 On Windows, use the `.exe` files and `build/crtblas_eigh.dll`.
 
+On a Mac:
+
+```bash
+cd build/roadmap-v2
+./metal_bench 2048        # N
+./cpu_channel_arm 4 8     # numbers of threads
+./cpu_qgemm /System/Library/Frameworks/Accelerate.framework/Accelerate
+```
+
 ## Patches
 
 | Patch | What it does | Status |
 | --- | --- | --- |
-| `patches/fp128-without-fp64.patch` | [FP128 on GPUs without FP64](../gpus.md#fp128-without-fp64) | Tests pass on four GPUs with FP64 switched off. Not tested on a GPU that really has none |
+| `patches/fp128-without-fp64.patch` | [FP128 on GPUs without FP64](../gpus.md#fp128-without-fp64) | Tests pass on an Apple M2, whose GPU has no FP64, and on four GPUs with FP64 switched off |
+| `patches/no-float128.patch` | Builds the library with compilers that have no `__float128` | Tested on a Mac. For ARM64 Linux it uses `long double`, which is not tested |
 | `patches/dp4a-tile-128.patch` | [128 × 128 tiles](../library.md#choose-the-tile-size) for the dot product | Experiment, not ready: faster for large products, slower for small ones, and two tests with very large K fail if a buffer can only have 128 MB |
 
-They apply to `main` at `26f90d4`, alone or together:
+They apply to `main` at `26f90d4`, alone or together, in any order:
 
 ```bash
 git apply docs/roadmap-v2/prototypes/patches/fp128-without-fp64.patch
@@ -59,8 +74,28 @@ For `feat/khr-coopmat`, add `--3way` to `git apply`.
 Tests with the patches:
 
 - **On real GPUs:** edge cases, buffers, splitting, complex products and FP128, and the exact tests for FP64 and FP128. All pass, for the FP64 patch also on an Intel Iris Plus 655 with `CRTBLAS_ALLOW_SOFT_DP4A=1`.
-- **`make check` on Mesa's CPU driver, with both patches:** everything passes except `check-edge` and `check-zgemm`. Both pass with the FP64 patch alone, so the cause is the tile patch.
+- **On an Apple M2, with the first two patches:** the exact FP128 tests, and the edge cases with the same bits as on a GTX 1080. `test_qgemm.cpp` itself needs `__float128`, so its calls were recorded on the GTX 1080 and repeated on the Mac.
+- **`make check` on Mesa's CPU driver, with the FP64 patch and the tile patch:** everything passes except `check-edge` and `check-zgemm`. Both pass with the FP64 patch alone, so the cause is the tile patch.
 - **Not run:** `check-eigen`, `check-python` and `check-julia`, because LAPACK, numpy-quaddtype and Julia were missing.
+
+## The library on a Mac
+
+It needs [MoltenVK](https://github.com/KhronosGroup/MoltenVK/releases), which translates Vulkan to Metal. These steps were tested with version 1.4.2.
+
+```bash
+git apply docs/roadmap-v2/prototypes/patches/fp128-without-fp64.patch docs/roadmap-v2/prototypes/patches/no-float128.patch
+make build/spv_embed.hpp      # needs glslangValidator. The file can also come from another computer
+
+# with MoltenVK-macos.tar unpacked next to the repository
+M=$(cd ../MoltenVK/MoltenVK && pwd)
+clang++ -O3 -std=c++17 -Iinclude -Ibuild -I$M/include -dynamiclib src/crtblas.cpp $M/dynamic/dylib/macOS/libMoltenVK.dylib \
+  -Wl,-rpath,$M/dynamic/dylib/macOS -o build/libcrtblas.dylib
+
+export CRTBLAS_ALLOW_SOFT_DP4A=1      # the driver emulates the dot product
+python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.dylib M2      # needs NumPy
+```
+
+`build/roadmap-v2/cpu_qgemm` can compare its bits with this library as well.
 
 ## Results
 
@@ -69,6 +104,7 @@ Tests with the patches:
 | `results/gpu-channel.txt` | Speed of all GPU kernels, also at the largest K and for small N |
 | `results/cpu.txt` | Speed of the CPU kernels and of complete products |
 | `results/iris-plus-655.txt` | Everything that was measured on the second computer |
+| `results/apple-m2.txt` | Everything that was measured on the Mac |
 | `results/patches.txt` | Both patches compared with `main` |
 | `results/fp128-exact-check.txt` | Exact check of FP128, with and without FP64 |
 | `results/moduli.txt` | Output of `moduli.py` |
@@ -81,3 +117,5 @@ Tests with the patches:
 - **System:** Ubuntu 22.04 with Linux 6.8
 
 Second computer: Core i5-8279U (4 cores, 2018) with Intel Iris Plus Graphics 655, Ubuntu 24.04 with Linux 6.8 and Mesa 25.2.8.
+
+Mac: Apple M2 with 4 fast and 4 small CPU cores and 10 GPU cores, macOS 27.3, Apple clang 21, MoltenVK 1.4.2.

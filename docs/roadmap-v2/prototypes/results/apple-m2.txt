@@ -1,0 +1,84 @@
+Third computer: Apple M2 (4 fast and 4 small cores, GPU with 10 cores), macOS 27.3, Apple clang 21.0.0, MoltenVK 1.4.2.
+Library: main at 26f90d4 with patches/fp128-without-fp64.patch and patches/no-float128.patch, and CRTBLAS_ALLOW_SOFT_DP4A=1.
+tests/test_qgemm.cpp needs __float128 and does not compile there. A small program took its place: for the edge cases, it
+repeats the calls that the real test made on a GTX 1080 and compares every bit.
+
+== Edge cases of tests/test_qgemm.cpp, recorded on the GTX 1080 and repeated on this GPU, and tests/verify_f128_all_gpus.py
+Apple M2: FP64 0, INT64 1, dot product 1/1
+  edge cases: 0 of 8 calls differ from the GTX 1080 in a bit, the status or the flags (3937 numbers, 1 calls with alpha or beta)
+  crtblas_dgemm: status 1, C unchanged
+
+--- Verifying FP128 on device: M2 ---
+Apple M2: FP64 0, INT64 1, dot product 1/1
+  FP128 Oracle (48x40x96): raw_i32_mismatches=0/65280, f128_raw_128bit_mismatches=0/1920, cancel=(0,0), rational_err(2^-113)=0.1808
+Apple M2: FP64 0, INT64 1, dot product 1/1
+  FP128 Oracle (20x37x40): raw_i32_mismatches=0/25160, f128_raw_128bit_mismatches=0/740, cancel=(0,0), rational_err(2^-113)=0.3774
+Apple M2: FP64 0, INT64 1, dot product 1/1
+  FP128 Oracle (20x38x40): raw_i32_mismatches=0/25840, f128_raw_128bit_mismatches=0/760, cancel=(0,0), rational_err(2^-113)=0.2919
+Apple M2: FP64 0, INT64 1, dot product 1/1
+  FP128 Oracle (20x39x40): raw_i32_mismatches=0/26520, f128_raw_128bit_mismatches=0/780, cancel=(0,0), rational_err(2^-113)=0.2663
+
+ALL DEVICES FP128 128-BIT BIT-EXACT PASS!
+
+== fp128_exact_check.py build/libcrtblas.dylib M2
+129 x 97 x 211:  M2: 0 of 60 wrong
+200 x 150 x 512:  M2: 0 of 60 wrong
+200 x 150 x 2048:  M2: 0 of 60 wrong
+64 x 64 x 2000:  M2: 0 of 60 wrong
+
+== metal_bench 2048
+Apple M2, N = K = 2048
+Peak rates of multiply-adds, in TMAC/s:
+  FP32: 1.54
+  INT16 x INT16 + INT32: 0.44
+  INT32: 0.44
+Apple's FP32 product: 6.45 ms = 1.33 TMAC/s (best 1.34)
+  fp32 tile 32x32: 8.86 ms = 0.97 TMAC/s (best 0.97) -> 26 channels: 75 FP128 GFLOPS (0 of 1054 wrong)
+  fp32 tile 24x24: 10.44 ms = 0.82 TMAC/s (best 0.82) -> 26 channels: 63 FP128 GFLOPS (0 of 1054 wrong)
+  fp32 tile 32x16: 11.02 ms = 0.78 TMAC/s (best 0.78) -> 26 channels: 60 FP128 GFLOPS (0 of 1054 wrong)
+  int13 tile 32x32: 39.29 ms = 0.22 TMAC/s (best 0.22) -> 20 channels: 22 FP128 GFLOPS (0 of 1054 wrong)
+  int13 tile 24x24: 47.27 ms = 0.18 TMAC/s (best 0.18) -> 20 channels: 18 FP128 GFLOPS (0 of 1054 wrong)
+  int13 tile 32x16: 47.60 ms = 0.18 TMAC/s (best 0.18) -> 20 channels: 18 FP128 GFLOPS (0 of 1054 wrong)
+
+== cpu_channel_arm 4 8
+smmla,  8 bits, N = 1024, 4 threads:  2.11 ms per channel = 0.51 TMAC/s (best 0.69). 34 channels:  30 FP128 GFLOPS for this step alone (0 of 300 wrong)
+sdot,   8 bits, N = 1024, 4 threads:  1.51 ms per channel = 0.71 TMAC/s (best 0.71). 34 channels:  42 FP128 GFLOPS for this step alone (0 of 300 wrong)
+smlal, 13 bits, N = 1024, 4 threads:  6.95 ms per channel = 0.15 TMAC/s (best 0.15). 20 channels:  15 FP128 GFLOPS for this step alone (0 of 300 wrong)
+smmla,  8 bits, N = 2048, 4 threads: 11.80 ms per channel = 0.73 TMAC/s (best 0.73). 34 channels:  43 FP128 GFLOPS for this step alone (0 of 300 wrong)
+sdot,   8 bits, N = 2048, 4 threads: 11.39 ms per channel = 0.75 TMAC/s (best 0.75). 34 channels:  44 FP128 GFLOPS for this step alone (0 of 300 wrong)
+smlal, 13 bits, N = 2048, 4 threads: 53.63 ms per channel = 0.16 TMAC/s (best 0.16). 20 channels:  16 FP128 GFLOPS for this step alone (0 of 300 wrong)
+smmla,  8 bits, N = 1024, 8 threads:  1.16 ms per channel = 0.92 TMAC/s (best 0.93). 34 channels:  54 FP128 GFLOPS for this step alone (0 of 300 wrong)
+sdot,   8 bits, N = 1024, 8 threads:  1.15 ms per channel = 0.93 TMAC/s (best 0.96). 34 channels:  55 FP128 GFLOPS for this step alone (0 of 300 wrong)
+smlal, 13 bits, N = 1024, 8 threads:  5.03 ms per channel = 0.21 TMAC/s (best 0.21). 20 channels:  21 FP128 GFLOPS for this step alone (0 of 300 wrong)
+smmla,  8 bits, N = 2048, 8 threads:  8.69 ms per channel = 0.98 TMAC/s (best 0.99). 34 channels:  58 FP128 GFLOPS for this step alone (0 of 300 wrong)
+sdot,   8 bits, N = 2048, 8 threads:  8.41 ms per channel = 1.02 TMAC/s (best 1.03). 34 channels:  60 FP128 GFLOPS for this step alone (0 of 300 wrong)
+smlal, 13 bits, N = 2048, 8 threads: 39.16 ms per channel = 0.22 TMAC/s (best 0.22). 20 channels:  22 FP128 GFLOPS for this step alone (0 of 300 wrong)
+
+== cpu_qgemm with Accelerate, first compared with the GPU
+CPU and M2: 0 of 76609 results have different bits
+N =  512:   22.7 ms =  11.8 GFLOPS (split 7.3, products 11.4, reconstruction 4.0 ms)
+          plain __float128 loop: 770 ms = 0.35 GFLOPS
+N = 1024:  127.3 ms =  16.9 GFLOPS (split 33.5, products 78.2, reconstruction 15.6 ms)
+N = 2048:  933.2 ms =  18.4 GFLOPS (split 163.4, products 706.8, reconstruction 63.0 ms)
+
+== Complete FP128 products with crtblas through MoltenVK, dot product emulated, 5 runs
+Apple M2: FP64 0, INT64 1, dot product 1/1
+  N =  256: median     4.3 ms =   7.8 GFLOPS, best     4.2 ms =   7.9 GFLOPS
+  N =  512: median    27.3 ms =   9.8 GFLOPS, best    27.3 ms =   9.8 GFLOPS
+  N = 1024: median   200.9 ms =  10.7 GFLOPS, best   200.8 ms =  10.7 GFLOPS
+  N = 2048: median  1549.8 ms =  11.1 GFLOPS, best  1549.4 ms =  11.1 GFLOPS
+
+== Kernels of gpu_kernels.py through MoltenVK: gpu_bench M2 kernels 2048 2048
+Apple M2, N = M = 2048, K = 2048
+  dp4a tile  64:   44.34 ms =   0.19 TMAC/s -> FP64    24, FP128    11 GFLOPS (0 of 1330 wrong, 8 runs)
+  dp4a tile  96:   38.61 ms =   0.22 TMAC/s -> FP64    28, FP128    13 GFLOPS (0 of 1330 wrong, 10 runs)
+  dp4a tile 128:   32.74 ms =   0.26 TMAC/s -> FP64    33, FP128    15 GFLOPS (0 of 1330 wrong, 11 runs)
+  mads tile  64:   21.80 ms =   0.39 TMAC/s -> FP64    79, FP128    39 GFLOPS (0 of 1330 wrong, 17 runs)
+  mads tile  96:   29.51 ms =   0.29 TMAC/s -> FP64    58, FP128    29 GFLOPS (0 of 1330 wrong, 12 runs)
+  mads tile 128:   31.06 ms =   0.28 TMAC/s -> FP64    55, FP128    28 GFLOPS (0 of 1330 wrong, 12 runs)
+  madu tile  64:   22.03 ms =   0.39 TMAC/s -> FP64    78, FP128    39 GFLOPS (0 of 1330 wrong, 16 runs)
+  madu tile  96:   30.37 ms =   0.28 TMAC/s -> FP64    57, FP128    28 GFLOPS (0 of 1330 wrong, 12 runs)
+  madu tile 128:   34.63 ms =   0.25 TMAC/s -> FP64    50, FP128    25 GFLOPS (0 of 1330 wrong, 11 runs)
+  fp32 tile  64:   20.02 ms =   0.43 TMAC/s -> FP64    66, FP128    33 GFLOPS (0 of 1330 wrong, 18 runs)
+  fp32 tile  96:   19.21 ms =   0.45 TMAC/s -> FP64    69, FP128    34 GFLOPS (0 of 1330 wrong, 19 runs)
+  fp32 tile 128:   26.49 ms =   0.32 TMAC/s -> FP64    50, FP128    25 GFLOPS (0 of 1330 wrong, 14 runs)

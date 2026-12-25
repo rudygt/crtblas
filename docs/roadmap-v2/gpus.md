@@ -52,7 +52,7 @@ From the source code of Mesa 27.0.0-devel:
 | Apple M1 and M2 | HoneyKrisp | FP64 and fast dot product |
 | Raspberry Pi 5 | V3DV | FP64 and 64-bit integers |
 
-The Steam Deck should work today (not tested).
+The Steam Deck should work today (not tested). For Apple's own system, see [Macs](other-hardware.md#macs).
 
 ## FP128 without FP64
 
@@ -64,15 +64,17 @@ The Steam Deck should work today (not tested).
 - returns `CRTBLAS_ERR_FALLBACK` from the FP64 functions on such GPUs and leaves C unchanged
 - adds `CRTBLAS_TEST_NO_FP64=1`, which treats every GPU as if it had no FP64. This makes the new path testable on any GPU.
 
-With this switch, the exact FP128 tests and the FP128 edge cases pass on an RTX 4070 Ti SUPER, a GTX 1080, the graphics unit of a Ryzen 7000 and an Intel Iris Plus 655. The eigensolver was checked on the second and the third. The speed is the same on the NVIDIA cards. The Ryzen graphics get slightly faster, from 18.1 to 19.1 GFLOPS at N = 1024.
+**Tested on a GPU without FP64:** on an Apple M2, through MoltenVK, all FP128 edge cases and exact tests pass, and so does the comparison with exact integers up to K = 2048. `crtblas_dgemm` returns `CRTBLAS_ERR_FALLBACK` there and leaves C unchanged.
+
+With the switch, the exact FP128 tests and the FP128 edge cases also pass on an RTX 4070 Ti SUPER, a GTX 1080, the graphics unit of a Ryzen 7000 and an Intel Iris Plus 655. The eigensolver was checked on the second and the third. The speed is the same on the NVIDIA cards. The Ryzen graphics get slightly faster, from 18.1 to 19.1 GFLOPS at N = 1024.
 
 Still to do:
 
-1. Test on a real GPU without FP64. The Iris Plus 655 has FP64, so it only shows that the shaders work with Intel's Linux driver.
+1. Test with Intel's Windows driver on an Iris Xe, UHD 7xx or Arc A-series. These are the GPUs that gain the most, and no such computer was available. With Intel's Linux driver, the shaders work on the Iris Plus 655.
 2. `usable` in `python/crtblas/__init__.py` and `julia/src/CrtBLAS.jl` still asks for FP64. Users will want to see FP64 and FP128 separately.
 3. Update the requirements in the main `README.md`.
 4. [Limit the time of one GPU job](library.md#limit-the-time-of-one-gpu-job), because many of these GPUs are slow.
-5. For Snapdragon and small boards, build for ARM64. `src/crtblas.cpp` and `examples/fp128_eigen.hpp` use `__float128`, which GCC does not have on ARM. On ARM64 Linux, `long double` is the same format.
+5. For Snapdragon and small boards, build for ARM64. `src/crtblas.cpp` and `examples/fp128_eigen.hpp` use `__float128`, which GCC does not have on ARM. [`no-float128.patch`](prototypes/patches/no-float128.patch) replaces it in the library: with `long double` on ARM64 Linux (not tested), and with a small class on Macs (tested).
 
 **Expected speed (estimated).** FP128, matrix product step only: 50 to 120 GFLOPS on Iris Xe with 96 units and 400 to 1000 on an Arc A770. This assumes 20 to 50% of the peak INT8 rate. The three tested GPUs with a fast dot product reach 19 to 65%. The only Intel GPU tested so far stays below 20% of its peak with similar kernels, so the lower numbers are more likely.
 
@@ -80,12 +82,13 @@ Still to do:
 
 A driver with Vulkan 1.3 can compute the INT8 dot product even if the GPU has no instruction for it. It then uses several ordinary instructions. `query_device_info` refuses such GPUs, unless `CRTBLAS_ALLOW_SOFT_DP4A=1` is set, which exists for tests on Mesa's CPU driver.
 
-On an Intel Iris Plus 655 (2018), all tests pass with this setting. The speed of complete products at N = 1024:
+On an Intel Iris Plus 655 (2018) and an Apple M2, all tests pass with this setting. The speed of complete products at N = 1024:
 
-| Format | `crtblas` with the emulated dot product | Without `crtblas` |
-| --- | --- | --- |
-| FP128 | 4.4 GFLOPS | 0.2 GFLOPS, plain `__float128` loop on all cores |
-| FP64 | 10 GFLOPS | 57 GFLOPS, the GPU's own FP64 |
+| GPU | Format | `crtblas` with the emulated dot product | Without `crtblas` |
+| --- | --- | --- | --- |
+| Apple M2 | FP128 | 11 GFLOPS | 0.35 GFLOPS, plain loop on all cores |
+| Iris Plus 655 | FP128 | 4.4 GFLOPS | 0.2 GFLOPS, plain `__float128` loop on all cores |
+| Iris Plus 655 | FP64 | 10 GFLOPS | 57 GFLOPS, the GPU's own FP64 |
 
 So these GPUs should be accepted for FP128, but not for FP64, and the automatic choice should prefer every other GPU. That takes only a few lines and no new kernels. It would open all GPUs in the tables above that miss only the fast dot product.
 
@@ -101,6 +104,7 @@ A GPU without the INT8 dot product can still multiply and add ordinary integers.
 | RTX 4070 Ti SUPER, without its matrix units | 2149 / 1011 | 2325 / 1094 | 1522 / 761 | 1121 / 561 |
 | Graphics of a Ryzen 7000 (2 units) | 61 / 29 | 91 / 43 | 32 / 16 | 21 / 11 |
 | Intel Iris Plus 655 | 11 / 5, emulated | 11 / 5, emulated | 15 / 8 | 13 / 7 |
+| Apple M2, through MoltenVK | 24 / 11, emulated | 33 / 15, emulated | 79 / 39 | 69 / 34 |
 
 All kernels gave exact results. On the first three GPUs, the integer kernels were also checked at the largest K of the library.
 
@@ -130,7 +134,7 @@ These estimates can be far off, as the Iris Plus shows. Run `gpu_bench` on a rea
 6. **Choice of the kernel.** Time each kernel when the GPU is opened and keep the fastest. `coopmat_is_faster` on `feat/khr-coopmat` does this for two kernels. An environment variable should force each kernel for tests.
 7. **No Vulkan 1.3.** Only the dot product needs it. Compile the new shaders with `--target-env vulkan1.1`, and use the Vulkan 1.3 structures only if the driver has them. This adds the Radeon HD 7000 and GeForce GTX 700 on Windows.
 
-On Apple M1 and M2, try the FP32 kernel too. Their GPUs are strong in FP32: estimated 45 GFLOPS in FP128 on an M1 and 180 on an M1 Max.
+Apple GPUs need a different kernel, because their integer multiply-adds are slow. See [Macs](other-hardware.md#macs).
 
 ### How to test it
 

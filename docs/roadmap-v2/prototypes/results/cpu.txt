@@ -16,3 +16,9 @@ N =  512:   37.4 ms =   7.2 GFLOPS (split 2.4, products 25.9, reconstruction 9.1
           plain __float128 loop: 381 ms = 0.71 GFLOPS
 N = 1024:  105.9 ms =  20.3 GFLOPS (split 10.3, products 75.3, reconstruction 20.3 ms)
 N = 2048:  604.7 ms =  28.4 GFLOPS (split 74.2, products 470.5, reconstruction 60.0 ms)
+
+== The 8-bit moduli with AVX2 and SSE2: cpu_channel_avx2_8 and cpu_channel_sse2_8, 8 threads
+AVX2, 8 bits, N = 1024, 8 threads: 1.72 ms per channel = 0.63 TMAC/s. 34 channels: 37 FP128 GFLOPS for this step alone (0 of 300 wrong)
+AVX2, 8 bits, N = 2048, 8 threads: 10.12 ms per channel = 0.85 TMAC/s. 34 channels: 50 FP128 GFLOPS for this step alone (0 of 300 wrong)
+SSE2, 8 bits, N = 1024, 8 threads: 2.67 ms per channel = 0.40 TMAC/s. 34 channels: 24 FP128 GFLOPS for this step alone (0 of 300 wrong)
+SSE2, 8 bits, N = 2048, 8 threads: 21.83 ms per channel = 0.39 TMAC/s. 34 channels: 23 FP128 GFLOPS for this step alone (0 of 300 wrong)
