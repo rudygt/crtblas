@@ -45,7 +45,7 @@ python3 docs/roadmap-v2/prototypes/bigint_check.py flint 2048 1024 16      # N, 
 python3 docs/roadmap-v2/prototypes/solve_check.py 1080 conditioned         # or named, scaled, singular. Needs python-flint
 ```
 
-`solve_check.py` needs the Python package from the branch `python-solve`.
+`solve_check.py` needs the Python package from the branch `python-solve` ([pull request #22](https://github.com/rudygt/crtblas/pull/22)).
 
 `cpu_qgemm` works with the OpenBLAS file from the folder `numpy.libs` next to an installed NumPy. On Linux, add this folder to `LD_LIBRARY_PATH`, because the file can need others from there.
 
@@ -72,7 +72,9 @@ cd build/roadmap-v2
 | `solver_bench.jl` | Compares `refine.jl` with LU in FP128 on the CPU |
 | `other_methods.jl` | Compares the methods of the package that need more digits with those that don't |
 | `spheroid.jl` | Calculates the [flat particles](../users.md#fp128-doubles-the-size) that don't work in pytmatrix |
+| `many_particles.jl` | Calculates such particles in several processes at the same time |
 | `rustmatrix_test.py` | The same particles in rustmatrix, a port of pytmatrix to Rust |
+| `make_nasa.py` | Builds [NASA's Fortran programs](../users.md#how-fast-it-is) in FP64 and FP128 as command line tools |
 
 From the root of the repository, with Julia 1.10 or later:
 
@@ -88,7 +90,16 @@ julia -t 16 --project=../../../../build/light particle.jl 1080 20 40 60 400     
 julia -t 16 --project=../../../../build/light solver_bench.jl 1080 100 640        # GPU, order, points
 julia -t 16 --project=../../../../build/light other_methods.jl 10 60 400 320 50,60,72 60
 julia -t 16 --project=../../../../build/light spheroid.jl 1080 64,128 20:44:200    # GPU, number types, size:order:points
+julia --project=../../../../build/light many_particles.jl 1080 8 2 2 30:61:246     # GPU or cpu, processes, then threads and particles for each
 python3 rustmatrix_test.py                                                         # after pip install rustmatrix
+```
+
+NASA's programs are not in this repository. `make_nasa.py` needs gfortran and six files from [NASA's page](https://www.giss.nasa.gov/staff/mmishchenko/tmatrix/), which are listed in the script:
+
+```bash
+python3 make_nasa.py ../../../../build/nasa-files ../../../../build/nasa gfortran    # downloaded files, output folder, compiler
+ulimit -s unlimited
+../../../../build/nasa/amplq 30 3 1.311 0.001 2       # FP128: size, axis ratio, refractive index, accuracy, NDGS
 ```
 
 ## Patches
@@ -148,12 +159,12 @@ python3 docs/roadmap-v2/prototypes/fp128_exact_check.py build/libcrtblas.dylib M
 | `results/fp128-exact-check.txt` | Exact check of FP128, with and without FP64 |
 | `results/moduli.txt` | Output of `moduli.py` |
 | `results/bigint.txt` | Products of big integers on two GPUs and with FLINT |
-| `results/light-scattering.txt` | Everything that was measured with TransitionMatrices.jl and rustmatrix |
+| `results/light-scattering.txt` | Everything that was measured with TransitionMatrices.jl, rustmatrix and NASA's programs |
 | `results/solve.txt` | Accuracy and speed of `crtblas.solve` |
 
 ## Test system
 
-- **CPU:** Ryzen 7 7800X3D with 8 cores, GCC 11.4, OpenBLAS 0.3.20, FLINT 3.6.0 (python-flint 0.9.0), Julia 1.13.5
+- **CPU:** Ryzen 7 7800X3D with 8 cores, GCC and gfortran 11.4, OpenBLAS 0.3.20, FLINT 3.6.0 (python-flint 0.9.0), Julia 1.13.5
 - **GPUs:** RTX 4070 Ti SUPER, GTX 1080 limited to 150 W, and the graphics unit of the CPU (2 compute units, called RAPHAEL in the results)
 - **Drivers:** NVIDIA 580.196.07, Mesa RADV 23.2.1
 - **System:** Ubuntu 22.04 with Linux 6.8

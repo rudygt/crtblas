@@ -141,3 +141,68 @@ size 22: PanicException: NGAUSS exceeds NPNG1 = 300. 5.04 s
 size 25: PanicException: NGAUSS exceeds NPNG1 = 300. 4.53 s
 size 30: PanicException: NGAUSS exceeds NPNG1 = 300. 4.23 s
 size 40: PanicException: NGAUSS exceeds NPNG1 = 300. 3.99 s
+
+== NASA's programs, built with make_nasa.py and gfortran 11.4: the same spheroids of ice with axis ratio 3
+amplq_original gives the matrices that NASA prints in the file amplq.lp.f, digit for digit.
+
+FP128 on one core, alone on the computer (amplq <size> 3 1.311 0.001 2):
+size 10:  0.36 s in total. NMAX  22, NGAUSS  45. Scattered:  1205.720211     differs from removed light by 0.2E-06. S_vv -10.140 +25.727i, S_hh -10.678 +29.755i. Search for the order 0.10 s, T-matrix 0.26 s
+size 20:  4.60 s in total. NMAX  42, NGAUSS  85. Scattered:  3315.626729     differs from removed light by 0.1E-06. S_vv 13.914 +175.384i, S_hh -3.389 +187.367i. Search for the order 1.18 s, T-matrix 3.42 s
+size 30: 19.77 s in total. NMAX  61, NGAUSS 123. Scattered:  8044.826847     differs from removed light by 0.2E-06. S_vv -57.049 +412.799i, S_hh -77.185 +404.320i. Search for the order 4.91 s, T-matrix 14.85 s
+
+FP128, several of these at the same time:
+size 32: NMAX 64, NGAUSS 129. Scattered: 9188.853011 differs from removed light by 0.7E-06. S_vv -84.098 +450.422i, S_hh -97.676 +443.427i. Search for the order 6.17 s, T-matrix 18.47 s
+size 34: NMAX 68, NGAUSS 137. Scattered: 10284.31339 differs from removed light by 0.5E-06. S_vv -91.300 +480.789i, S_hh -94.273 +489.662i. Search for the order 7.65 s, T-matrix 23.44 s
+size 36: NMAX 73, NGAUSS 147. Scattered: 11251.93803 differs from removed light by 0.1E-06. S_vv -95.251 +517.039i, S_hh -111.548 +532.184i. Search for the order 10.29 s, T-matrix 30.80 s
+size 38: NMAX 76, NGAUSS 153. Scattered: 12215.16870 differs from removed light by 0.3E-06. S_vv -51.566 +591.398i, S_hh -77.521 +590.336i. Search for the order 12.00 s, T-matrix 35.96 s
+size 40, accuracy 0.01: WARNING: W IS GREATER THAN 1. NMAX 69, NGAUSS 139. Scattered: 13040.05711 differs from removed light by 0.9E-02. S_vv -66.695 +717.169i, S_hh -94.093 +706.750i
+size 40, order 76: NMAX 76, NGAUSS 153. Scattered: 13320.60062 differs from removed light by 0.4E-04. S_vv -82.964 +697.507i, S_hh -104.166 +691.283i
+size 40, order 84: NMAX 84, NGAUSS 169. Scattered: 13891.15340 differs from removed light by 0.4E-01. S_vv -82.785 +699.631i, S_hh -103.109 +691.498i
+
+FP64 (ampld <size> 3 1.311 0.001 2, and the same with 4 instead of 2):
+size 10: NMAX 22, NGAUSS 45. Scattered: 1205.720211 differs from removed light by 0.2E-06. S_vv -10.140 +25.727i, S_hh -10.678 +29.755i
+size 20: CONVERGENCE IS NOT OBTAINED FOR NPN1=100.  EXECUTION TERMINATED
+size 30: CONVERGENCE IS NOT OBTAINED FOR NPN1=100.  EXECUTION TERMINATED
+
+FP128, many processes at the same time, with the order given (amplq 30 3 1.311 10 2 61, and order 76 for size 38):
+ 8 at once, size 30: 2.01 s for each. Scattered: 8044.826847
+16 at once, size 30: 1.21 s for each. Scattered: 8044.826847
+16 at once, size 38: 2.84 s for each. Scattered: 12215.16870
+
+== spheroid.jl with the orders and points of NASA's program, 16 threads
+GTX 1080, one run:
+size 10, order 22, FP128, crtblas   0.15 s. Scattered: 1205.720211     differs from removed light by 2e-07. S_vv -10.140+25.727i, S_hh -10.678+29.755i
+    of it 0.07 s for 433 products on the GPU
+size 10, order 22, FP128            0.13 s. Scattered: 1205.720211     differs from removed light by 2e-07. S_vv -10.140+25.727i, S_hh -10.678+29.755i
+size 20, order 42, FP128, crtblas   0.65 s. Scattered: 3315.626729     differs from removed light by 1e-07. S_vv 13.914+175.384i, S_hh -3.389+187.367i
+    of it 0.18 s for 812 products on the GPU
+size 20, order 42, FP128            1.31 s. Scattered: 3315.626729     differs from removed light by 1e-07. S_vv 13.914+175.384i, S_hh -3.389+187.367i
+size 30, order 61, FP128, crtblas   1.94 s. Scattered: 8044.826847     differs from removed light by 2e-07. S_vv -57.049+412.799i, S_hh -77.185+404.320i
+    of it 0.41 s for 1205 products on the GPU
+size 30, order 61, FP128            5.31 s. Scattered: 8044.826847     differs from removed light by 2e-07. S_vv -57.049+412.799i, S_hh -77.185+404.320i
+GTX 1080, best of 3 runs of an earlier version of the script:
+size 10, order 22: 0.13 s, of it 0.06 s for 433 products on the GPU. Scattered: 1205.720211
+size 20, order 42: 0.62 s, of it 0.16 s for 812 products on the GPU. Scattered: 3315.626729
+size 30, order 61: 1.88 s, of it 0.36 s for 1205 products on the GPU. Scattered: 8044.826847
+RTX 4070 Ti SUPER, the same:
+size 10, order 22: 0.10 s, of it 0.03 s for 433 products on the GPU. Scattered: 1205.720211
+size 20, order 42: 0.58 s, of it 0.11 s for 812 products on the GPU. Scattered: 3315.626729
+size 30, order 61: 2.02 s, of it 0.46 s for 1205 products on the GPU. Scattered: 8044.826847
+
+== many_particles.jl: several processes at the same time
+1080: 8 processes with 2 threads, 16 particles, 30:61:246: 0.41 s for each. Scattered: 8044.826847
+cpu: 8 processes with 2 threads, 16 particles, 30:61:246: 1.31 s for each. Scattered: 8044.826847
+With an earlier version of the script:
+1080: 8 processes with 2 threads, 16 particles, 30:61:246: 0.41 s for each
+1080: 16 processes with 1 threads, 16 particles, 30:61:246: 0.36 s for each
+cpu: 8 processes with 2 threads, 16 particles, 30:61:246: 1.30 s for each
+cpu: 16 processes with 1 threads, 16 particles, 30:61:246: 1.03 s for each
+4070: 8 processes with 2 threads, 16 particles, 30:61:246: 0.33 s for each
+4070: 8 processes with 2 threads, 24 particles, 30:61:246: 0.31 s for each. GPU while working: 36% busy, 54 W (highest values: 77%, 59 W)
+4070: 16 processes with 1 threads, 16 particles, 30:61:246: 0.27 s for each. GPU while working: 52% busy, 48 W (highest values: 86%, 69 W)
+4070: 8 processes with 2 threads, 16 particles, 38:76:306: 0.62 s for each
+All results have the same digits as those of NASA's program.
+
+== One large product for comparison: FP128 with N = 4096, without transfers
+RTX 4070 Ti SUPER: 38 ms, 3.59 TFLOPS
+GTX 1080:         537 ms, 0.26 TFLOPS, same bits

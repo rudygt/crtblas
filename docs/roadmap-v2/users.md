@@ -81,12 +81,26 @@ How the correct values are known: this ice absorbs nothing, so a particle has to
 
 For the largest particle, FP128 takes 18 seconds, and 8 with `crtblas` and a GTX 1080.
 
+### How fast it is
+
+NASA's FP128 program needs no GPU. It was built with GCC's Fortran compiler and compared on the particle of size 30, with the same order and the same number of points for all. Every program gives the same result to 10 digits. Time for each particle, on a Ryzen 7 7800X3D with 8 cores. For 16 at once, it is the total time divided by 16:
+
+| | One alone | 16 at once |
+| --- | --- | --- |
+| NASA's program | 15 s, on one core | 1.21 s |
+| TransitionMatrices.jl | 5.3 s | 1.03 s |
+| With `crtblas` and a GTX 1080 | 1.9 s | 0.36 s |
+| With `crtblas` and an RTX 4070 Ti SUPER | 2.0 s | 0.27 s |
+
+- **Without a GPU, NASA's FP128 program is already a good answer.** It works up to size 38, while its FP64 version already stops with an error at size 20. It also finds the right order on its own, which takes a third longer than in the table. At size 40 this search fails, and the best result with a fixed order is 0.1% off.
+- **With a GPU, `crtblas` is about 3 to 4.5 times faster** than NASA's program on all cores. At size 38, the RTX 4070 Ti SUPER needs 0.62 seconds for each particle, and NASA's program 2.84.
+- **The CPU is the limit, not the GPU.** Of the 2 seconds for one particle, the GPUs work for less than half a second. With 16 at once, the RTX 4070 Ti SUPER is still only about half busy. So a new program should prepare its matrices with as little work on the CPU as possible.
+
 ### The plan
 
-1. **Publish the [solver](library.md#linear-systems-in-fp128)** with the next version of the Python package. It is finished.
-2. **Time NASA's program in FP128** for the particles in the table. It was not tested here. If it is fast enough, `crtblas` is not needed for them.
-3. **Write a small program in Python** that calculates spheroids and cylinders in FP128, with products and linear systems from `crtblas`. It should take the same inputs as pytmatrix, so that people can use it without learning anything new. The table above and rustmatrix are there to check it.
-4. **Then show it** to the people in issues 10 and 28, and to the author of rustmatrix. That program could switch to FP128 for particles that don't work in FP64.
+1. **Publish the [solver](library.md#linear-systems-in-fp128)** with the next version of the Python package. It is finished and waits in [pull request #22](https://github.com/rudygt/crtblas/pull/22).
+2. **Write a small program in Python** that calculates spheroids and cylinders in FP128, with products and linear systems from `crtblas`. It should take the same inputs as pytmatrix, so that people can use it without learning anything new. The tables above, rustmatrix and NASA's program are there to check it.
+3. **Then show it** to the people in issues 10 and 28, and to the author of rustmatrix. That program could switch to FP128 for particles that don't work in FP64. For people without a GPU, mention NASA's FP128 program as well.
 
 ## How many programs are there?
 

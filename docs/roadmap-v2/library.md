@@ -78,22 +78,25 @@ They need no new GPU code. FP64 gives a rough solution, an FP128 product shows w
 
 ### In Python
 
-`crtblas.solve(a, b)` works like `numpy.linalg.solve`, but in FP128. It is finished on the branch `python-solve`, with tests and documentation, but this branch is not on GitHub yet.
+`crtblas.solve(a, b)` works like `numpy.linalg.solve`, but in FP128. It is finished, with tests and documentation, and waits in [pull request #22](https://github.com/rudygt/crtblas/pull/22).
 
 - **All digits are right.** An ordinary solver loses more digits the closer a matrix is to a singular one (the higher its condition number). This one doesn't, because it knows exactly what is still missing. Most digits cancel in `b - a @ x`, so FP128 would normally be too short for that. But the library adds up exactly and rounds only once, so it is enough to compute the difference as one product: `[a, b] @ [-x, 1]`.
 - **FP64 may fail completely.** Above a condition number of about 10¹⁶, no digit of the FP64 inverse is right. But multiplying the matrix by it makes the condition number up to 10¹⁶ times smaller, and this can be repeated ([Rump 2009](https://doi.org/10.1007/BF03186534)). `solve` works up to a condition number of about 10³⁰ and reports an error above that.
 
-[`solve_check.py`](prototypes/solve_check.py) compared 1,904 solutions with FLINT at 2500 bits. The largest error is 3.6 × 10⁻³⁴, and errors above 3 × 10⁻³⁴ only occur for condition numbers of 10³¹ and 10³². `solve` also refused all of 400 matrices that are exactly singular.
+[`solve_check.py`](prototypes/solve_check.py) compared 1,904 solutions with FLINT at 2500 bits. The largest error is 3.2 × 10⁻³⁴, and errors above 3 × 10⁻³⁴ only occur for a condition number of 10³². `solve` also refused all of 400 matrices that are exactly singular.
 
 Time for one system with a condition number of 10²⁰, including transfers. FLINT and mpmath need 192 bits for the same accuracy:
 
-| Unknowns | `crtblas.solve`, GTX 1080 | FLINT, 16 threads | mpmath |
-| --- | --- | --- | --- |
-| 100 | 0.020 s | **0.009 s** | 1.1 s |
-| 200 | **0.032 s** | 0.041 s | 8.1 s |
-| 500 | **0.11 s** | 0.29 s | Not measured |
-| 1000 | **0.37 s** | 1.4 s | Not measured |
-| 2000 | **1.4 s** | 6.8 s | Not measured |
+| Unknowns | `crtblas.solve`, RTX 4070 Ti SUPER | `crtblas.solve`, GTX 1080 | FLINT, 16 threads | mpmath |
+| --- | --- | --- | --- | --- |
+| 100 | 0.009 s | 0.010 s | **0.008 s** | 1.1 s |
+| 200 | **0.022 s** | 0.023 s | 0.041 s | 8.1 s |
+| 500 | **0.097 s** | 0.10 s | 0.28 s | Not measured |
+| 1000 | **0.19 s** | 0.22 s | 1.4 s | Not measured |
+| 2000 | **0.49 s** | 0.69 s | 6.8 s | Not measured |
+| 4000 | **2.7 s** | 4.4 s | Not measured | Not measured |
+
+Most of this time is spent on the CPU. NumPy computes in FP128 on one core only, so `solve` does these steps in threads, which made it about twice as fast as the first version. With 4000 unknowns on the RTX 4070 Ti SUPER, the products take 0.2 seconds, and the FP64 inverses on the CPU 1.6. For even larger systems, the GPU could help with these inverses too, but this is only an idea.
 
 It takes only real matrices, because there are no complex FP128 numbers for NumPy. A complex system can be written as a real one of twice the size.
 

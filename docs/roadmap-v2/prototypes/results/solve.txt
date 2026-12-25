@@ -1,10 +1,8 @@
-crtblas.solve from the branch python-solve, Python 3.13.18, NumPy 2.5.5, numpy-quaddtype 1.1.0, python-flint 0.9.0 with
-FLINT 3.6.0, mpmath 1.4.1 with gmpy2 2.3.2. Ryzen 7 7800X3D (8 cores), GTX 1080.
+crtblas.solve from the branch python-solve (commit 71b8f80), Python 3.13.18, NumPy 2.5.5, numpy-quaddtype 1.1.0,
+python-flint 0.9.0 with FLINT 3.6.0, mpmath 1.4.1 with gmpy2 2.3.2. Ryzen 7 7800X3D (8 cores), GTX 1080, RTX 4070 Ti SUPER.
 
 == solve_check.py on the GTX 1080
-conditioned: 868 solutions. Largest error 3.6e-34, median 4.8e-35
-  5 unknowns, condition number 1e31, one small: largest error 3.6e-34
-  5 unknowns, condition number 1e32, evenly spread: largest error 3.0e-34
+conditioned: 868 solutions. Largest error 3.2e-34, median 4.7e-35
   5 unknowns, condition number 1e32, one small: refused
   5 unknowns, condition number 1e32, one large: refused
   5 unknowns, condition number 1e33, evenly spread: refused
@@ -13,7 +11,7 @@ conditioned: 868 solutions. Largest error 3.6e-34, median 4.8e-35
   5 unknowns, condition number 1e35, evenly spread: refused
   5 unknowns, condition number 1e35, one small: refused
   5 unknowns, condition number 1e35, one large: refused
-  60 unknowns, condition number 1e32, evenly spread: largest error 3.5e-34
+  60 unknowns, condition number 1e32, evenly spread: largest error 3.2e-34
   60 unknowns, condition number 1e32, one small: refused
   60 unknowns, condition number 1e32, one large: refused
   60 unknowns, condition number 1e33, evenly spread: refused
@@ -22,7 +20,7 @@ conditioned: 868 solutions. Largest error 3.6e-34, median 4.8e-35
   60 unknowns, condition number 1e35, evenly spread: refused
   60 unknowns, condition number 1e35, one small: refused
   60 unknowns, condition number 1e35, one large: refused
-named: 476 solutions. Largest error 9.8e-35, median 2.3e-36
+named: 476 solutions. Largest error 9.6e-35, median 1.3e-36
   Hilbert 23: refused
   Hilbert 26: refused
   Vandermonde 40: refused
@@ -33,18 +31,58 @@ scaled: 560 solutions. Largest error 9.6e-35, median 3.4e-35
 singular: solve refused 400 of 400 matrices
 
 == benchmarks/bench_solve.py from the same branch: one system with condition number 1e20, best of up to 5 runs
-N =  100, NVIDIA GeForce GTX 1080: 0.020 s, error 4e-35
+N =  100, NVIDIA GeForce GTX 1080: 0.011 s, error 4e-35
 N =  100, FLINT, 192 bits, 16 threads: 0.009 s, error 5e-41
-N =  100, mpmath, 192 bits: 1.057 s, error 1e-43
-N =  200, NVIDIA GeForce GTX 1080: 0.032 s, error 4e-35
+N =  150, NVIDIA GeForce GTX 1080: 0.018 s, error 5e-35
+N =  150, FLINT, 192 bits, 16 threads: 0.019 s, error 1e-40
+N =  200, NVIDIA GeForce GTX 1080: 0.023 s, error 4e-35
 N =  200, FLINT, 192 bits, 16 threads: 0.041 s, error 5e-41
-N =  200, mpmath, 192 bits: 8.131 s, error 4e-43
-N =  500, NVIDIA GeForce GTX 1080: 0.110 s, error 5e-35
-N =  500, FLINT, 192 bits, 16 threads: 0.287 s, error 7e-41
-N = 1000, NVIDIA GeForce GTX 1080: 0.369 s, error 5e-35
-N = 1000, FLINT, 192 bits, 16 threads: 1.381 s, error 9e-41
-N = 2000, NVIDIA GeForce GTX 1080: 1.353 s, error 9e-35
+N =  500, NVIDIA GeForce GTX 1080: 0.102 s, error 5e-35
+N =  500, FLINT, 192 bits, 16 threads: 0.284 s, error 7e-41
+N = 1000, NVIDIA GeForce GTX 1080: 0.220 s, error 5e-35
+N = 1000, FLINT, 192 bits, 16 threads: 1.382 s, error 9e-41
+A second time:
+N =  100, NVIDIA GeForce GTX 1080: 0.010 s, error 4e-35
+N =  100, FLINT, 192 bits, 16 threads: 0.008 s, error 5e-41
+N =  150, NVIDIA GeForce GTX 1080: 0.016 s, error 5e-35
+N =  150, FLINT, 192 bits, 16 threads: 0.019 s, error 1e-40
+N =  200, NVIDIA GeForce GTX 1080: 0.023 s, error 4e-35
+N =  200, FLINT, 192 bits, 16 threads: 0.041 s, error 5e-41
+N =  500, NVIDIA GeForce GTX 1080: 0.105 s, error 5e-35
+N =  500, FLINT, 192 bits, 16 threads: 0.283 s, error 7e-41
+N = 1000, NVIDIA GeForce GTX 1080: 0.229 s, error 5e-35
+N = 1000, FLINT, 192 bits, 16 threads: 1.380 s, error 9e-41
+Larger ones, and other GPUs:
+N = 2000, NVIDIA GeForce GTX 1080: 0.687 s, error 9e-35
+N =  100, NVIDIA GeForce RTX 4070 Ti SUPER: 0.009 s, error 4e-35
+N =  200, NVIDIA GeForce RTX 4070 Ti SUPER: 0.022 s, error 4e-35
+N =  500, NVIDIA GeForce RTX 4070 Ti SUPER: 0.097 s, error 5e-35
+N = 1000, NVIDIA GeForce RTX 4070 Ti SUPER: 0.190 s, error 5e-35
+N = 2000, NVIDIA GeForce RTX 4070 Ti SUPER: 0.488 s, error 9e-35
+N =  200, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.040 s, error 4e-35
+N =  500, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.127 s, error 5e-35
+N = 1000, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.421 s, error 5e-35
+Measured with the first version of solve on the same day:
 N = 2000, FLINT, 192 bits, 16 threads: 6.795 s, error 1e-40
+N =  100, mpmath, 192 bits: 1.057 s, error 1e-43
+N =  200, mpmath, 192 bits: 8.131 s, error 4e-43
+
+== Larger systems with a known solution, best of 3 runs
+NVIDIA GeForce GTX 1080
+N =  2000: 0.702 s (GPU products 0.16 s, FP64 inverse 0.19 s), error 1e-36
+N =  4000: 4.371 s (GPU products 1.35 s, FP64 inverse 1.56 s), error 1e-36
+NVIDIA GeForce RTX 4070 Ti SUPER
+N =  2000: 0.483 s (GPU products 0.03 s, FP64 inverse 0.19 s), error 1e-36
+N =  4000: 2.731 s (GPU products 0.21 s, FP64 inverse 1.58 s), error 1e-36
+
+== The first version of solve (commit e904e2d), which used one thread for the FP128 steps of NumPy
+N =  100, NVIDIA GeForce GTX 1080: 0.020 s, error 4e-35
+N =  200, NVIDIA GeForce GTX 1080: 0.032 s, error 4e-35
+N =  500, NVIDIA GeForce GTX 1080: 0.110 s, error 5e-35
+N = 1000, NVIDIA GeForce GTX 1080: 0.369 s, error 5e-35
+N = 2000, NVIDIA GeForce GTX 1080: 1.353 s, error 9e-35
 N =  200, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.045 s, error 4e-35
 N =  500, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.163 s, error 5e-35
 N = 1000, AMD Unknown (RADV RAPHAEL_MENDOCINO): 0.573 s, error 5e-35
+RTX 4070 Ti SUPER, known solution: 0.031 s for N = 200, 0.122 s for 500, 0.317 s for 1000, 1.142 s for 2000, 6.307 s for 4000
+GTX 1080, known solution: 7.748 s for N = 4000

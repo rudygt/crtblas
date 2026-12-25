@@ -15,7 +15,21 @@ function compute(F, size, order, points)
     return transition_matrix(Spheroid{F, Complex{F}}(3c, c, index), 2 * F(π), order, points)
 end
 
+const products, on_gpu, one_by_one = Ref(0), Ref(0.0), ReentrantLock()
+
+"Product on the GPU, with a count and a clock"
+function timed_matmul(device, A, B)
+    return lock(one_by_one) do
+        products[] += 1
+        start = time_ns()
+        X = matmul(device, A, B)
+        on_gpu[] += (time_ns() - start) / 1e9
+        return X
+    end
+end
+
 function measure(name, F, size, order, points)
+    products[], on_gpu[] = 0, 0.0
     seconds = @elapsed T = compute(F, size, order, points)
     scattered, removed = calc_Csca(T), calc_Cext(T)
     # Light that comes from the side and continues in the same direction
@@ -23,6 +37,7 @@ function measure(name, F, size, order, points)
     @printf("size %2d, order %2d, %-14s %6.2f s. Scattered: %-15.10g differs from removed light by %.0e. S_vv %.3f%+.3fi, S_hh %.3f%+.3fi\n",
         size, order, name, seconds, scattered, abs(removed - scattered) / abs(removed),
         real(S[1, 1]), imag(S[1, 1]), real(S[2, 2]), imag(S[2, 2]))
+    products[] > 0 && @printf("    of it %.2f s for %d products on the GPU\n", on_gpu[], products[])
     flush(stdout)
 end
 
@@ -30,10 +45,10 @@ setprecision(BigFloat, 320)
 Device(ARGS[1]; accuracy = :fast) do device
     function product(L, R_re, R_im)
         n = size(R_re, 2)
-        X = matmul(device, transpose(L), [R_re R_im])
+        X = timed_matmul(device, transpose(L), [R_re R_im])
         return complex.(X[:, 1:n], X[:, (n + 1):(2n)])
     end
-    solver(P, Q) = refined_solve((A, B) -> matmul(device, A, B), P, Q)
+    solver(P, Q) = refined_solve((A, B) -> timed_matmul(device, A, B), P, Q)
 
     names = Dict("64" => ("FP64", Float64), "128" => ("FP128, crtblas", Float128),
         "320" => ("320 bits", BigFloat), "plain" => ("FP128", Float128))
