@@ -38,7 +38,7 @@ __all__ = [
     "matmul",
     "quad",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 #: NumPy dtype of FP128 arrays (IEEE binary128).
 quad = QuadPrecDType()
