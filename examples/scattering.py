@@ -277,6 +277,38 @@ def angles(order, theta):
     return m * over[1:], tau[1:]
 
 
+def circular(order, theta):
+    """Wigner functions d(n, 1, m) and d(n, -1, m) of one angle: [first or second, n - 1, m + order]."""
+    n, m = np.arange(1, order + 1), np.arange(1, order + 1)
+    pi, tau = (x / np.sqrt(n * (n + 1))[:, None] for x in angles(order, theta))
+    plus, minus = pi + tau, pi - tau
+    sign = (-1.0) ** (m + 1)
+    return np.stack([np.hstack([(sign * minus[:, 1:])[:, ::-1], plus]), np.hstack([(sign * plus[:, 1:])[:, ::-1], minus])])
+
+
+def rotations(order, beta):
+    """Wigner functions d(n, k, m) of one angle for n = 1 ... order, each a matrix for k and m = -n ... n."""
+    m = np.arange(-order, order + 1)
+    cos, log_cos, log_sin = math.cos(beta), math.log(math.cos(beta / 2)), math.log(math.sin(beta / 2))
+    logs = np.concatenate([[0], np.cumsum(np.log(np.arange(1, 2 * order + 1)))])  # of the factorials
+    before, now = np.zeros((2, 2 * order + 1, 2 * order + 1))
+    before[order, order], now[order, order] = 1, cos
+    for n in range(1, order + 1):
+        i = slice(order - n, order + n + 1)
+        k = m[i]
+        if n > 1:  # from n - 1 and n - 2
+            j, l = slice(order - n + 1, order + n), m[order - n + 1 : order + n]
+            root, last = np.sqrt(n * n - l * l), np.sqrt((n - 1) ** 2 - l * l)
+            x = (2 * n - 1) * (n * (n - 1) * cos - l[:, None] * l) * now[j, j] - n * last[:, None] * last * before[j, j]
+            before[j, j] = x / ((n - 1) * root[:, None] * root)
+            before, now = now, before
+        edge = np.exp((logs[2 * n] - logs[n + k] - logs[n - k]) / 2 + (n + k) * log_cos + (n - k) * log_sin)
+        sign = (-1.0) ** (n - k)
+        now[order + n, i], now[i, order + n] = sign * edge, edge
+        now[order - n, i], now[i, order - n] = edge[::-1], (sign * edge)[::-1]
+        yield now[i, i]
+
+
 class ConvergenceError(ArithmeticError):
     """Keep the last diagnostics available to callers running particle surveys."""
 
@@ -416,6 +448,52 @@ class TMatrix:
         """All scattered light for incident light along theta and phi, for an angle theta from the axis."""
         waves = zip(self.weights, self.parts, self.waves(theta))
         return 4 * math.pi * sum(w * (np.abs(t @ u.T) ** 2).sum(axis=0) for w, t, u in waves)
+
+    def random_phase_matrices(self, directions):
+        """Phase matrices for the angles between incident and scattered light, averaged over all orientations.
+
+        Each orientation has an angle beta between the axis and the incident light, and another one around the light.
+        This rotates the scattered waves into the frame of the light, where the average over the second angle is a sum
+        over m, and integrates over beta with enough points for an exact result. Light is split into its two circular
+        polarizations: + and - are sums and differences of the two components, and of the two kinds of waves.
+        """
+        n = np.arange(1, self.order + 1)
+        unit = np.sqrt(2 * n + 1) * 1j ** (n % 4)
+        split = []  # for each m: the matrices from + to +, + to -, - to + and - to -
+        for t in self.parts:
+            half = len(t) // 2
+            a, b, c, d = t[:half, :half], t[:half, half:], t[half:, :half], t[half:, half:]
+            split.append([(a + b + c + d) / 2, (a + b - c - d) / 2, (a - b + c - d) / 2, (a - b - c + d) / 2])
+        out = np.stack([circular(self.order, theta) for theta in directions], axis=1)  # [+ or -, direction, n, m]
+
+        def average(beta, weight):
+            """Sums over one beta of products of amplitudes, for incident light of + polarization."""
+            plus, minus = circular(self.order, beta)[:, :, self.order :]
+            waves = np.zeros((2, self.order, 2 * self.order + 1), dtype=complex)  # [+ or -, n, m]
+            for m, (pp, pm, mp, mm) in enumerate(split):
+                i, sign = slice(max(m, 1) - 1, None), (-1) ** (m + 1)
+                u, v = unit[i] * plus[i, m], unit[i] * minus[i, m] * sign
+                waves[:, i, self.order + m] = pp @ u, pm @ u
+                if m:
+                    waves[:, i, self.order - m] = mm @ v, mp @ v
+            for k, turn in enumerate(rotations(self.order, beta)):
+                i = slice(self.order - k - 1, self.order + k + 2)
+                x = waves[:, k, i]
+                x = turn @ np.stack([x[0].real, x[0].imag, x[1].real, x[1].imag], axis=1)
+                waves[:, k, i] = unit[k].conj() * np.stack([x[:, 0] + 1j * x[:, 1], x[:, 2] + 1j * x[:, 3]])
+            light = np.einsum("sdnm,snm->sdm", out, waves)
+            # Without the turn of the incident light, m = 1 is the constant part. A mirror gives the other polarization.
+            mirror = np.zeros_like(light)
+            mirror[:, :, 2:] = light[::-1, :, :1:-1]
+            a = np.stack([light, mirror], axis=1)  # [scattered + or -, incident + or -, direction, m]
+            return weight * np.einsum("asdm,btdm->dabst", a, a.conj())
+
+        x, w = (value.astype(np.float64) for value in gauss(2 * self.order + 2, self.order + 1))
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+            products = sum(pool.map(average, np.arccos(x), w)).reshape(-1, 4, 4)
+        to, back = np.array([[1, 1], [1j, -1j]]) / math.sqrt(2), np.array([[1, -1j], [1, 1j]]) / math.sqrt(2)
+        products = np.kron(to, to.conj()) @ products @ np.kron(back, back.conj())
+        return (STOKES @ products @ STOKES.conj().T / 2).real
 
 
 @functools.lru_cache(maxsize=4)
@@ -566,6 +644,10 @@ class Scatterer:
         """Extinction and scattering, averaged over all orientations."""
         extinction, scattering = self.tmatrix.light(self.tmatrix.parts) * (self.wavelength / (2 * math.pi)) ** 2
         return float(extinction), float(scattering)
+
+    def random_phase_matrices(self, angles):
+        """The phase matrix for each scattering angle in degrees, averaged over all orientations: [angle, 4, 4]."""
+        return self.tmatrix.random_phase_matrices(np.radians(angles)) * (self.wavelength / (2 * math.pi)) ** 2
 
 
 if __name__ == "__main__":

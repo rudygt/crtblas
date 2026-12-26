@@ -20,6 +20,7 @@ ice = Scatterer(radius=15.0, wavelength=math.pi, m=1.311, axis_ratio=3)  # a fla
 ice.set_geometry((90.0, 90.0, 0.0, 180.0, 0.0, 0.0))  # thet0, thet, phi0, phi, alpha, beta
 S, Z = ice.get_SZ()  # amplitude matrix and phase matrix
 extinction, scattering = ice.random_cross_sections()  # averages over all orientations
+Z = ice.random_phase_matrices([5, 90, 175])  # the same for the phase matrix, for these scattering angles
 ```
 
 Names, units, angles and signs are those of [pytmatrix](https://github.com/jleinonen/pytmatrix):
@@ -37,6 +38,7 @@ Names, units, angles and signs are those of [pytmatrix](https://github.com/jlein
 
 - **Averages over orientations and sizes:** functions written for pytmatrix also accept a `Scatterer` of this program. This was tested with the modules `scatter`, `radar`, `orientation` and `psd` of [rustmatrix](https://pypi.org/project/rustmatrix/) 2.3.0.
 - **Cross sections:** `cross_sections(h_pol=True)` gives extinction and scattering for the current orientation, `random_cross_sections()` the averages over all orientations. Extinction is all light that the particle takes out of the beam, scattered or absorbed.
+- **Phase matrix for all orientations:** `random_phase_matrices(angles)` gives one matrix for each angle between the incident and the scattered light. The average is exact except for the error of the T-matrix, and takes less time than the T-matrix itself. For three dust particles, it agrees with [scatrs](https://usask-arg.github.io/scatrs/) to 3 × 10⁻⁵ or better.
 - **Differences from pytmatrix:** `or_pdf` has no default, the old names of settings such as `eps` give an error, and there are no Chebyshev particles.
 - **Which GPU:** by default the best one, or the one in the environment variable `CRTBLAS_DEVICE`. To choose in the program, pass an open device: `Scatterer(gpu, radius=...)`.
 

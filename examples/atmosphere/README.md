@@ -130,3 +130,23 @@ python3 -m examples.atmosphere.database --directory build/atmosphere
 The grid and weights are in [generate.py](generate.py). Keep all four
 tables from the same configuration together. The loader rejects partial
 grids, duplicate keys and invalid cross sections.
+
+## Comparison with measured feldspar dust
+
+[feldspar.py](feldspar.py) computes how brightness and polarization change with the angle, for 11 shapes and 96 sizes of dust, and compares them with laboratory measurements of feldspar in red light (632.8 nm). The measurements by [Volten et al. (2001)](https://doi.org/10.1029/2001JD900068) are from the [Granada-Amsterdam light scattering database](https://scattering.iaa.es/en/node/153), which asks to cite them and Muñoz et al., JQSRT 331, 109252 (2025). They are not part of this repository.
+
+Root mean square difference to the measured curves, for brightness (F11, relative to 30°) in powers of ten:
+
+| Shapes | log F11 | F12 / F11 | F22 / F11 | F33 / F11 | F34 / F11 | F44 / F11 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Spheres | 0.275 | 0.299 | 0.356 | 0.298 | 0.165 | 0.140 |
+| Flat, axis ratio 3 | 0.076 | 0.033 | 0.087 | 0.079 | 0.099 | 0.092 |
+| Equal mixture of 10 shapes, no spheres | 0.132 | 0.141 | 0.115 | 0.133 | 0.117 | 0.106 |
+| Fitted mixture | 0.035 | 0.074 | 0.030 | 0.020 | 0.045 | 0.023 |
+
+- **The fitted mixture is mostly made of the shapes that need `FP128`:** half of the surface has an axis ratio of 3, a quarter 1/3, and 17 % 1/2. The fit has 10 free weights, so it shows that such a mixture can describe the measurements, not that the grains have these shapes.
+- **`FP64` loses large grains:** it covers 79 % of the surface of the dust for an axis ratio of 3 and 68 % for 1/3, and `FP128` covers 97 % and 93 %. If the failed sizes are left out, the brightness at 5° relative to 30° falls by 22 % and 36 %, and by 9 % for the equal mixture. It was measured to 0.7 %.
+- **Digits are not the largest uncertainty at all angles:** the refractive index is only known to be between 1.5 and 1.6. For axis ratios of 3, 1/2 and 1/3, these limits change the brightness by up to 26 % at some angles, but by 8 % or less at 5°. For the other five curves, the effects of the index and of the failed sizes are similar for the ratios 3 and 1/3.
+- **After a new fit, the difference is small:** without the failed sizes, the fitted mixture is only slightly worse (0.042 instead of 0.035 for log F11, and 0.037 instead of 0.023 for F44).
+
+The computed curves used a refractive index of 1.55 + 0.001i and `ddelt=0.001`. `python -m examples.atmosphere.feldspar` lists the commands. In the database, F34 has the opposite sign to the one of `scattering.py`, which its measurements of water droplets confirm.

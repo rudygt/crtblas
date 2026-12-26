@@ -595,6 +595,22 @@ def test_scattering():
         t.orient = lambda t: np.average([t.get_SZ_single(beta=b)[0] for b in t.beta_p], axis=0, weights=t.beta_w)
         assert np.isclose(unit * np.trace(t.get_SZ()).imag, t.random_cross_sections()[0], rtol=1e-6)
 
+        # The phase matrix averaged over all orientations, from Z for many orientations, and its integral.
+        t = Scatterer(gpu, radius=2, wavelength=unit, m=1.5 + 0.02j, axis_ratio=2, thet0=0, phi=0, n_beta=20)
+        t.or_pdf = lambda beta: math.sin(math.radians(beta))
+        t.orient = lambda t: np.average(
+            [np.mean([t.get_SZ_single(a, b)[1] for a in range(0, 360, 15)], axis=0) for b in t.beta_p],
+            axis=0,
+            weights=t.beta_w,
+        )
+        angles = 0, 50, 180
+        for angle, z in zip(angles, t.random_phase_matrices(angles)):
+            t.thet = angle
+            assert np.allclose(t.get_SZ(), z, rtol=0, atol=1e-6 * z[0, 0]), angle
+        x, w = np.polynomial.legendre.leggauss(40)
+        z = t.random_phase_matrices(np.degrees(np.arccos(x)))
+        assert np.isclose(unit * w @ z[:, 0, 0], t.random_cross_sections()[1])
+
         raises(ArithmeticError, "FP128 is not enough", Scatterer(gpu, axis_ratio=8, m=1.5, ddelt=1e-14).get_S)
         raises(ValueError, "imaginary part", Scatterer(gpu, m=1.5 - 0.1j).get_S)
         raises(TypeError, "axis", lambda: Scatterer(gpu, axis=2))
