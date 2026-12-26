@@ -705,6 +705,13 @@ def test_solve_spd_errors():
     raises(np.linalg.LinAlgError, "not positive definite", crtblas.solve_spd, a, np.ones(70))
     a[69, 0] = 1
     raises(np.linalg.LinAlgError, "singular", crtblas.solve_spd, a, np.ones(70))
+    # Indefinite, with a tiny pivot. The next row then has numbers that are far too large.
+    for n, k in (3, 0), (11, 5), (130, 5), (130, 100):
+        for power in range(8, 53, 2):
+            a = np.eye(n)
+            a[k + 1, k] = 1 - 2.0**-power
+            a[n - 1, k + 1] = 0.3
+            raises(np.linalg.LinAlgError, "not positive definite", crtblas.solve_spd, a, np.ones(n))
     raises(CrtblasError, "NaN", crtblas.solve_spd, [[1.0]], [np.inf])
     raises(CrtblasError, "NaN", crtblas.solve_spd, np.array([["nan"]], dtype=quad), [1.0])
     raises(TypeError, "complex", crtblas.solve_spd, np.eye(2) * 1j, np.ones(2))
