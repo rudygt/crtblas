@@ -277,8 +277,15 @@ Status solve(crtblas_ctx_t *ctx, int bits, i64 n, i64 nrhs, const Input &A, cons
     std::vector<int> exponent(N);
     Status status = OK;
     i64 smallest = 0; // all pivots so far are at least 2^(smallest - 1)
+    // An impossible number means that the matrix is not positive definite, unless it can come from rounding errors.
+    // These are about 2^-F, but the solution of an ill-conditioned part magnifies them.
+    const auto impossible = [&](i64 top) { return top > 20 - F - smallest ? NOT_POSITIVE : MORE_BITS; };
     const auto finish_row = [&](i64 i, i64 j0, i64 end) { // the entries of row i in the block that starts at j0
         Fix *r = row(i) + j0;
+        const auto fail = [&](Status s) {
+#pragma omp atomic write
+            status = s;
+        };
         for (i64 j = 0; j < end; ++j) {
             const Fix *other = row(j0 + j) + j0;
             Int<2 * L> sum{};
@@ -287,16 +294,16 @@ Status solve(crtblas_ctx_t *ctx, int bits, i64 n, i64 nrhs, const Input &A, cons
             if (i > j0 + j) {
                 Int<2 * L> product{};
                 add_product(product, r[j], inverse[j0 + j]);
+                // Entries above 1 are impossible. Without this check, they could become too large for Fix.
+                const i64 top = length(product.v, 2 * L) - 2 * F + exponent[j0 + j];
+                if (top > 1) return fail(impossible(top));
                 r[j] = shifted_right<L>(product, F - exponent[j0 + j]);
                 continue;
             }
-            // A pivot below 0 means that the matrix is not positive definite, unless it comes from rounding errors.
-            // These are about 2^-F, but the solution of an ill-conditioned part magnifies them.
             const i64 top = length(r[j].v, L) - F;
-            const bool certain = top > 20 - F - smallest;
+            if (negative(r[j])) return fail(impossible(top));
+            if (top <= -bits) return fail(MORE_BITS);
             smallest = std::min(smallest, top);
-            if (negative(r[j]) && certain) { status = NOT_POSITIVE; return; }
-            if (negative(r[j]) || top <= -bits) { status = MORE_BITS; return; }
             // Newton's method for y = 1 / sqrt(m), where m = pivot * 4^s is between 1/4 and 1
             const i64 s = -top / 2;
             const Fix m = shifted_right<L>(r[j], -2 * s);
@@ -342,6 +349,7 @@ Status solve(crtblas_ctx_t *ctx, int bits, i64 n, i64 nrhs, const Input &A, cons
             finish_row(i, j0, NB);
             primes.split<L>(row(i) + j0, staging + (i - below) * NB, size_t(N - below) * NB);
         }
+        if (status != OK) return status;
         if (!crtblas_residues::upload(ctx, residues, offset(j0 / NB), bytes)) return GPU_ERROR;
     }
 
