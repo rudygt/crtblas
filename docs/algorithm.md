@@ -26,9 +26,10 @@ Before that, powers of two bring all rows and columns to a similar size.
 
 `crtblas.solve_spd` is a Cholesky factorization of whole numbers. Powers of two bring the diagonal of the matrix to at most 1, so no entry of the matrix or its factor is larger than 1. Each can then be a whole number with a fixed number of bits after the binary point.
 
-- **On the GPU:** the products of finished blocks, modulo primes below 8192. There are as many primes as the exact result needs, so more bits only mean more primes. The shader uses ordinary 32-bit integers, not the INT8 kernels.
-- **On the CPU:** everything else. It puts the exact sums together from their remainders, computes the next 64 columns, and splits these into remainders again. The remainders of finished columns stay on the GPU, so every number is converted only once in each direction.
-- **Rounding** happens only once for each entry of the factor.
+- **Remainders:** products are computed modulo primes below 8192. There are as many primes as the exact result needs, so more bits only mean more primes. The shaders use ordinary integers, not the INT8 kernels.
+- **On the CPU:** only the blocks of 64 × 64 numbers on the diagonal. It factors each block and then inverts it, with extra digits so that the inverse costs no accuracy.
+- **On the GPU:** everything below the diagonal. One shader computes the products of all finished columns, and another one multiplies by the inverse of the block, rounds the result, and splits it into remainders for the next steps.
+- **Rounding** happens only once for each of these entries.
 
 ## References
 

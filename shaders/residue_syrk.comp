@@ -1,5 +1,5 @@
 #version 460
-// One step of the Cholesky factorization in src/multiprecision.cpp: for the 64 columns j from 64 * J on, and all
+// The first half of a step of the Cholesky factorization in src/multiprecision.cpp: for the 64 columns j from 64 * J on, and all
 // rows i from there on, the sum over k < 64 * J of L[i][k] * L[j][k], modulo primes below 8192.
 //
 // L has one part for each finished block b of 64 columns. It holds the rows below the block, so N - 64 (b + 1)
@@ -9,7 +9,7 @@
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) readonly buffer InL { uint L[]; };
 layout(std430, binding = 1) readonly buffer InPrimes { uint primes[]; };
-layout(std430, binding = 2) writeonly buffer OutSums { uint sums[]; }; // [prime - first][i - 64 J][j - 64 J]
+layout(std430, binding = 2) writeonly buffer OutSums { uint sums[]; }; // [prime][i - 64 J][j - 64 J]
 layout(push_constant) uniform PC { uint N, J, P, first; } pc;
 
 shared uint As[8][65];
@@ -46,6 +46,6 @@ void main() {
     }
   }
   for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j)
-    sums[(gl_WorkGroupID.x * (pc.N - j0) + tm + ty + 16u * i) * 64u + tx + 16u * j] =
+    sums[(c * (pc.N - j0) + tm + ty + 16u * i) * 64u + tx + 16u * j] =
         (hi[i][j] % m * (65536u % m) + lo[i][j]) % m;
 }

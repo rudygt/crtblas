@@ -203,7 +203,7 @@ print(mpmath.nstr(max(abs(x - 1)), 3))  # below 1e-140
   `bits` large enough. If no digit would be left, or if `a` is not positive definite, `solve_spd` raises
   `numpy.linalg.LinAlgError`.
 - **When it helps:** first try `solve`, which is usually enough up to condition numbers of about 1e30.
-- **Speed:** on an RTX 4070 Ti SUPER, 2,048 unknowns take 0.8 s with 256 bits. See the
+- **Speed:** on an RTX 4070 Ti SUPER, 2,048 unknowns take 0.3 s with 256 bits. See the
   [benchmarks](https://github.com/rudygt/crtblas/blob/main/docs/benchmarks.md#7-linear-systems-with-256-to-1024-bits-python).
 
 [examples/helium.py](https://github.com/rudygt/crtblas/blob/main/examples/helium.py) calculates the energy of the helium

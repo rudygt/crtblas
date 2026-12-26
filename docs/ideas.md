@@ -2,7 +2,7 @@
 
 Many ways to save work in linear algebra are rarely used, because they lose digits in floating point. `crtblas` multiplies remainders of whole numbers, and these products are exact. So such tricks cost no accuracy here, and only speed decides.
 
-Nothing on this page is built. Numbers marked as estimates were calculated, not measured.
+Nothing in these tables is built. Numbers marked as estimates were calculated, not measured.
 
 ## Strassen's multiplication
 
@@ -17,11 +17,14 @@ Estimates for one step of the method and an `FP128` product with `N = 4096`:
 
 On GPUs with Tensor Cores, the products are so fast that reading and writing memory for the sums takes longer. It could pay off if the sums were part of the multiplication shader. `solve_spd` would gain nothing, because its blocks are only 64 columns wide.
 
+## Already used
+
+`solve_spd` converts remainders on the GPU. Putting numbers together from remainders is itself mostly a matrix product with a small fixed matrix, and [homomorphic encryption](https://doi.org/10.1007/978-3-319-69453-5_23) relies on such conversions. Together with inverting the blocks on the diagonal, this made it 2.4 to 4 times faster.
+
 ## The other tricks
 
 | Trick | What it saves | Verdict |
 | --- | --- | --- |
-| **Convert remainders on the GPU** | Splitting numbers into remainders and putting them together again is itself mostly a matrix product with a fixed small matrix. [Homomorphic encryption](https://doi.org/10.1007/978-3-319-69453-5_23) relies on such conversions. | **Best for `solve_spd`.** With `N = 2048` and 256 bits, the products take 0.06 s of 0.66 s, and putting the numbers together 0.17 s on the CPU. |
 | **Keep the remainders of a matrix** | A matrix that is used in many products must be sent and split only once. | **Simple and certain.** For an `FP128` product with `N = 4096`, transfers and preparation take 82 of 114 ms. It needs a new function for prepared matrices. |
 | **[Freivalds' check](https://doi.org/10.1007/3-540-09526-8_5)** | Tests `C = A B` with random vectors, as `A (B r) = C r`, which is far cheaper than a second product. In floating point it needs a tolerance. With remainders both sides must be equal. | **Good for trust,** not speed: it would find errors of the GPU or its driver. It must run before the final rounding. |
 | **Three products for complex numbers (3M)** | One of four real products. | **Worth it** once complex products are needed. |
