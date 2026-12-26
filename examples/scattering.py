@@ -277,6 +277,14 @@ def angles(order, theta):
     return m * over[1:], tau[1:]
 
 
+class ConvergenceError(ArithmeticError):
+    """Keep the last diagnostics available to callers running particle surveys."""
+
+    def __init__(self, message, order, error, points):
+        super().__init__(message)
+        self.order, self.error, self.points = order, error, points
+
+
 class TMatrix:
     """T-matrix of a particle, one complex FP64 matrix for each m = 0 ... order.
 
@@ -297,8 +305,10 @@ class TMatrix:
             if best[0] < accuracy:
                 break
             if order == limit or found[0] > 3 * best[0]:  # larger orders only make it worse
-                reason = f"no result up to order {limit}" if order == limit else "FP128 is not enough"
-                raise ArithmeticError(f"{reason}: the smallest error is {best[0]:.0e}, at order {best[1]}")
+                precision = "FP64" if quad is np.float64 else "FP128"
+                reason = f"no result up to order {limit}" if order == limit else f"{precision} is not enough"
+                message = f"{reason}: the smallest error is {best[0]:.0e}, at order {best[1]}"
+                raise ConvergenceError(message, best[1], best[0], None)
             start, order = order, min(order * (6 if edges else 5) // 4 + 2, limit)
         self.error, self.order = best
         self.points = len(self.integrals.cos)
@@ -309,7 +319,8 @@ class TMatrix:
         total = math.sqrt(sum(w * e * e for w, e in zip(self.weights, errors)))
         self.error = max(self.error, total / self.size(self.parts), 1e-15)
         if not self.error <= 3 * accuracy:
-            raise ArithmeticError(f"the error at order {self.order} is {self.error:.0e}")
+            message = f"the error at order {self.order} is {self.error:.0e}"
+            raise ConvergenceError(message, self.order, self.error, self.points)
 
     @staticmethod
     def size(parts):

@@ -4,6 +4,8 @@
 
 The program uses the T-matrix method, which loses many digits for large particles that are flat or long. In `FP64`, the result is then wrong or there is none. Here, the critical part is computed in `FP128` on the GPU, so flat and long particles can be more than twice as large.
 
+The [atmospheric scattering database](../examples/atmosphere/README.md) compares 54 synthetic dust cases with an independent solver and measures how omitting failed cases changes mean extinction. You can query the tables without a GPU.
+
 ## How to use it
 
 Install the package with `pip install crtblas` (version 0.3.0 or newer), and copy the file `scattering.py` into your project:
