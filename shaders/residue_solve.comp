@@ -1,0 +1,110 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// The second half of a step of the Cholesky factorization in src/multiprecision.cpp: one workgroup computes 64
+// entries of row i of the factor, L[i][j] = sum over k of T[i][k] * W[j][k]. T is the matrix minus the sums of
+// residue_syrk.comp, and W the inverse of the block on the diagonal.
+//
+// All of this is exact modulo primes. T needs only the first P of them, but the product with W needs all Q. Then the
+// result is rounded to a whole number of WORDS words, and split into its residues for the next steps.
+
+layout(constant_id = 0) const uint WORDS = 10u; // 32 bits each
+layout(constant_id = 1) const uint P = 40u;
+layout(constant_id = 2) const uint Q = 60u;
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) writeonly buffer OutL { uint L[]; }; // see residue_syrk.comp
+layout(std430, binding = 1) readonly buffer InTables { uint tables[]; };
+layout(std430, binding = 2) readonly buffer InSums { uint sums[]; };
+// The rows below the diagonal: the matrix, replaced by L. Then W[prime][j][k], and the size of impossible entries.
+layout(std430, binding = 3) buffer Block { uint block[]; };
+layout(push_constant) uniform PC { uint N, J, primes, first; } pc;
+
+// Positions in `tables`, as written by Tables in src/multiprecision.cpp. M and MM: products of the first P and of all
+// Q primes p.
+const uint TOP = WORDS + 3u;
+const uint INVERSE = Q;                       // [P]: of M / p, modulo p
+const uint INVERSE_ALL = INVERSE + P;         // [Q]: of MM / p, modulo p
+const uint FRACTION = INVERSE_ALL + Q;        // [Q]: 2^23 / p
+const uint ONE = FRACTION + Q;                // [P]: the number 1 of the matrix, modulo p
+const uint POWER = ONE + P;                   // [P][WORDS + 1]: 2^(32 d), and -2^(32 WORDS), modulo p
+const uint EXTEND = POWER + P * (WORDS + 1u); // [Q - P][P + 1]: M / p for the first primes, and -M, modulo the others
+const uint PART = EXTEND + (Q - P) * (P + 1u); // [Q + 1][TOP]: words of MM / p, and of MM, without the lowest ones
+
+shared uint row[64];
+
+uint reduced(uint low, uint high, uint p) { return (high % p * (65536u % p) + low) % p; } // low + 2^16 high
+
+// The residue of a number of WORDS words
+uint residue(uint a[WORDS], uint c) {
+  uint p = tables[c], low = 0u, high = 0u, base = POWER + c * (WORDS + 1u);
+  for (uint d = 0u; d < WORDS; ++d) {
+    uint f = tables[base + d], x = (a[d] & 0xFFFFu) * f, y = (a[d] >> 16) * f; // y counts 2^16 times
+    low += x & 0xFFFFu;
+    high += (x >> 16) + (y & 0xFFFFu) + (y >> 16) * (65536u % p);
+  }
+  if (a[WORDS - 1u] >= 0x80000000u) low += tables[base + WORDS];
+  return reduced(low, high, p);
+}
+
+void main() {
+  uint e = gl_LocalInvocationID.x, r = gl_WorkGroupID.x, below = 64u * (pc.J + 1u), rows = pc.N - below;
+  uint at = (r * 64u + e) * WORDS, w_at = rows * 64u * WORDS + e * 32u;
+  uint a[WORDS], x[P];
+  for (uint d = 0u; d < WORDS; ++d) a[d] = block[at + d];
+  uint64_t sum[TOP];
+  for (uint d = 0u; d < TOP; ++d) sum[d] = 0ul;
+
+  uint turns = 1u << 22, turns_all = 1u << 22; // in units of 2^-23, plus 1/2 for rounding
+  for (uint c = 0u; c < Q; ++c) {
+    uint p = tables[c], t;
+    if (c < P) {
+      t = residue(a, c) * tables[ONE + c];
+      if (pc.J > 0u) t += p - sums[(c * (rows + 64u) + r + 64u) * 64u + e];
+      t %= p;
+      x[c] = t * tables[INVERSE + c] % p;
+      turns += x[c] * tables[FRACTION + c];
+    } else {
+      // Chinese remainder theorem: T is the sum of x * M / p, minus a multiple of M
+      uint low = 0u, high = 0u, base = EXTEND + (c - P) * (P + 1u);
+      for (uint i = 0u; i < P; ++i) {
+        uint v = x[i] * tables[base + i];
+        low += v & 0xFFFFu; high += v >> 16;
+      }
+      low += (turns >> 23) * tables[base + P];
+      t = reduced(low, high, p);
+    }
+    row[e] = t;
+    barrier();
+    uint s = 0u; // 64 products of residues up to 8190 just fit in 32 bits
+    for (uint k = 0u; k < 32u; ++k) {
+      uint w = block[w_at + c * 2048u + k];
+      s += row[2u * k] * (w & 0xFFFFu) + row[2u * k + 1u] * (w >> 16);
+    }
+    barrier();
+    uint y = s % p * tables[INVERSE_ALL + c] % p;
+    turns_all += y * tables[FRACTION + c];
+    for (uint d = 0u; d < TOP; ++d) sum[d] += uint64_t(y) * tables[PART + c * TOP + d];
+  }
+
+  // The lowest two words of the sum are only for rounding. The highest one shows impossible entries.
+  int64_t carry = 0l;
+  uint word[TOP];
+  for (uint d = 0u; d < TOP; ++d) {
+    int64_t v = int64_t(sum[d]) - int64_t(uint64_t(turns_all >> 23) * tables[PART + Q * TOP + d]) + carry;
+    if (d == 1u) v += 0x80000000l;
+    word[d] = uint(v & 0xFFFFFFFFl);
+    carry = v >> 32;
+  }
+  for (uint d = 0u; d < WORDS; ++d) { a[d] = word[d + 2u]; block[at + d] = a[d]; }
+  uint sign = uint(int(word[TOP - 1u]) >> 31), high = word[TOP - 1u] ^ sign, next = word[TOP - 2u] ^ sign;
+  int size = high != 0u ? 33 + findMSB(high) : 1 + findMSB(next); // 25 bits: up to 2^24, which stands for 1
+  if (size > 25) atomicMax(block[rows * 64u * WORDS + Q * 2048u], uint(size - 24));
+
+  uint base = 32u * (P * (pc.J * pc.N - 32u * pc.J * (pc.J + 1u)) + r) + e / 2u;
+  for (uint c = 0u; c < P; ++c) {
+    row[e] = residue(a, c);
+    barrier();
+    if ((e & 1u) == 0u) L[base + 32u * c * rows] = row[e] | row[e + 1u] << 16;
+    barrier();
+  }
+}

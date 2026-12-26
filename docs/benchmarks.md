@@ -180,15 +180,15 @@ Time of a complete `crtblas.solve_spd` call for one right-hand side, on Windows 
 
 | `N` | Bits | RTX 4070 Ti SUPER | FLINT |
 | ---: | ---: | ---: | ---: |
-| 1024 | 256 | **0.21 s** | 2.5 s |
-| 1024 | 512 | **0.50 s** | 4.2 s |
-| 1024 | 1024 | **1.3 s** | 10 s |
-| 2048 | 256 | **0.78 s** | 11 s |
-| 2048 | 512 | **1.8 s** | 20 s |
-| 2048 | 1024 | **4.4 s** | |
-| 4096 | 256 | **2.9 s** | |
-| 4096 | 512 | **6.7 s** | |
+| 1024 | 256 | **0.087 s** | 2.5 s |
+| 1024 | 512 | **0.15 s** | 4.2 s |
+| 1024 | 1024 | **0.43 s** | 10 s |
+| 2048 | 256 | **0.27 s** | 11 s |
+| 2048 | 512 | **0.48 s** | 20 s |
+| 2048 | 1024 | **1.2 s** | |
+| 4096 | 256 | **0.90 s** | |
+| 4096 | 512 | **1.6 s** | |
 
 - **The comparison favors `crtblas`:** python-flint offers only an LU factorization, which needs about twice as many operations as Cholesky.
-- **The CPU is the limit:** with `N = 2048` and 256 bits, the products on the GPU take only 0.06 s.
-- **Matrix:** `F @ F.T`, where `F` has `N` rows, `N + 3` columns and random whole numbers from −1024 to 1023. Each value is from one run.
+- **The CPU is the limit:** with `N = 2048` and 256 bits, the GPU works for only 0.06 s, including copies.
+- **Matrix:** `F @ F.T`, where `F` has `N` rows, `N + 3` columns and random whole numbers from −1024 to 1023. `crtblas` values are the best of two or three runs, FLINT values are from one run.

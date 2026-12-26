@@ -36,7 +36,7 @@ else
     SPIRV_VAL := true
 endif
 
-SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat reconstruct reconstruct_f128 native_fp64 residue_syrk
+SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat reconstruct reconstruct_f128 native_fp64 residue_syrk residue_solve
 SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
 # `make check` runs on Mesa's CPU Vulkan driver by default (no GPU needed; DP4A path only).

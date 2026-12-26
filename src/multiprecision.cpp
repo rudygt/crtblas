@@ -5,7 +5,8 @@
 // exact products of whole numbers. The GPU computes these modulo primes below 8192, as many as the result needs.
 //
 // The factorization is left-looking, with blocks of 64 columns. Every block needs the products of all finished
-// columns, so their residues stay on the GPU, and the CPU converts every entry only once in each direction.
+// columns, so their residues stay on the GPU. The CPU factors only the blocks on the diagonal, and inverts them, so
+// that the rows below are a matrix product too.
 
 #include "residues.hpp"
 
@@ -40,27 +41,33 @@ bool negative(const Int<W> &a) {
 
 template <int A, int B>
 void add_product(Int<A + B> &sum, const Int<A> &a, const Int<B> &b) {
-    u64 z[A + B] = {};
+    u64 over = 0;
+#pragma GCC unroll 40
     for (int i = 0; i < A; ++i) {
         u64 carry = 0;
+#pragma GCC unroll 40
         for (int j = 0; j < B; ++j) {
-            const u128 t = u128(a.v[i]) * b.v[j] + z[i + j] + carry;
-            z[i + j] = u64(t);
+            const u128 t = u128(a.v[i]) * b.v[j] + sum.v[i + j] + carry;
+            sum.v[i + j] = u64(t);
             carry = u64(t >> 64);
         }
-        z[i + B] = carry;
+        const u128 t = u128(sum.v[i + B]) + carry + over;
+        sum.v[i + B] = u64(t);
+        over = u64(t >> 64);
     }
     // A negative number was taken as 2^(64 W) too large
     const u64 minus_a = -u64(negative(a)), minus_b = -u64(negative(b));
-    i128 t = 0;
-    for (int j = 0; j < B; ++j) { t += i128(z[A + j]) - (b.v[j] & minus_a); z[A + j] = u64(t); t >>= 64; }
-    t = 0;
-    for (int i = 0; i < A; ++i) { t += i128(z[B + i]) - (a.v[i] & minus_b); z[B + i] = u64(t); t >>= 64; }
-    u64 carry = 0;
-    for (int i = 0; i < A + B; ++i) {
-        const u128 s = u128(sum.v[i]) + z[i] + carry;
-        sum.v[i] = u64(s);
-        carry = u64(s >> 64);
+    u64 borrow = 0;
+    for (int j = 0; j < B; ++j) {
+        const u128 t = u128(sum.v[A + j]) - (b.v[j] & minus_a) - borrow;
+        sum.v[A + j] = u64(t);
+        borrow = u64(t >> 64) & 1;
+    }
+    borrow = 0;
+    for (int i = 0; i < A; ++i) {
+        const u128 t = u128(sum.v[B + i]) - (a.v[i] & minus_b) - borrow;
+        sum.v[B + i] = u64(t);
+        borrow = u64(t >> 64) & 1;
     }
 }
 
@@ -101,71 +108,63 @@ inline double remainder_of(double v, double p, double inverse) {
     return r < 0 ? r + p : r;
 }
 
-struct Primes {
-    int limbs, count = 0, width; // for numbers of `limbs` limbs. Their products have `width` digits of 30 bits.
-    std::vector<uint32_t> prime;
-    std::vector<double> power;           // [prime][d]: 2^(32 d) mod prime
-    std::vector<double> wrap;            // [prime]: -2^(64 limbs) mod prime
-    std::vector<double> part, inverse;   // [prime][digit] of M / prime, and its inverse mod prime. M: product of all primes
-    std::vector<u64> modulus;            // [digit] of M
+constexpr int first_bits(int limbs) { return 128 * limbs + 2; }  // for products, with 128 L - 16 bits, and some more
+constexpr int all_bits(int limbs) { return 192 * limbs + 12; }   // the same after another product, see Tables
 
-    explicit Primes(int limbs_) : limbs(limbs_) {
-        double bits = 0;
-        for (uint32_t m = 8191; bits < 128 * limbs - 12; m -= 2) { // products are below 2^(128 limbs - 15)
+struct Basis { // enough primes below 8192 for numbers with `bits` bits
+    int count = 0, width;                // the product M of all primes has `width` digits of 30 bits
+    std::vector<uint32_t> prime;
+    std::vector<uint32_t> part, inverse; // [prime][digit] of M / prime, and its inverse modulo the prime
+    std::vector<uint32_t> modulus;       // [digit] of M
+
+    explicit Basis(int bits) {
+        double have = 0;
+        for (uint32_t m = 8191; have < bits; m -= 2) {
             bool is_prime = true;
             for (uint32_t q = 3; q * q <= m; q += 2) is_prime = is_prime && m % q != 0;
-            if (is_prime) { prime.push_back(m); bits += std::log2(m); }
+            if (is_prime) { prime.push_back(m); have += std::log2(m); }
         }
         count = int(prime.size());
-        width = int(bits / 30) + 2;
-        power.resize(size_t(count) * 2 * limbs);
+        width = int(have / 30) + 2;
         part.resize(size_t(count) * width);
         modulus.assign(width, 0);
         modulus[0] = 1;
         for (u64 p : prime) {
             u64 carry = 0;
-            for (u64 &d : modulus) { const u64 v = d * p + carry; d = v & 0x3FFFFFFF; carry = v >> 30; }
+            for (uint32_t &d : modulus) { const u64 v = d * p + carry; d = v & 0x3FFFFFFF; carry = v >> 30; }
         }
         for (int c = 0; c < count; ++c) {
             const u64 p = prime[c];
-            u64 r = 1;
-            for (int d = 0; d < 2 * limbs; ++d, r = (r << 32) % p) power[size_t(c) * 2 * limbs + d] = double(r);
-            wrap.push_back(double(p - r));
             u64 rest = 0, y = 1;
-            r = 0;
             for (int w = width - 1; w >= 0; --w) {
                 const u64 v = rest << 30 | modulus[w];
                 rest = v % p;
-                part[size_t(c) * width + w] = double(v / p);
-                r = (r << 30 | v / p) % p;
+                part[size_t(c) * width + w] = uint32_t(v / p);
             }
+            u64 r = residue(&part[size_t(c) * width], p);
             for (u64 e = p - 2; e; e >>= 1, r = r * r % p) if (e & 1) y = y * r % p; // r^(p - 2) is the inverse of r
-            inverse.push_back(double(y));
+            inverse.push_back(uint32_t(y));
         }
     }
 
-    // Residues of 64 numbers: out[c * stride + e] for prime c and number e
-    template <int L>
-    void split(const Int<L> *a, uint16_t *out, size_t stride) const {
-        double digit[2 * L][64], sum[64], minus[64];
-        for (int e = 0; e < 64; ++e) {
-            for (int d = 0; d < 2 * L; ++d) digit[d][e] = double(uint32_t(a[e].v[d / 2] >> (32 * (d % 2))));
-            minus[e] = negative(a[e]);
-        }
-        for (int c = 0; c < count; ++c) {
-            const double p = prime[c], inv = 1 / p;
-            for (int e = 0; e < 64; ++e) sum[e] = minus[e] * wrap[c];
-            for (int d = 0; d < 2 * L; ++d) {
-                const double f = power[size_t(c) * 2 * L + d];
-                for (int e = 0; e < 64; ++e) sum[e] += f * digit[d][e];
-            }
-            uint16_t r[64];
-            for (int e = 0; e < 64; ++e) r[e] = uint16_t(int(remainder_of(sum[e], p, inv)));
-            std::memcpy(out + size_t(c) * stride, r, sizeof r);
-        }
+    uint32_t residue(const uint32_t *digits, u64 p) const {
+        u64 r = 0;
+        for (int w = width - 1; w >= 0; --w) r = (r << 30 | digits[w]) % p;
+        return uint32_t(r);
     }
 
-    // The reverse, for 64 products (Chinese remainder theorem): the sum of x_c * M / p_c, minus a multiple of M
+    // 32 bits of a number made of digits, from bit `at` on
+    uint32_t word(const uint32_t *digits, int at) const {
+        u64 v = 0;
+        for (int w = at / 30; w < width && w <= at / 30 + 2; ++w) {
+            const int shift = 30 * w - at;
+            v |= shift < 0 ? u64(digits[w]) >> -shift : shift < 32 ? u64(digits[w]) << shift : 0;
+        }
+        return uint32_t(v);
+    }
+
+    // 64 numbers of 2 L limbs from their residues in[c * stride + e], for prime c and number e (Chinese remainder
+    // theorem): the sum of x_c * M / p_c, minus a multiple of M
     template <int L>
     void join(const uint32_t *in, size_t stride, Int<2 * L> *out) const {
         double x[64], turns[64] = {}, sum[64 * 2 * L / 15 + 4][64] = {};
@@ -199,6 +198,54 @@ struct Primes {
         }
     }
 };
+
+// Residues of 64 numbers below 2^(32 digits - 1): out[c * stride + e] for prime c and number e
+template <int L>
+void split(const std::vector<uint32_t> &prime, const Int<L> *a, int digits, uint16_t *out, size_t stride) {
+    double digit[2 * L][64], sum[64], minus[64];
+    for (int e = 0; e < 64; ++e) {
+        for (int d = 0; d < digits; ++d) digit[d][e] = double(uint32_t(a[e].v[d / 2] >> (32 * (d % 2))));
+        minus[e] = negative(a[e]);
+    }
+    for (size_t c = 0; c < prime.size(); ++c) {
+        const double p = prime[c], inv = 1 / p;
+        u64 power = 1;
+        for (int e = 0; e < 64; ++e) sum[e] = 0;
+        for (int d = 0; d < digits; ++d, power = (power << 32) % prime[c]) {
+            const double f = double(power);
+            for (int e = 0; e < 64; ++e) sum[e] += f * digit[d][e];
+        }
+        uint16_t r[64];
+        const double wrap = p - double(power);
+        for (int e = 0; e < 64; ++e) r[e] = uint16_t(int(remainder_of(sum[e] + minus[e] * wrap, p, inv)));
+        std::memcpy(out + c * stride, r, sizeof r);
+    }
+}
+
+// Constants for shaders/residue_solve.comp, in the order that is described there
+std::vector<uint32_t> tables(int limbs, const Basis &first, const Basis &all) {
+    std::vector<uint32_t> t = all.prime;
+    const auto power = [](int e, u64 p) { u64 r = 1; while (e--) r = 2 * r % p; return uint32_t(r); };
+    t.insert(t.end(), first.inverse.begin(), first.inverse.end());
+    t.insert(t.end(), all.inverse.begin(), all.inverse.end());
+    for (uint32_t p : all.prime) t.push_back(((1u << 23) + p / 2) / p);
+    for (uint32_t p : first.prime) t.push_back(power(64 * limbs - 8, p));
+    for (uint32_t p : first.prime) {
+        for (int d = 0; d < 2 * limbs; ++d) t.push_back(power(32 * d, p));
+        t.push_back(p - power(64 * limbs, p));
+    }
+    for (int c = first.count; c < all.count; ++c) {
+        const uint32_t p = all.prime[c];
+        for (int i = 0; i < first.count; ++i) t.push_back(first.residue(&first.part[size_t(i) * first.width], p));
+        t.push_back(p - first.residue(first.modulus.data(), p));
+    }
+    // L[i][j] has 64 L - 8 bits after the binary point, but the sum of products 192 L - 16
+    for (int c = 0; c <= all.count; ++c) {
+        const uint32_t *digits = c < all.count ? &all.part[size_t(c) * all.width] : all.modulus.data();
+        for (int d = -2; d <= 2 * limbs; ++d) t.push_back(all.word(digits, 128 * limbs - 8 + 32 * d));
+    }
+    return t;
+}
 
 // --- The solver ---
 
@@ -256,20 +303,25 @@ Status solve(crtblas_ctx_t *ctx, int bits, i64 n, i64 nrhs, const Input &A, cons
     }
     if (too_large) return NOT_POSITIVE;
 
-    // Buffers. Each finished block needs 128 bytes for each prime and row below it.
-    const Primes primes(L);
-    const size_t P = size_t(primes.count);
-    const auto offset = [&](i64 b) { return 128 * P * size_t(b * N - NB / 2 * b * (b + 1)); };
-    BufferDeleter buffers{ctx, {}};
-    crtblas_buf_t *residues = nullptr, *moduli = nullptr, *scratch = nullptr;
+    // Buffers. Each finished block needs 128 bytes for each of the first primes and row below it.
+    const Basis basis(first_bits(L)), all(all_bits(L));
+    const size_t P = size_t(basis.count), Q = size_t(all.count);
+    const auto block_bytes = [&](i64 rows) { return size_t(rows) * NB * sizeof(Fix) + Q * NB * NB * 2 + 4; };
+    BufferDeleter memory{ctx, {}};
+    crtblas_residues::Buffers buffers{};
     if (N > NB) {
-        const size_t bytes = offset(N / NB - 1);
-        if (bytes / 4 > UINT32_MAX) return TOO_LARGE;
-        residues = buffers.alloc(bytes);
-        moduli = buffers.alloc(4 * P);
-        scratch = buffers.alloc(P * size_t(N - NB) * NB * 4);
-        if (!residues || !moduli || !scratch) return TOO_LARGE;
-        if (crtblas_buf_upload(ctx, moduli, 0, primes.prime.data(), 4 * P) != CRTBLAS_OK) return GPU_ERROR;
+        const size_t bytes = P * size_t(N) * size_t(N - NB); // sum of 128 P (N - 64 (b + 1)) over all blocks b
+        const std::vector<uint32_t> constants = tables(L, basis, all);
+        if (bytes / 4 > UINT32_MAX || block_bytes(N - NB) / 4 > UINT32_MAX) return TOO_LARGE;
+        buffers.residues = memory.alloc(bytes);
+        buffers.tables = memory.alloc(4 * constants.size());
+        buffers.sums = memory.alloc(4 * P * size_t(N) * NB);
+        buffers.block = memory.alloc(block_bytes(N - NB));
+        if (!buffers.residues || !buffers.tables || !buffers.sums || !buffers.block) return TOO_LARGE;
+        if (crtblas_buf_upload(ctx, buffers.tables, 0, constants.data(), 4 * constants.size()) != CRTBLAS_OK ||
+            !crtblas_residues::prepare(ctx, 2 * L, uint32_t(P), uint32_t(Q), buffers)) {
+            return GPU_ERROR;
+        }
     }
 
     // Cholesky factorization. Instead of dividing by an entry d of the diagonal of L, multiply by inverse * 2^exponent.
@@ -280,77 +332,175 @@ Status solve(crtblas_ctx_t *ctx, int bits, i64 n, i64 nrhs, const Input &A, cons
     // An impossible number means that the matrix is not positive definite, unless it can come from rounding errors.
     // These are about 2^-F, but the solution of an ill-conditioned part magnifies them.
     const auto impossible = [&](i64 top) { return top > 20 - F - smallest ? NOT_POSITIVE : MORE_BITS; };
-    const auto finish_row = [&](i64 i, i64 j0, i64 end) { // the entries of row i in the block that starts at j0
-        Fix *r = row(i) + j0;
-        const auto fail = [&](Status s) {
-#pragma omp atomic write
-            status = s;
+    const auto pivot = [&](i64 i) {
+        Fix &d = row(i)[i];
+        const i64 top = length(d.v, L) - F;
+        if (negative(d)) { status = impossible(top); return; }
+        if (top <= -bits) { status = MORE_BITS; return; }
+        smallest = std::min(smallest, top);
+        // Newton's method for y = 1 / sqrt(m), where m = pivot * 4^s is between 1/4 and 1
+        const i64 s = -top / 2;
+        const Fix m = shifted_right<L>(d, -2 * s);
+        const auto times = [&](const Fix &a, const Fix &b, int shift) {
+            Int<2 * L> z{};
+            add_product(z, a, b);
+            return shifted_right<L>(z, shift);
         };
-        for (i64 j = 0; j < end; ++j) {
-            const Fix *other = row(j0 + j) + j0;
-            Int<2 * L> sum{};
-            for (i64 k = 0; k < j; ++k) add_product(sum, r[k], other[k]);
+        Fix y{};
+        y.v[L - 1] = u64(std::ldexp(1 / std::sqrt(std::ldexp(double(m.v[L - 1]) + double(m.v[L - 2]) * 0x1p-64, -56)), 56));
+        for (int good = 40; good < 2 * F; good *= 2) {
+            Fix rest = times(m, times(y, y, F), F), step;
+            subtract(rest, one);
+            step = times(y, rest, F + 1);
+            subtract(y, step);
+        }
+        inverse[i] = y;
+        exponent[i] = int(s);
+        d = shifted_right<L>(times(m, y, F), s);
+    };
+    // Entries from..to - 1 of row i, after the products of all entries before `from` have been subtracted
+    const auto finish_row = [&](i64 i, i64 from, i64 to) {
+        Fix *r = row(i);
+        for (i64 j = from; j < to; ++j) {
+            const Fix *other = row(j);
+            Int<2 * L> sum{}, product{};
+            for (i64 k = from; k < j; ++k) add_product(sum, r[k], other[k]);
             subtract(r[j], shifted_right<L>(sum, F));
-            if (i > j0 + j) {
-                Int<2 * L> product{};
-                add_product(product, r[j], inverse[j0 + j]);
-                // Entries above 1 are impossible. Without this check, they could become too large for Fix.
-                const i64 top = length(product.v, 2 * L) - 2 * F + exponent[j0 + j];
-                if (top > 1) return fail(impossible(top));
-                r[j] = shifted_right<L>(product, F - exponent[j0 + j]);
-                continue;
+            if (i == j) return pivot(i);
+            add_product(product, r[j], inverse[j]);
+            // Entries above 1 are impossible. Without this check, they could become too large for Fix.
+            const i64 top = length(product.v, 2 * L) - 2 * F + exponent[j];
+            if (top > 1) {
+                const Status failed = impossible(top);
+#pragma omp atomic write
+                status = failed;
+                return;
             }
-            const i64 top = length(r[j].v, L) - F;
-            if (negative(r[j])) return fail(impossible(top));
-            if (top <= -bits) return fail(MORE_BITS);
-            smallest = std::min(smallest, top);
-            // Newton's method for y = 1 / sqrt(m), where m = pivot * 4^s is between 1/4 and 1
-            const i64 s = -top / 2;
-            const Fix m = shifted_right<L>(r[j], -2 * s);
-            const auto times = [&](const Fix &a, const Fix &b, int shift) {
-                Int<2 * L> z{};
-                add_product(z, a, b);
-                return shifted_right<L>(z, shift);
-            };
-            Fix y{};
-            y.v[L - 1] = u64(std::ldexp(1 / std::sqrt(std::ldexp(double(m.v[L - 1]) + double(m.v[L - 2]) * 0x1p-64, -56)), 56));
-            for (int good = 40; good < 2 * F; good *= 2) {
-                Fix rest = times(m, times(y, y, F), F), step;
-                subtract(rest, one);
-                step = times(y, rest, F + 1);
-                subtract(y, step);
+            r[j] = shifted_right<L>(product, F - exponent[j]);
+        }
+    };
+    // The block on the diagonal that starts at j0, 16 columns at a time. For short numbers, threads do not pay off.
+    const auto factor_block = [&](i64 j0) {
+        const i64 end = j0 + NB;
+        for (i64 from = j0; from < end; from += 16) {
+            const i64 to = from + 16;
+            for (i64 i = from; i < to && status == OK; ++i) finish_row(i, from, i + 1);
+            if (status != OK) return;
+#pragma omp parallel for schedule(static) if (L >= 8)
+            for (i64 i = to; i < end; ++i) finish_row(i, from, to);
+            if (status != OK) return;
+#pragma omp parallel for schedule(dynamic, 2) if (L >= 8)
+            for (i64 i = to; i < end; ++i) {
+                for (i64 j = to; j <= i; ++j) {
+                    Int<2 * L> sum{};
+                    for (i64 k = from; k < to; ++k) add_product(sum, row(i)[k], row(j)[k]);
+                    subtract(row(i)[j], shifted_right<L>(sum, F));
+                }
             }
-            inverse[j0 + j] = y;
-            exponent[j0 + j] = int(s);
-            r[j] = shifted_right<L>(times(m, y, F), s);
+        }
+    };
+    // The inverse W of the block on the diagonal, by forward substitution. The numbers have 96 L bits after the binary
+    // point, which leaves room for the largest inverse that `bits` allows, and for its rounding errors. Rounded to
+    // 64 L of these bits, W still gives a solution with errors of about 2^-F, because no entry of the solution is
+    // above 1.
+    using Wide = Int<2 * L>;
+    constexpr int G = 96 * L;
+    std::vector<Wide> W(NB * NB); // [column][row]
+    const auto invert = [&](i64 j0) {
+        Wide reciprocal[NB];
+#pragma omp parallel
+        {
+#pragma omp for schedule(static)
+            for (i64 i = 0; i < NB; ++i) {
+                const Fix &d = row(j0 + i)[j0 + i];
+                Wide y = shifted_right<2 * L>(inverse[j0 + i], F - G - exponent[j0 + i]);
+                for (int step = 0; step < 2; ++step) { // Newton's method for 1 / d
+                    Int<3 * L> product{};
+                    add_product(product, y, d);
+                    Wide rest = shifted_right<2 * L>(product, F);
+                    Wide unit{};
+                    unit.v[G / 64] = u64(1) << (G % 64);
+                    subtract(rest, unit);
+                    Int<4 * L> change{};
+                    add_product(change, y, rest);
+                    subtract(y, shifted_right<2 * L>(change, G));
+                }
+                reciprocal[i] = y;
+            }
+#pragma omp for schedule(dynamic)
+            for (i64 c = 0; c < NB; ++c) {
+                Wide *w = &W[c * NB];
+                for (i64 i = 0; i < c; ++i) w[i] = Wide{};
+                w[c] = reciprocal[c];
+                for (i64 i = c + 1; i < NB; ++i) {
+                    Int<3 * L> sum{};
+                    for (i64 k = c; k < i; ++k) add_product(sum, w[k], row(j0 + i)[j0 + k]);
+                    Wide minus{};
+                    subtract(minus, shifted_right<2 * L>(sum, F));
+                    Int<4 * L> product{};
+                    add_product(product, minus, reciprocal[i]);
+                    if (length(product.v, 4 * L) > 2 * G + 32 * L - 2) {
+#pragma omp atomic write
+                        status = MORE_BITS;
+                        break;
+                    }
+                    w[i] = shifted_right<2 * L>(product, G);
+                }
+            }
         }
     };
     for (i64 j0 = 0; j0 < N; j0 += NB) {
-        const i64 rows = N - j0;
+        const i64 below = j0 + NB, rows = N - below;
+        const uint32_t J = uint32_t(j0 / NB);
         if (j0) {
-            const uint32_t *sums = crtblas_residues::products(ctx, residues, moduli, scratch, uint32_t(N), uint32_t(j0 / NB), uint32_t(P));
+            const uint32_t *sums = crtblas_residues::products(ctx, buffers, uint32_t(N), J, uint32_t(P));
             if (!sums) return GPU_ERROR;
 #pragma omp parallel for schedule(static)
-            for (i64 i = 0; i < rows; ++i) {
+            for (i64 i = 0; i < NB; ++i) {
                 Int<2 * L> joined[NB];
-                primes.join<L>(sums + i * NB, size_t(rows) * NB, joined);
-                for (i64 j = 0; j < std::min(NB, i + 1); ++j) subtract(row(j0 + i)[j0 + j], shifted_right<L>(joined[j], F));
+                basis.join<L>(sums + i * NB, NB * NB, joined);
+                for (i64 j = 0; j <= i; ++j) subtract(row(j0 + i)[j0 + j], shifted_right<L>(joined[j], F));
             }
         }
-        for (i64 i = 0; i < NB && status == OK; ++i) finish_row(j0 + i, j0, i + 1);
+        factor_block(j0);
         if (status != OK) return status;
-        const i64 below = j0 + NB;
-        if (below == N) break;
-        const size_t bytes = 128 * P * size_t(N - below);
-        auto *staging = static_cast<uint16_t *>(crtblas_residues::staging(ctx, bytes));
+        if (rows == 0) break;
+        invert(j0);
+        if (status != OK) return status;
+
+        // The GPU computes all rows below
+        const size_t result_bytes = size_t(rows) * NB * sizeof(Fix), bytes = block_bytes(rows);
+        auto *staging = static_cast<char *>(crtblas_residues::staging(ctx, bytes));
         if (!staging) return OUT_OF_MEMORY;
-#pragma omp parallel for schedule(static)
-        for (i64 i = below; i < N; ++i) {
-            finish_row(i, j0, NB);
-            primes.split<L>(row(i) + j0, staging + (i - below) * NB, size_t(N - below) * NB);
+        auto *w = reinterpret_cast<uint16_t *>(staging + result_bytes);
+        std::memset(staging + bytes - 4, 0, 4);
+#pragma omp parallel
+        {
+#pragma omp for schedule(static)
+            for (i64 i = 0; i < NB; ++i) {
+                Wide rounded[NB];
+                i64 longest = 0;
+                for (i64 k = 0; k < NB; ++k) {
+                    rounded[k] = shifted_right<2 * L>(W[k * NB + i], G - 64 * L);
+                    longest = std::max(longest, length(rounded[k].v, 2 * L));
+                }
+                split<2 * L>(all.prime, rounded, int(longest / 32 + 1), w + i * NB, NB * NB);
+            }
+#pragma omp for schedule(static)
+            for (i64 i = 0; i < rows; ++i) {
+                std::memcpy(staging + size_t(i) * NB * sizeof(Fix), row(below + i) + j0, NB * sizeof(Fix));
+            }
         }
-        if (status != OK) return status;
-        if (!crtblas_residues::upload(ctx, residues, offset(j0 / NB), bytes)) return GPU_ERROR;
+        const auto *result = static_cast<const char *>(
+            crtblas_residues::finish(ctx, buffers, uint32_t(N), J, uint32_t(P), bytes, result_bytes));
+        if (!result) return GPU_ERROR;
+        uint32_t top;
+        std::memcpy(&top, result + result_bytes, 4);
+        if (top) return impossible(top);
+#pragma omp parallel for schedule(static)
+        for (i64 i = 0; i < rows; ++i) {
+            std::memcpy(row(below + i) + j0, result + size_t(i) * NB * sizeof(Fix), NB * sizeof(Fix));
+        }
     }
 
     // The right-hand sides, scaled like the matrix and to at most 1
@@ -370,30 +520,37 @@ Status solve(crtblas_ctx_t *ctx, int bits, i64 n, i64 nrhs, const Input &A, cons
         }
     }
 
-    // Forward and back substitution, also in blocks. entry(i, k) is the factor of unknown k in equation i.
-    const auto substitute = [&](i64 i, i64 from, i64 to, bool divide, const auto &entry) {
+    // Forward and back substitution, also in blocks. This takes the unknowns from..to out of the equations
+    // i..i + count. factor_of(i, k) points to the factor of unknown k in equation i.
+    constexpr i64 GROUP = 16;
+    using Sum = Int<3 * L + 1>;
+    const auto eliminate = [&](i64 i, i64 count, i64 from, i64 to, const auto &factor_of) {
         for (i64 c = 0; c < nrhs; ++c) {
-            Int<3 * L + 1> sum{};
-            for (i64 k = from; k < to; ++k) add_product(sum, x[k * nrhs + c], entry(i, k));
-            Vec &value = x[i * nrhs + c];
-            subtract(value, shifted_right<2 * L + 1>(sum, F));
-            if (!divide) continue;
-            Int<3 * L + 1> product{};
-            add_product(product, value, inverse[i]);
-            value = shifted_right<2 * L + 1>(product, F - exponent[i]);
+            Sum sum[GROUP] = {};
+            for (i64 k = from; k < to; ++k) {
+                for (i64 e = 0; e < count; ++e) add_product(sum[e], x[k * nrhs + c], *factor_of(i + e, k));
+            }
+            for (i64 e = 0; e < count; ++e) subtract(x[(i + e) * nrhs + c], shifted_right<2 * L + 1>(sum[e], F));
         }
     };
-    const auto lower = [&](i64 i, i64 k) -> const Fix & { return row(i)[k]; };
-    const auto upper = [&](i64 i, i64 k) -> const Fix & { return row(k)[i]; };
+    const auto divide = [&](i64 i) {
+        for (i64 c = 0; c < nrhs; ++c) {
+            Sum product{};
+            add_product(product, x[i * nrhs + c], inverse[i]);
+            x[i * nrhs + c] = shifted_right<2 * L + 1>(product, F - exponent[i]);
+        }
+    };
+    const auto lower = [&](i64 i, i64 k) { return row(i) + k; };
+    const auto upper = [&](i64 i, i64 k) { return row(k) + i; };
     for (i64 j0 = 0; j0 < N; j0 += NB) {
-        for (i64 i = j0; i < j0 + NB; ++i) substitute(i, j0, i, true, lower);
+        for (i64 i = j0; i < j0 + NB; ++i) { eliminate(i, 1, j0, i, lower); divide(i); }
 #pragma omp parallel for schedule(static)
-        for (i64 i = j0 + NB; i < N; ++i) substitute(i, j0, j0 + NB, false, lower);
+        for (i64 i = j0 + NB; i < N; ++i) eliminate(i, 1, j0, j0 + NB, lower);
     }
     for (i64 j0 = N - NB; j0 >= 0; j0 -= NB) {
-        for (i64 i = j0 + NB - 1; i >= j0; --i) substitute(i, i + 1, j0 + NB, true, upper);
+        for (i64 i = j0 + NB - 1; i >= j0; --i) { eliminate(i, 1, i + 1, j0 + NB, upper); divide(i); }
 #pragma omp parallel for schedule(static)
-        for (i64 i = 0; i < j0; ++i) substitute(i, j0, j0 + NB, false, upper);
+        for (i64 i = 0; i < j0; i += GROUP) eliminate(i, GROUP, j0, j0 + NB, upper);
     }
     for (i64 i = 0; i < n; ++i) {
         for (i64 c = 0; c < nrhs; ++c) {
