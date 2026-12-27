@@ -46,7 +46,7 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-coopmat check-buffers check-split check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-crtblas-run check-fork check-eigen check-python check-julia
+CHECKS := check-edge check-coopmat check-buffers check-split check-transfers check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-crtblas-run check-fork check-eigen check-python check-julia
 
 # Python with numpy-quaddtype and mpmath, for check-python: python3 if it has it, else a temporary uv environment.
 # Without either, `make check` skips check-python.
@@ -65,7 +65,7 @@ HAVE_LAPACK = $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }
 
 .PHONY: all clean packages check check-device check-flexiblas check-web $(CHECKS)
 
-all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_split build/test_zgemm build/test_qgemm build/test_coopmat
+all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_split build/test_transfers build/test_zgemm build/test_qgemm build/test_coopmat
 
 build/spv/%.spv: shaders/%.comp
 	@mkdir -p build/spv
@@ -101,6 +101,9 @@ build/test_buffers: tests/test_buffers.cpp examples/fp128_eigen.hpp build/libcrt
 
 build/test_split: tests/test_split.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -o $@ tests/test_split.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+
+build/test_transfers: tests/test_transfers.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -o $@ tests/test_transfers.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
 build/test_zgemm: tests/test_zgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -o $@ tests/test_zgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -ldl
@@ -167,6 +170,9 @@ check-buffers: check-device
 
 check-split: check-device
 	$(CHECK_ENV) ./build/test_split "$(CHECK_DEVICE)"
+
+check-transfers: check-device
+	$(CHECK_ENV) ./build/test_transfers "$(CHECK_DEVICE)"
 
 check-zgemm: check-device
 	$(CHECK_ENV) ./build/test_zgemm "$(CHECK_DEVICE)"
