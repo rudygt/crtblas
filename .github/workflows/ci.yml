@@ -1,0 +1,50 @@
+# Runs `make check` on Mesa's CPU Vulkan driver (llvmpipe) for pushes to main and pull requests.
+# Standard GitHub-hosted ubuntu-latest runners are free and unlimited on public repositories.
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan-dev \
+            glslang-tools \
+            spirv-tools \
+            mesa-vulkan-drivers \
+            liblapack-dev \
+            python3-numpy
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Build
+        run: make -j"$(nproc)" all build/fp128_eigen
+      - name: Run checks on llvmpipe
+        # Without QUAD_PYTHON, make would skip the Python tests if uv could not install the packages.
+        run: >
+          make check CHECK_DEVICE=llvmpipe
+          QUAD_PYTHON="uv run -q --no-project --python >=3.12 --with numpy-quaddtype --with mpmath python"

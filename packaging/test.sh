@@ -9,6 +9,6 @@ git ls-files tests/test_python.py tests/test_numpy_shim.py examples docs | tar c
         "python:${1:-3.12}-slim" bash -euc '
         mkdir /src && cd /src && tar xf - --no-same-owner &&
         apt-get update -qq && apt-get install -qq -y --no-install-recommends mesa-vulkan-drivers libvulkan1 >/dev/null &&
-        pip install -q --root-user-action=ignore --only-binary :all: /dist/crtblas-*-manylinux*.whl &&
+        pip install -q --root-user-action=ignore --only-binary :all: /dist/crtblas-*-manylinux*.whl mpmath &&
         python tests/test_python.py &&
         crtblas-run -v python tests/test_numpy_shim.py 2>&1 | tee run.log && grep -q "Summary: offloaded=[1-9]" run.log'

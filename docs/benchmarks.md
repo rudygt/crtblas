@@ -154,3 +154,41 @@ On the **GTX 1080**, the `crtblas_qgemm` refinement portion takes **0.20 s** (`N
 | Theory (instanton expansion through $g^8$) | `1.508533465e-23` (relative difference `1.6e-10`) |
 
 The extra digits are only meaningful if the matrix itself is known to more than FP64 precision, for example when its entries come from a formula, as here.
+
+## 6. `FP128` Linear Systems (Python)
+
+Time of a complete `crtblas.solve` call for one right-hand side, including transfers and the FP64 work of NumPy on the CPU. The matrices are random with a condition number of `1e20`, so FP64 gets no digit right. All results have an error of at most `1e-34`, for which [FLINT](https://flintlib.org) 3.6 and [mpmath](https://mpmath.org) 1.4 (with gmpy2) need 192 bits:
+
+| `N` | RTX 4070 Ti SUPER | GTX 1080 | AMD iGPU (Ryzen 7 7800X3D) | FLINT, 16 threads | mpmath |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.009 s | 0.010 s | | **0.008 s** | 1.1 s |
+| 200 | **0.022 s** | 0.023 s | 0.040 s | 0.041 s | 8.1 s |
+| 500 | **0.097 s** | 0.10 s | 0.13 s | 0.28 s | |
+| 1000 | **0.19 s** | 0.22 s | 0.42 s | 1.4 s | |
+| 2000 | **0.49 s** | 0.69 s | | 6.8 s | |
+| 4000 | **2.7 s** | 4.4 s | | | |
+
+On Windows, version 0.3.0 was about 10 times slower than this, because numpy-quaddtype is slow there. Since version 0.3.1, the library does these steps itself. On the same computer under Windows, the RTX 4070 Ti SUPER now takes 0.019 s for `N = 100`, 0.077 s for 500, 0.16 s for 1000 and 0.41 s for 2000.
+
+The CPU (Ryzen 7 7800X3D) does the FP64 inverses and prepares the FP128 data, so a faster GPU helps less than for products. With `N = 4000` on the RTX 4070 Ti SUPER, the products take only 0.2 s, but the FP64 inverses 1.6 s.
+
+Each value is the best of up to five runs on Ubuntu 22.04, measured with `python3 benchmarks/bench_solve.py 1080 crtblas,flint,mpmath 100,200`. The matrix with `N = 4000` was made in a different way, and its solution is known exactly.
+
+## 7. Linear Systems with 256 to 1024 Bits (Python)
+
+Time of a complete `crtblas.solve_spd` call for one right-hand side, on Windows with a Ryzen 7 7800X3D. FLINT 3 (python-flint) solves the same system with the same number of bits on 16 threads:
+
+| `N` | Bits | RTX 4070 Ti SUPER | FLINT |
+| ---: | ---: | ---: | ---: |
+| 1024 | 256 | **0.087 s** | 2.5 s |
+| 1024 | 512 | **0.15 s** | 4.2 s |
+| 1024 | 1024 | **0.43 s** | 10 s |
+| 2048 | 256 | **0.27 s** | 11 s |
+| 2048 | 512 | **0.48 s** | 20 s |
+| 2048 | 1024 | **1.2 s** | |
+| 4096 | 256 | **0.90 s** | |
+| 4096 | 512 | **1.6 s** | |
+
+- **The comparison favors `crtblas`:** python-flint offers only an LU factorization, which needs about twice as many operations as Cholesky.
+- **The CPU is the limit:** with `N = 2048` and 256 bits, the GPU works for only 0.06 s, including copies.
+- **Matrix:** `F @ F.T`, where `F` has `N` rows, `N + 3` columns and random whole numbers from −1024 to 1023. `crtblas` values are the best of two or three runs, FLINT values are from one run.

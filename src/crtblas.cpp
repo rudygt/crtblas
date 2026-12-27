@@ -1,4 +1,5 @@
 #include "crtblas.h"
+#include "residues.hpp"
 #include "spv_embed.hpp"
 
 #include <vulkan/vulkan.h>
@@ -399,6 +400,8 @@ struct crtblas_ctx {
     PipelineObj pipe_recon;
     PipelineObj pipe_recon_f128;
     PipelineObj pipe_native;
+    PipelineObj pipe_residues, pipe_residues_solve; // created when they are first used
+    uint32_t residues_constants[3] = {};            // of pipe_residues_solve
 
     VkDescriptorSet ds_split_a = VK_NULL_HANDLE;
     VkDescriptorSet ds_split_b = VK_NULL_HANDLE;
@@ -408,6 +411,8 @@ struct crtblas_ctx {
     VkDescriptorSet ds_recon = VK_NULL_HANDLE;
     VkDescriptorSet ds_recon_f128 = VK_NULL_HANDLE;
     VkDescriptorSet ds_native = VK_NULL_HANDLE;
+    VkDescriptorSet ds_residues = VK_NULL_HANDLE;
+    VkDescriptorSet ds_residues_solve = VK_NULL_HANDLE;
 
     // Set by split_gemm while it computes one block of a large product
     bool splitting = false;
@@ -510,7 +515,8 @@ struct crtblas_ctx {
     }
 
     bool create_pipeline(PipelineObj &p, const uint32_t *code, size_t code_bytes,
-                         uint32_t num_bindings, uint32_t pc_size, const CoopmatKhrConfig *khr = nullptr) {
+                         uint32_t num_bindings, uint32_t pc_size,
+                         const VkSpecializationInfo *constants = nullptr, bool full_subgroups = false) {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = code_bytes;
@@ -550,14 +556,8 @@ struct crtblas_ctx {
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         cpci.stage.module = p.mod;
         cpci.stage.pName = "main";
-        static_assert(sizeof(CoopmatKhrConfig) == 5 * sizeof(uint32_t), "one specialization constant per field");
-        VkSpecializationMapEntry entries[5];
-        for (uint32_t i = 0; i < 5; ++i) entries[i] = {i, i * 4u, 4u};
-        VkSpecializationInfo spec{5, entries, sizeof(CoopmatKhrConfig), khr};
-        if (khr) {
-            cpci.stage.pSpecializationInfo = &spec;
-            cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-        }
+        cpci.stage.pSpecializationInfo = constants;
+        if (full_subgroups) cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
         if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipeline) != VK_SUCCESS) {
             return false;
         }
@@ -1316,8 +1316,12 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     }
     bool khr_ready = false;
     if (enable_khr) {
+        static_assert(sizeof(khr) == 5 * sizeof(uint32_t), "one specialization constant per field");
+        VkSpecializationMapEntry entries[5];
+        for (uint32_t i = 0; i < 5; ++i) entries[i] = {i, i * 4u, 4u};
+        const VkSpecializationInfo constants{5, entries, sizeof(khr), &khr};
         khr_ready = ctx->create_pipeline(ctx->pipe_coopmat, crtblas_spv::gemm_coopmat_khr_words,
-                                         crtblas_spv::gemm_coopmat_khr_size, 3, sizeof(GemmDp4aPC), &khr);
+                                         crtblas_spv::gemm_coopmat_khr_size, 3, sizeof(GemmDp4aPC), &constants, true);
     }
     if (enable_nv) {
         if (ctx->create_pipeline(ctx->pipe_coopmat, crtblas_spv::gemm_coopmat_words,
@@ -1411,6 +1415,8 @@ void crtblas_destroy(crtblas_ctx_t *ctx) {
         ctx->destroy_pipeline(ctx->pipe_recon);
         ctx->destroy_pipeline(ctx->pipe_recon_f128);
         ctx->destroy_pipeline(ctx->pipe_native);
+        ctx->destroy_pipeline(ctx->pipe_residues);
+        ctx->destroy_pipeline(ctx->pipe_residues_solve);
         if (ctx->desc_pool) vkDestroyDescriptorPool(ctx->device, ctx->desc_pool, nullptr);
         if (ctx->query_pool) vkDestroyQueryPool(ctx->device, ctx->query_pool, nullptr);
         if (ctx->fence) vkDestroyFence(ctx->device, ctx->fence, nullptr);
@@ -2359,6 +2365,118 @@ static bool check_dev_buf_bounds(const crtblas_buf_t *buf, int64_t outer, int64_
     if (req_elems > UINT32_MAX) return false;
     return req_elems <= static_cast<uint64_t>(buf->requested_bytes) / elem_bytes;
 }
+
+namespace crtblas_residues {
+
+struct PushConstants {
+    uint32_t N, J, P, first;
+};
+
+static void begin(crtblas_ctx_t *ctx) {
+    vkResetCommandBuffer(ctx->cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(ctx->cmd, &bi);
+}
+
+static bool submit(crtblas_ctx_t *ctx) {
+    vkEndCommandBuffer(ctx->cmd);
+    return ctx->submit_and_wait();
+}
+
+static void dispatch(crtblas_ctx_t *ctx, const PipelineObj &pipe, VkDescriptorSet ds, const PushConstants &pc,
+                     uint32_t x, uint32_t y) {
+    vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+    vkCmdBindDescriptorSets(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &ds, 0, nullptr);
+    vkCmdPushConstants(ctx->cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(ctx->cmd, x, y, 1);
+    ctx->mem_barrier(ctx->cmd);
+}
+
+static bool create(crtblas_ctx_t *ctx, PipelineObj &pipe, VkDescriptorSet &ds, const uint32_t *code, size_t size,
+                   uint32_t bindings, const VkSpecializationInfo *constants) {
+    if (pipe.pipeline) return true;
+    if (ctx->create_pipeline(pipe, code, size, bindings, sizeof(PushConstants), constants)) {
+        if (ds) return true; // layouts with the same bindings are compatible
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = ctx->desc_pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &pipe.dsl;
+        if (vkAllocateDescriptorSets(ctx->device, &ai, &ds) == VK_SUCCESS) return true;
+        ds = VK_NULL_HANDLE;
+    }
+    ctx->destroy_pipeline(pipe);
+    return false;
+}
+
+bool prepare(crtblas_ctx_t *ctx, uint32_t words, uint32_t P, uint32_t Q, const Buffers &b) {
+    const uint32_t constants[3] = {words, P, Q};
+    if (std::memcmp(constants, ctx->residues_constants, sizeof constants) != 0) {
+        ctx->destroy_pipeline(ctx->pipe_residues_solve);
+        std::memcpy(ctx->residues_constants, constants, sizeof constants);
+    }
+    const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    const VkSpecializationInfo info{3, entries, sizeof constants, constants};
+    if (!create(ctx, ctx->pipe_residues, ctx->ds_residues, crtblas_spv::residue_syrk_words,
+                crtblas_spv::residue_syrk_size, 3, nullptr) ||
+        !create(ctx, ctx->pipe_residues_solve, ctx->ds_residues_solve, crtblas_spv::residue_solve_words,
+                crtblas_spv::residue_solve_size, 4, &info)) {
+        return false;
+    }
+    ctx->bind_buffers(ctx->ds_residues, {b.residues->vk.buffer, b.tables->vk.buffer, b.sums->vk.buffer});
+    ctx->bind_buffers(ctx->ds_residues_solve,
+                      {b.residues->vk.buffer, b.tables->vk.buffer, b.sums->vk.buffer, b.block->vk.buffer});
+    return true;
+}
+
+void *staging(crtblas_ctx_t *ctx, size_t bytes) {
+    return ctx->ensure_buf(ctx->h_stage_up, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true)
+               ? ctx->h_stage_up.mapped
+               : nullptr;
+}
+
+static bool download_buffer(crtblas_ctx_t *ctx, VkDeviceSize bytes) {
+    return ctx->ensure_buf(ctx->h_stage_down, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
+}
+
+const uint32_t *products(crtblas_ctx_t *ctx, const Buffers &b, uint32_t N, uint32_t J, uint32_t P) {
+    const uint32_t rows = N - 64 * J;
+    const VkDeviceSize plane = VkDeviceSize(rows) * 64 * 4, part = 64 * 64 * 4; // the sums for one prime
+    if (rows / 64 > ctx->max_wg_count[1] || P > ctx->max_wg_count[0] || !download_buffer(ctx, part * P)) return nullptr;
+    // Systems stop programs that keep the GPU busy for some seconds, so large steps are divided
+    const uint64_t products_per_prime = uint64_t(rows) * 64 * 64 * J;
+    const uint32_t step = uint32_t(std::max<uint64_t>(1, std::min<uint64_t>(P, (1ull << 33) / products_per_prime)));
+    for (uint32_t first = 0; first < P; first += step) {
+        const uint32_t count = std::min(step, P - first);
+        begin(ctx);
+        dispatch(ctx, ctx->pipe_residues, ctx->ds_residues, {N, J, P, first}, count, rows / 64);
+        std::vector<VkBufferCopy> regions;
+        for (uint32_t c = first; c < first + count; ++c) regions.push_back({plane * c, part * c, part});
+        vkCmdCopyBuffer(ctx->cmd, b.sums->vk.buffer, ctx->h_stage_down.buffer, count, regions.data());
+        if (!submit(ctx)) return nullptr;
+    }
+    return static_cast<const uint32_t *>(ctx->h_stage_down.mapped);
+}
+
+const void *finish(crtblas_ctx_t *ctx, const Buffers &b, uint32_t N, uint32_t J, uint32_t P, size_t bytes,
+                   size_t result_bytes) {
+    const uint32_t rows = N - 64 * (J + 1);
+    if (rows > ctx->max_wg_count[0] || !download_buffer(ctx, result_bytes + 4)) return nullptr;
+    begin(ctx);
+    const VkBufferCopy up{0, 0, bytes}, down[2] = {{0, 0, result_bytes}, {bytes - 4, result_bytes, 4}};
+    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, b.block->vk.buffer, 1, &up);
+    ctx->mem_barrier(ctx->cmd);
+    dispatch(ctx, ctx->pipe_residues_solve, ctx->ds_residues_solve, {N, J, P, 0}, rows, 1);
+    vkCmdCopyBuffer(ctx->cmd, b.block->vk.buffer, ctx->h_stage_down.buffer, 2, down);
+    return submit(ctx) ? ctx->h_stage_down.mapped : nullptr;
+}
+
+} // namespace crtblas_residues
 
 extern "C" {
 

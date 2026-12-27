@@ -1,12 +1,15 @@
-"""Fast FP128 (quad precision) and FP64 matrix products and eigenvalues on consumer GPUs.
+"""Fast FP128 (quad precision) and FP64 matrix products, linear systems and eigenvalues on consumer GPUs.
 
 FP128 arrays use the dtype ``crtblas.quad``, which is ``numpy_quaddtype.QuadPrecDType()``:
 
     with crtblas.Device() as gpu:
         c = gpu.matmul(a, b)
         w, v = gpu.eigh(a)
+        x = gpu.solve(a, b)
+        x = gpu.solve_spd(a, b, bits=512)  # a positive definite, with mpmath numbers
 
-``crtblas.matmul`` and ``crtblas.eigh`` do the same on a shared default device.
+``crtblas.matmul``, ``crtblas.eigh``, ``crtblas.solve`` and ``crtblas.solve_spd`` do the same on a shared
+default device.
 
 Convert decimal constants from strings: ``np.array(["0.1"], dtype=crtblas.quad)``. The Python
 literal ``0.1`` has already been rounded to FP64.
@@ -21,6 +24,7 @@ import sys
 import threading
 from collections import deque
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, NamedTuple, Self, overload
 
 import numpy as np
@@ -37,8 +41,10 @@ __all__ = [
     "list_devices",
     "matmul",
     "quad",
+    "solve",
+    "solve_spd",
 ]
-__version__ = "0.2.0"
+__version__ = "0.4.0"
 
 #: NumPy dtype of FP128 arrays (IEEE binary128).
 quad = QuadPrecDType()
@@ -60,13 +66,15 @@ class EighResult(NamedTuple):
     eigenvectors: NDArray[Any]
 
 
-# --- C interface (include/crtblas.h and src/eigh_capi.cpp) ---
+# --- C interface (include/crtblas.h, src/eigh_capi.cpp, src/quad_ops.cpp and src/multiprecision.cpp) ---
 
 _ROW_MAJOR = 101
 _NO_TRANS, _TRANS, _CONJ_TRANS = 111, 112, 113
 _ERR_FALLBACK = 1
 _ACCURACY = {"fast": 0, "accurate": 1, "strict": 2}
 _FLAG_NONFINITE, _FLAG_SPREAD, _FLAG_TRUNCATED = 1, 2, 4
+_ADD, _SUBTRACT, _MULTIPLY, _TO_QUAD, _TO_FP64, _LARGEST = range(6)  # src/quad_ops.cpp
+_SINGULAR = "the matrix is singular, or too close to it for FP128"
 
 
 class _F128(ctypes.Structure):
@@ -152,15 +160,26 @@ def _load_library() -> ctypes.CDLL:
     lib.crtblas_buf_upload.argtypes = [ptr, ptr, ctypes.c_size_t, ptr, ctypes.c_size_t]
     lib.crtblas_buf_download.argtypes = [ptr, ptr, ctypes.c_size_t, ptr, ctypes.c_size_t]
     lib.crtblas_eigh_f128.argtypes = [ptr, integer, ptr, ptr, ptr, _FP64_EIGH]
+    lib.crtblas_quad_op.argtypes = [integer, i64, i64, ptr, ptr, ptr, ptr, ptr]
+    lib.crtblas_quad_op.restype = None
+    lib.crtblas_spd_limbs.argtypes = [integer]
+    lib.crtblas_spd_solve.argtypes = [ptr, integer, i64, i64, i64, ptr, ptr, i64, ptr, ptr, ptr, ptr]
     return lib
 
 
 _lib = _load_library()
-_eigh_pid: int | None = None
+_openmp_pid: int | None = None
 _AFTER_FORK = (
     "crtblas was already used before this process was forked, and cannot be used again in the child; "
     'use multiprocessing.get_context("spawn")'
 )
+
+
+def _use_openmp() -> None:
+    global _openmp_pid
+    if _openmp_pid not in (None, os.getpid()):  # its threads do not survive a fork
+        raise CrtblasError(_AFTER_FORK)
+    _openmp_pid = os.getpid()
 
 
 def list_devices() -> list[DeviceInfo]:
@@ -198,6 +217,104 @@ def _blas_layout(x: NDArray[Any]) -> tuple[NDArray[Any], int, int]:
             return x, _TRANS, x.shape[0]
     x = np.array(x, order="C")
     return x, _NO_TRANS, x.shape[1]
+
+
+def _quad_op(op: int, a: NDArray[Any], b: NDArray[Any] | None = None) -> NDArray[Any]:
+    """One of the operations in src/quad_ops.cpp, in threads. b is broadcast to the shape of a."""
+    b = a if b is None else np.broadcast_to(b, a.shape)
+    rows, cols = a.shape
+    result = np.empty((rows, 1 if op == _LARGEST else cols), dtype=np.float64 if op == _TO_FP64 else quad)
+    size = max(rows // 64 + 1, 50_000 * rows // a.size)  # threads do not pay off for smaller blocks
+
+    def work(start: int) -> None:
+        x, y, z = (array[start : start + size] for array in (a, b, result))
+        _lib.crtblas_quad_op(
+            op, len(x), cols, x.ctypes.data, x.ctypes.strides, y.ctypes.data, y.ctypes.strides, z.ctypes.data
+        )
+
+    if size >= rows:
+        work(0)
+    else:
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(work, range(0, rows, size)))  # list() raises the errors of the threads
+    return result
+
+
+def _to_quad(x: NDArray[Any]) -> NDArray[Any]:
+    return _quad_op(_TO_QUAD, x) if x.dtype == np.float64 else x.astype(quad, copy=False)
+
+
+def _row_scale(largest: NDArray[Any]) -> NDArray[Any]:
+    """Powers of two that bring the largest entry of each row to between 0.5 and 1."""
+    return np.ldexp(np.ones_like(largest), -np.frexp(largest)[1])
+
+
+def _integer(value: Any) -> tuple[int, int]:
+    """(m, e) with value = m * 2**e, for one element of an object array."""
+    if isinstance(value, (int, np.integer)):
+        return int(value), 0
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            raise CrtblasError("the input contains NaN or infinity")
+        m, d = value.as_integer_ratio()
+        return m, 1 - d.bit_length()
+    if hasattr(value, "_mpf_"):  # mpmath
+        sign, m, e, _ = value._mpf_
+        if not m and e:
+            raise CrtblasError("the input contains NaN or infinity")
+        return int(-m if sign else m), int(e)
+    raise TypeError(f"unsupported number of type {type(value).__name__}; use mpmath.mpf, int or float")
+
+
+def _integers(x: NDArray[Any], lower: bool = False) -> tuple[NDArray[np.uint64], NDArray[np.int64]]:
+    """Whole numbers m (little-endian limbs in two's complement, last axis) and e with x = m * 2**e, exactly.
+
+    With ``lower``, everything above the diagonal is taken as zero."""
+    if isinstance(x.dtype, QuadPrecDType):
+        bits = np.ascontiguousarray(x).view(np.uint64).reshape(*x.shape, 2)
+        low, high = bits[..., 0], bits[..., 1]
+        exponent = (high >> np.uint64(48) & np.uint64(0x7FFF)).astype(np.int64)
+        fraction = high & np.uint64(0xFFFFFFFFFFFF)
+        if (exponent == 0x7FFF).any():
+            raise CrtblasError("the input contains NaN or infinity")
+        fraction |= (exponent != 0).astype(np.uint64) << np.uint64(48)
+        minus = high >> np.uint64(63) != 0
+        m = np.stack([np.where(minus, ~low + np.uint64(1), low),
+                      np.where(minus, ~fraction + (low == 0), fraction)], axis=-1).astype(np.uint64)  # fmt: skip
+        return m, np.maximum(exponent, 1) - 16494 - 1
+    if x.dtype.kind == "f" and x.dtype.itemsize <= 8:
+        if not np.isfinite(x).all():
+            raise CrtblasError("the input contains NaN or infinity")
+        m, e = np.frexp(x.astype(np.float64))
+        return np.ldexp(m, 53).astype(np.int64).view(np.uint64)[..., None], e.astype(np.int64) - 53
+    if x.dtype.kind in "bi" or (x.dtype.kind == "u" and x.dtype.itemsize < 8):
+        return np.ascontiguousarray(x.astype(np.int64)).view(np.uint64)[..., None], np.zeros(x.shape, np.int64)
+    if x.dtype.kind not in "uO":
+        raise TypeError(f"unsupported dtype {x.dtype}; use real NumPy arrays or arrays of mpmath.mpf")
+    zero, cols = (0, 0), x.shape[1]
+    pairs = [
+        pair
+        for i, row in enumerate(x.tolist())
+        for pair in ([*map(_integer, row[: i + 1]), *[zero] * (cols - i - 1)] if lower else map(_integer, row))
+    ]
+    exponents = [e if m else 0 for m, e in pairs]
+    if max(map(abs, exponents), default=0) > 2**60:
+        raise CrtblasError("the input contains numbers that are too large or too small")
+    words = max((m.bit_length() for m, _ in pairs), default=0) // 64 + 1
+    data = b"".join([m.to_bytes(8 * words, "little", signed=True) for m, _ in pairs])
+    return np.frombuffer(data, np.uint64).reshape(*x.shape, words), np.array(exponents, np.int64).reshape(x.shape)
+
+
+def _fp64_inverse(a: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Return x with x @ a close to 1. For ill-conditioned matrices, np.linalg.inv(a) only makes a @ x close to 1."""
+    try:
+        x = np.linalg.inv(a.T).T
+    except np.linalg.LinAlgError:  # often only because of the rounding to FP64, so change the last digits
+        noise = np.random.default_rng(0).uniform(-1, 1, a.shape)
+        x = np.linalg.inv((a * (1 + 2.0**-48 * noise)).T).T
+    if not np.isfinite(x).all():
+        raise np.linalg.LinAlgError(_SINGULAR)
+    return x
 
 
 class DeviceArray:
@@ -342,7 +459,7 @@ class Device:
     accuracy: ``"fast"`` (default) is accurate relative to the largest entries of each row of ``a``
     and column of ``b``. ``"accurate"`` raises :class:`CrtblasError` if those entries differ so much
     in size that a result could lose many digits. ``"strict"`` raises it if any input digit would
-    be lost. ``eigh`` always uses ``"fast"``.
+    be lost. ``eigh`` and ``solve`` always use ``"fast"``.
 
     Use it in a ``with`` block, or call :meth:`close`, to free the GPU memory at a known point.
     Calls from several threads are safe and run one after another. Do not use crtblas in a process
@@ -537,7 +654,9 @@ class Device:
             raise CrtblasError(self._gemm_error(status, timing.flags, (rows, inner, cols)))
         return res
 
-    def _matmul_dev(self, a: DeviceArray, b: DeviceArray, *, out: DeviceArray | None = None) -> DeviceArray:
+    def _matmul_dev(
+        self, a: DeviceArray, b: DeviceArray, *, out: DeviceArray | None = None, accuracy: int | None = None
+    ) -> DeviceArray:
         if a.device is not self or b.device is not self:
             raise ValueError("DeviceArray operands must belong to this Device")
         if a.dtype != b.dtype:
@@ -570,7 +689,7 @@ class Device:
             buf_a, trans_a, lda = a._blas_args()
             buf_b, trans_b, ldb = b._blas_args()
             buf_c = dst._raw_buf()
-            _lib.crtblas_set_accuracy(ctx, self._accuracy)
+            _lib.crtblas_set_accuracy(ctx, self._accuracy if accuracy is None else accuracy)
             status = gemm(
                 ctx, _ROW_MAJOR, trans_a, trans_b, rows, cols, inner, one, buf_a, lda,
                 buf_b, ldb, zero, buf_c, cols, ctypes.byref(timing),
@@ -620,11 +739,8 @@ class Device:
             except BaseException as error:  # must not propagate into C; raised again below
                 failure.append(error)
 
-        global _eigh_pid
-        if _eigh_pid not in (None, os.getpid()):  # its OpenMP threads do not survive a fork
-            raise CrtblasError(_AFTER_FORK)
         with self._context() as ctx:
-            _eigh_pid = os.getpid()
+            _use_openmp()
             _lib.crtblas_set_accuracy(ctx, _ACCURACY["fast"])
             status = _lib.crtblas_eigh_f128(
                 ctx, n, x.ctypes.data, values.ctypes.data, vectors.ctypes.data, _FP64_EIGH(fp64_eigh)
@@ -643,6 +759,160 @@ class Device:
             }
             raise CrtblasError(reasons.get(status, f"eigh failed (status {status})"))
         return EighResult(values, vectors)
+
+    def solve(self, a: ArrayLike, b: ArrayLike) -> NDArray[Any]:
+        """Solve ``a @ x = b`` for a square real matrix ``a``, in FP128.
+
+        Like ``numpy.linalg.solve``, takes a vector ``b`` or a matrix with one right-hand side in each
+        column. Errors are about 1e-34 times the largest entry in the same column of ``x``, even if ``a``
+        is so ill-conditioned that FP64 gets no digit right. From a condition number of about 1e30 on, it
+        raises ``numpy.linalg.LinAlgError`` instead. The extra digits are only meaningful if ``a`` and
+        ``b`` themselves are known to more than FP64 precision.
+        """
+        vector = np.ndim(b) == 1
+        matrix, right = _as_matrix(a, "a"), _as_matrix(np.asarray(b)[:, None] if vector else b, "b")
+        for value in matrix, right:
+            if np.issubdtype(value.dtype, np.complexfloating):
+                raise TypeError(f"solve supports only real matrices, got dtype {value.dtype}")
+        n, count = right.shape
+        if matrix.shape[0] != matrix.shape[1]:
+            raise ValueError(f"a must be square, got shape {matrix.shape}")
+        if n != matrix.shape[0]:
+            raise ValueError(f"shapes {matrix.shape} and {np.shape(b)} do not match")
+        if 0 in right.shape:
+            return np.empty(np.shape(b), dtype=quad)
+        block = max(n, 1000)
+        if count > block:  # because the refinement needs a count x count matrix
+            return np.hstack([self.solve(matrix, right[:, i : i + block]) for i in range(0, count, block)])
+        matrix, right = _to_quad(matrix), _to_quad(right)
+        largest = _quad_op(_LARGEST, matrix)
+        if not (np.isfinite(largest).all() and np.isfinite(_quad_op(_LARGEST, right)).all()):
+            raise CrtblasError("the input contains NaN or infinity")
+
+        buffers: dict[tuple[int, ...], tuple[DeviceArray, DeviceArray]] = {}
+
+        def times(left: DeviceArray, x: NDArray[Any]) -> NDArray[Any]:
+            if x.shape not in buffers:
+                buffers[x.shape] = self.empty(x.shape, quad), self.empty((n, x.shape[1]), quad)
+            on_gpu, result = buffers[x.shape]
+            on_gpu.upload(x)
+            return self._matmul_dev(left, on_gpu, out=result, accuracy=_ACCURACY["fast"]).to_numpy()
+
+        def approximate(rest: NDArray[Any]) -> NDArray[np.float64]:
+            """Solve matrix @ x = rest to a few digits."""
+            for left in inverses:
+                rest = times(left, rest)
+            return inverse @ _quad_op(_TO_FP64, rest)
+
+        # Scaling by powers of two is exact, and brings all numbers into the range of FP64. The largest entries of the
+        # matrix become about 1, and those of right at least n, so that the largest entries of x are at least 1.
+        rows = _row_scale(largest)
+        matrix, right = _quad_op(_MULTIPLY, matrix, rows), _quad_op(_MULTIPLY, right, rows)
+        columns, units = (_row_scale(_quad_op(_LARGEST, x.T)).T for x in (matrix, right))
+        units = units * 2 ** (2 * n - 1).bit_length()
+        matrix, right = _quad_op(_MULTIPLY, matrix, columns), _quad_op(_MULTIPLY, right, units)
+
+        # What is left of a solution, right - matrix @ x, needs more digits than FP128 has, because most of them cancel.
+        # But crtblas adds up exactly and rounds only once, so [matrix, right] @ [-x, 1] is accurate. Two parts keep all
+        # digits of small entries: crtblas keeps at least 117 bits of a row, and next to 6144, FP128 rounds to
+        # multiples of 2^-100. Do this before the inverses: NumPy's BLAS threads keep the cores busy for a while.
+        system, shift = np.hstack([matrix, right]), np.array(6144).astype(quad)
+        high = _quad_op(_SUBTRACT, _quad_op(_ADD, system, shift), shift)
+        low = _quad_op(_SUBTRACT, system, high)
+
+        # With a condition number above 1e16, no digit of the FP64 inverse is right. But multiplying the matrix by it
+        # makes the condition number up to 1e16 times smaller. Repeat that until the inverses together solve systems
+        # with known solutions to three digits. See docs/algorithm.md for the reference.
+        inverses: list[DeviceArray] = []
+        product, gpu_product = matrix, self.upload(matrix)
+        vectors = np.random.default_rng(0).uniform(-1, 1, (n, 8))
+        images = times(gpu_product, vectors.astype(quad))
+        for _ in range(4):
+            inverse = _fp64_inverse(_quad_op(_TO_FP64, product))
+            if np.abs(approximate(images) - vectors).max() < 1e-3:
+                break
+            inverses.append(self.upload(_to_quad(inverse)))
+            gpu_product = self._matmul_dev(inverses[-1], gpu_product, accuracy=_ACCURACY["fast"])
+            product = gpu_product.to_numpy()
+        else:
+            raise np.linalg.LinAlgError(_SINGULAR)
+        gpu_product.close()
+
+        # Iterative refinement: every step solves for what is left, which adds at least three digits.
+        gpu_high, gpu_low = self.upload(high), self.upload(low)
+        stacked = np.vstack([np.zeros_like(right), np.eye(count)])  # [-x, 1]
+        size = None
+        for _ in range(40):
+            step = approximate(_quad_op(_ADD, times(gpu_high, stacked), times(gpu_low, stacked)))
+            stacked[:n] = _quad_op(_SUBTRACT, stacked[:n], _to_quad(step))
+            change = np.abs(step).max(axis=0)
+            size = change if size is None else size  # the first step finds x itself
+            if (change <= 2.0**-111 * size).all():
+                x = _quad_op(_MULTIPLY, _quad_op(_MULTIPLY, stacked[:n], -columns.T), 1 / units)
+                return x[:, 0] if vector else x
+        raise np.linalg.LinAlgError(_SINGULAR)
+
+    def solve_spd(self, a: ArrayLike, b: ArrayLike, bits: int = 256) -> NDArray[Any]:
+        """Solve ``a @ x = b`` for a symmetric positive definite matrix ``a``, with 64 to 1024 bits.
+
+        ``a`` and ``b`` can be real NumPy arrays or ``crtblas.quad`` arrays, which are taken as exact, or arrays
+        of ``mpmath.mpf``. Uses only the lower triangle of ``a``. ``b`` is a vector, or a matrix with one
+        right-hand side in each column. Returns an array of ``mpmath.mpf``; needs the mpmath package.
+
+        Like every solver, this loses about as many digits as the condition number of ``a`` has. So a matrix with
+        a condition number of 1e50 (166 bits) leaves about 90 of 256 bits, relative to the largest entry in the
+        same column of ``x``. If no digit would be left, or if ``a`` is not positive definite, it raises
+        ``numpy.linalg.LinAlgError``.
+
+        mpmath rounds its own results to 53 bits by default. Set ``mpmath.mp.prec`` before computing the entries
+        of ``a`` and ``b`` or using ``x``.
+        """
+        try:
+            import mpmath
+        except ImportError as error:
+            raise ImportError("solve_spd needs the mpmath package: pip install mpmath") from error
+        if isinstance(bits, bool) or not isinstance(bits, (int, np.integer)) or not 64 <= bits <= 1024:
+            raise ValueError(f"bits must be a whole number from 64 to 1024, got {bits!r}")
+        bits = int(bits)
+        matrix, right = (np.asarray(x.tolist() if isinstance(x, mpmath.matrix) else x) for x in (a, b))
+        shape = right.shape
+        if right.ndim == 1:
+            right = right[:, None]
+        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+            raise ValueError(f"a must be a square matrix, got shape {matrix.shape}")
+        if right.ndim != 2 or len(right) != len(matrix):
+            raise ValueError(f"shapes {matrix.shape} and {shape} do not match")
+        n, count = right.shape
+        if 0 in right.shape:
+            return np.empty(shape, dtype=object)
+        (a_man, a_exp), (b_man, b_exp) = _integers(matrix, lower=True), _integers(right)
+        words = 2 * _lib.crtblas_spd_limbs(bits) + 1
+        x_man, x_exp = np.empty((n, count, words), np.uint64), np.empty((n, count), np.int64)
+        a_man, a_exp, b_man, b_exp = map(np.ascontiguousarray, (a_man, a_exp, b_man, b_exp))
+        with self._context() as ctx:
+            _use_openmp()
+            status = _lib.crtblas_spd_solve(
+                ctx, bits, n, count, a_man.shape[2], a_man.ctypes.data, a_exp.ctypes.data, b_man.shape[2],
+                b_man.ctypes.data, b_exp.ctypes.data, x_man.ctypes.data, x_exp.ctypes.data,
+            )  # fmt: skip
+        if status == 1:
+            raise np.linalg.LinAlgError("the matrix is not positive definite")
+        if status == 2:
+            raise np.linalg.LinAlgError(f"the matrix is singular, or too close to it for {bits} bits")
+        if status == 5:
+            raise MemoryError(f"not enough memory for solve_spd with n = {n}")
+        if status != 0:
+            raise CrtblasError(
+                f"a {n} x {n} matrix with {bits} bits is too large for {self.info.name}"
+                if status == 3
+                else "Vulkan error in crtblas, possibly out of GPU memory"
+            )
+        data, size = x_man.tobytes(), 8 * words
+        x = np.empty(n * count, dtype=object)
+        for i, e in enumerate(x_exp.ravel().tolist()):
+            m = int.from_bytes(data[i * size : (i + 1) * size], "little", signed=True)
+            x[i] = mpmath.mp.make_mpf(mpmath.libmp.from_man_exp(m, e, bits, "n"))
+        return x.reshape(shape)
 
 
 _default: Device | None = None
@@ -666,3 +936,13 @@ def matmul(a: ArrayLike, b: ArrayLike) -> NDArray[Any]:
 def eigh(a: ArrayLike) -> EighResult:
     """FP128 symmetric eigendecomposition on the default device. See :meth:`Device.eigh`."""
     return _default_device().eigh(a)
+
+
+def solve(a: ArrayLike, b: ArrayLike) -> NDArray[Any]:
+    """FP128 solution of a linear system on the default device. See :meth:`Device.solve`."""
+    return _default_device().solve(a, b)
+
+
+def solve_spd(a: ArrayLike, b: ArrayLike, bits: int = 256) -> NDArray[Any]:
+    """Solution of a positive definite system with up to 1024 bits. See :meth:`Device.solve_spd`."""
+    return _default_device().solve_spd(a, b, bits)

@@ -4,11 +4,19 @@
 
 Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are very fast at multiplying small integers. `crtblas` turns one into the other: it splits each matrix into many small-integer matrices, multiplies those exactly, and combines the results with a single rounding at the end ([how it works](docs/algorithm.md)).
 
-- **`FP128` with about 34 digits:** matrix products, and all eigenvalues and eigenvectors of symmetric matrices.
+- **`FP128` with about 34 digits:** matrix products, all eigenvalues and eigenvectors of symmetric matrices, and linear systems (only in Python).
 - **`FP64` faster than the GPU's own `FP64`:** up to 13× on an RTX 4070 Ti SUPER.
 - **Any vendor:** plain Vulkan 1.3, tested on NVIDIA and AMD. It uses NVIDIA's Tensor Cores when they are available.
 - **Reproducible:** the results are bit-identical on every GPU tested.
 - **Use it from Python, Julia or C/C++**, or let it speed up NumPy, SciPy and PySCF without changing them.
+
+## Try it in your browser
+
+[![A photo, the same photo in dense fog, noise after undoing the fog in FP64, and the photo recovered in FP128](web/preview.jpg)](https://rudygt.github.io/crtblas/)
+
+[This demo](https://rudygt.github.io/crtblas/) hides a photo in fog and brings it back, on your own GPU. `FP64` has too few digits for that, and `FP128` has enough. It uses the same method, [rewritten for WebGPU](web/README.md).
+
+In the [second demo](https://rudygt.github.io/crtblas/scattering/), sunlight hits a flat ice crystal. With `FP64`, more light can come out than went in. With `FP128`, the numbers add up.
 
 ## Quick start (Python)
 
@@ -16,7 +24,7 @@ Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are
 uv add crtblas     # or: pip install crtblas
 ```
 
-Prebuilt for Linux and Windows on x86-64, Python 3.12 or later. You need only a GPU driver with Vulkan 1.3 and, on Linux, the Vulkan loader (`libvulkan1` on Debian and Ubuntu).
+Prebuilt for Linux and Windows on x86-64, Python 3.12 or later. You need only a GPU driver with Vulkan 1.3 and, on Linux, the Vulkan loader (`libvulkan1` on Debian and Ubuntu). On Windows, products, eigenvalues and linear systems are fast, but [NumPy's own `FP128` arithmetic is very slow](docs/python.md#fp128-arithmetic-on-windows).
 
 ```python
 import numpy as np
@@ -27,14 +35,15 @@ i = np.arange(16).astype(crtblas.quad)
 a = 1 / (i[:, None] + i + 1)
 
 with crtblas.Device() as gpu:
-    c = gpu.matmul(a, a)     # matrix product
-    w, v = gpu.eigh(a)       # all eigenvalues and eigenvectors
+    c = gpu.matmul(a, a)            # matrix product
+    w, v = gpu.eigh(a)              # all eigenvalues and eigenvectors
+    x = gpu.solve(a, np.ones(16))   # linear system a @ x = 1
 
 print(float(w[0]))                                   # 9.1974198206514...e-23, correct
 print(np.linalg.eigvalsh(a.astype(np.float64))[0])   # about -8.7e-18: even the sign is wrong
 ```
 
-See the [Python guide](docs/python.md) for `FP128` arrays, accuracy modes and limits.
+If `FP128` is not enough, `solve_spd` solves positive definite systems [in up to 1,024 bits](docs/python.md#more-digits-than-fp128). See the [Python guide](docs/python.md) for `FP128` arrays, accuracy modes and limits.
 
 ## Speed up existing programs
 
@@ -86,6 +95,7 @@ RTX 4070 Ti SUPER, GPU time without transfers:
 - **Where cuBLAS is faster:** on large square random matrices, its `FP64` emulation beats `crtblas` by 15–25%.
 - **Without Tensor Cores (GTX 1080):** up to **617 GFLOPS** in `FP64` (2.5–2.8× native, 2.0–2.5× cuBLAS 12 on PySCF) and **280 GFLOPS** in `FP128` — faster in quad precision than the card's own native `FP64`.
 - **Eigenvalues:** all eigenvalues and eigenvectors of a 2048 × 2048 `FP128` matrix take 0.93 s in total, with errors of about `2e-34`.
+- **Linear systems:** on a GTX 1080, a system with 2,000 unknowns takes 0.7 s in total, 10× faster than the multiprecision library FLINT on 16 CPU threads. The error is about `1e-34`, even if the matrix is far too ill-conditioned for `FP64`.
 
 **What the extra digits are for:** the two lowest energy levels of a particle in a double well can be so close that `FP64` cannot tell them apart ([examples/tunnel.py](examples/tunnel.py)):
 
@@ -94,6 +104,8 @@ RTX 4070 Ti SUPER, GPU time without transfers:
 | `FP64` | `3.49e-14` (rounding noise) |
 | **`FP128` with `crtblas`** | **`1.508533464e-23`** |
 | Theory | `1.508533465e-23` |
+
+**A complete program:** [examples/scattering.py](examples/scattering.py) calculates how small particles such as ice crystals scatter light. It has the interface of pytmatrix, but flat and long particles can be more than twice as large, because the critical part is computed in `FP128`. See [Light scattering by small particles](docs/scattering.md).
 
 [All benchmarks](docs/benchmarks.md) cover more sizes, the GTX 1080, an AMD integrated GPU, complete PySCF runs and how everything was measured.
 
@@ -141,10 +153,13 @@ The GPU must support `shaderFloat64`, `shaderInt64` and hardware integer dot pro
 - [Python guide](docs/python.md)
 - [Julia guide](julia/README.md)
 - [Accelerating existing programs](docs/blas.md)
+- [Light scattering by small particles](docs/scattering.md)
+- [Ideas for applications, and what the first tests showed](docs/applications.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Accuracy and numerical contract](docs/accuracy.md)
 - [How it works, and references](docs/algorithm.md)
 - [Development](docs/development.md)
+- [Ideas that are not built yet](docs/ideas.md)
 
 ## License
 

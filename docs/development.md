@@ -23,12 +23,13 @@ Build outputs in `build/`:
 
 ## Test and benchmark
 
-`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety, eigensolver, Python package and Julia package tests. It needs NumPy but no GPU (the eigensolver test also needs LAPACK, the Python package test `uv` or `numpy-quaddtype`, and the Julia package test Julia; each is skipped without it): by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
+`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety, eigensolver, Python package and Julia package tests. It needs NumPy but no GPU (the eigensolver test also needs LAPACK, the Python package test `uv`, or `numpy-quaddtype` and `mpmath`, and the Julia package test Julia; each is skipped without it): by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
 
 ```bash
 make -j check                      # CPU Vulkan driver
 make -j check CHECK_DEVICE=4070    # real GPU, including the matrix-unit path
 make check-flexiblas FLEXIBLAS_LIBDIR=/usr/lib64   # live hook test; needs FlexiBLAS 3.x
+make check-web                     # browser engine in web/; needs Node.js and npm
 ```
 
 Per-device verification and benchmarks:
@@ -48,4 +49,6 @@ python3 tests/verify_f128_all_gpus.py 4070 1080 radv
 # Quantum Chemistry (requires PySCF; optional nvidia-cublas-cu12 for cuBLAS comparison):
 python3 benchmarks/bench_pyscf_qc.py --compare naphthalene_qz anthracene_qz coronene_tz ovalene_tz --device 4070 --accuracy fast
 python3 benchmarks/bench_pyscf_gpu_vs_gpu.py --devices 4070 1080 radv
+# Linear systems in Python (requires python-flint, mpmath and gmpy2):
+python3 benchmarks/bench_solve.py 1080 crtblas,flint,mpmath 100,200
 ```

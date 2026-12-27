@@ -9,11 +9,15 @@ import concurrent.futures
 import contextlib
 import faulthandler
 import gc
+import math
 import multiprocessing
 import os
 import subprocess
 import sys
+import warnings
+from fractions import Fraction
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -183,6 +187,128 @@ def test_eigh_error_in_callback():
     finally:
         np.linalg.eigh = original
     assert (crtblas.eigh(np.eye(5)).eigenvalues == 1).all()  # the device still works
+
+
+def integer_hilbert(n):
+    """A multiple of the Hilbert matrix with integer entries, which FP64 stores exactly up to n = 20."""
+    i = np.arange(n)
+    return math.lcm(*range(1, 2 * n)) // (i[:, None] + i + 1)
+
+
+def test_quad_op():
+    # The steps of solve in C++ must give the same bits as NumPy, also for special values and views of arrays.
+    special = [0.0, -0.0, 1.0, -3.0, math.inf, -math.inf, 5e-324, 1.7e308]
+    others = np.ldexp(random_quad(1, 592)[0], RNG.integers(-16490, 16380, 592))  # some are below the normal range
+    values = np.concatenate([np.array(special).astype(quad), others])
+    a, b = values.reshape(30, 20), RNG.permutation(values).reshape(30, 20)
+    big = np.tile(a, (40, 20))  # large enough for threads
+    with np.errstate(all="ignore"):
+        for x, y in (a, b), (a[::-2, ::3], b[::-2, ::3]), (a.T, b.T), (a, b[:, :1]), (a, b[:1]), (big, big[::-1]):
+            for op, function in (0, np.add), (1, np.subtract), (2, np.multiply):
+                got, want = crtblas._quad_op(op, x, y), function(x, y)
+                assert (np.isnan(got) == np.isnan(want)).all()
+                assert np.where(np.isnan(got), 0, got).tobytes() == np.where(np.isnan(want), 0, want).tobytes()
+            assert crtblas._quad_op(4, x).tobytes() == x.astype(np.float64).tobytes()
+            assert crtblas._quad_op(3, x.astype(np.float64)).tobytes() == x.astype(np.float64).astype(quad).tobytes()
+            assert crtblas._quad_op(5, x).tobytes() == np.abs(x).max(axis=1, keepdims=True).tobytes()
+    assert np.isnan(crtblas._quad_op(5, np.array([[math.inf, -math.nan, 1]]).astype(quad))).all()
+
+
+def test_solve():
+    for n in (90, 300):  # only the larger one is computed in threads
+        a, b = random_quad(n, n), random_quad(n, 4)
+        x = crtblas.solve(a, b)
+        assert x.dtype == quad and x.shape == (n, 4)
+        assert error(a @ x, b) < 1e-31 * float(np.abs(x).max())
+        assert error(crtblas.solve(np.asfortranarray(a), b[:, 1]), x[:, 1]) < 1e-32 * float(np.abs(x).max())
+        padded = np.full((2 * n, 3 * n), 99, dtype=quad)
+        padded[::2, ::3] = a
+        assert error(crtblas.solve(padded[::2, ::3], b), x) < 1e-32 * float(np.abs(x).max())
+
+
+def test_solve_ill_conditioned():
+    a = integer_hilbert(20)  # condition number 2e28
+    want = RNG.integers(-9, 10, (20, 3))
+    b = a @ want
+    assert np.abs(np.linalg.solve(a, b) - want).max() > 1  # FP64 gets no digit right
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for mode in ("fast", "strict"):  # solve always uses "fast"
+            with Device(accuracy=mode) as gpu:
+                assert error(gpu.solve(a, b), want) < 1e-32
+
+    # Rows and columns of very different size, far outside the range of FP64
+    rows = np.ldexp(np.ones((20, 1), dtype=quad), RNG.integers(-3000, 3000, (20, 1)))
+    columns = np.ldexp(np.ones(20, dtype=quad), RNG.integers(-3000, 3000, 20))
+    x = crtblas.solve(rows * a * columns, rows * b)
+    assert error(x * columns[:, None], want) < 1e-32
+
+    tiny = np.ldexp(np.ones((), dtype=quad), -90)  # FP64 rounds the matrix to a singular one
+    a = np.ones((2, 2), dtype=quad)
+    a[1, 1] += tiny
+    assert (crtblas.solve(a, a @ np.array([3, 5]).astype(quad)) == [3, 5]).all()
+
+
+def exact_solution(a, b):
+    """Solve a @ x = b with Gaussian elimination in exact integers (Bareiss). Returns rows of fractions."""
+    m, last = [], 1
+    for row in np.hstack([a, b]):
+        ratios = [value.as_integer_ratio() for value in row]
+        unit = max(denominator for _, denominator in ratios)  # all of them are powers of two
+        m.append([numerator * (unit // denominator) for numerator, denominator in ratios])
+    for k in range(len(m)):
+        pivot = next(i for i in range(k, len(m)) if m[i][k])
+        m[k], m[pivot] = m[pivot], m[k]
+        for i in range(len(m)):
+            if i != k:
+                m[i] = [(m[k][k] * x - m[i][k] * y) // last for x, y in zip(m[i], m[k])]
+        last = m[k][k]
+    return [[Fraction(x, last) for x in row[len(m):]] for row in m]
+
+
+def test_solve_exact():
+    n = 24
+    i = np.arange(n).astype(quad)
+    ten = np.array(["10"], dtype=quad)
+
+    def rotation():
+        return np.linalg.qr(RNG.normal(size=(n, n)))[0].astype(quad)
+
+    matrices = [(rotation() * ten ** (-k * i / (n - 1))) @ rotation() for k in (0, 10, 15, 20, 25, 30)]
+    matrices.append(((i[:, None] + 1) / n) ** i)  # Vandermonde matrix
+    matrices.append(np.exp(-(((i[:, None] - i) / 3) ** 2)))  # Gaussian kernel
+    matrices.append((np.eye(n) - np.tril(np.ones((n, n)), -1)).astype(quad))  # LU of this one with ones in the last
+    matrices[-1][:, -1] = 1  # column has the largest possible growth of rounding errors
+    matrices.append(random_quad(n, n))
+    matrices[-1][1] = matrices[-1][0] + matrices[-1][1] * ten**-25  # two almost equal rows
+    for number, a in enumerate(matrices):
+        # Solutions of ordinary size, and very large ones
+        b = np.hstack([a.sum(axis=1)[:, None], a @ random_quad(n, 1), random_quad(n, 1), np.eye(n)[:, -1:]])
+        want = exact_solution(a, b)
+        got = [[Fraction(*value.as_integer_ratio()) for value in row] for row in crtblas.solve(a, b)]
+        for x, y in zip(zip(*got), zip(*want)):
+            relative = max(abs(p - q) for p, q in zip(x, y)) / max(map(abs, y))
+            assert relative < 2e-34, f"matrix {number}: relative error {float(relative):.1e}"
+
+
+def test_solve_special():
+    assert crtblas.solve([[2]], [6])[0] == 3
+    assert (crtblas.solve(np.eye(5)[::-1], np.zeros((5, 2))) == 0).all()
+    assert crtblas.solve(np.zeros((0, 0)), np.zeros(0)).shape == (0,)
+    assert crtblas.solve(np.eye(3), np.zeros((3, 0))).shape == (3, 0)
+    assert (crtblas.solve(np.diag([2, 4, 8]), np.ones((3, 2100))) == [[1 / 2], [1 / 4], [1 / 8]]).all()
+    singular = RNG.integers(-9, 10, (30, 30))
+    singular[-1] = singular[0] + singular[1]
+    i = np.arange(30).astype(quad)
+    hilbert = 1 / (i[:, None] + i + 1)  # condition number above 1e40
+    for a in (singular, singular.T, np.ones((3, 3)), np.zeros((2, 2)), hilbert):
+        for b in (np.arange(len(a)), a.sum(axis=1)):  # systems without and with a solution
+            raises(np.linalg.LinAlgError, "ingular", crtblas.solve, a, b)
+    raises(ValueError, "square", crtblas.solve, np.ones((2, 3)), np.ones(2))
+    raises(ValueError, "do not match", crtblas.solve, np.eye(3), np.ones(2))
+    raises(ValueError, "2-dimensional", crtblas.solve, np.eye(3), np.ones((3, 1, 1)))
+    raises(TypeError, "only real", crtblas.solve, np.eye(3), np.ones(3) * 1j)
+    raises(CrtblasError, "NaN", crtblas.solve, np.eye(3), np.full(3, np.nan))
 
 
 def test_threads():
@@ -374,12 +500,104 @@ def test_close():
     device.close()
     raises(CrtblasError, "closed", device.matmul, np.eye(2), np.eye(2))
     raises(CrtblasError, "closed", device.eigh, np.eye(2))
+    raises(CrtblasError, "closed", device.solve, np.eye(2), np.ones(2))
 
 
 def test_examples():
-    # Both scripts end with their own assertions.
+    # The scripts end with their own assertions.
     subprocess.run([sys.executable, REPO / "examples/quickstart.py"], check=True, timeout=60, capture_output=True)
     subprocess.run([sys.executable, REPO / "examples/tunnel.py", "384"], check=True, timeout=60, capture_output=True)
+    subprocess.run([sys.executable, REPO / "examples/scattering.py"], check=True, timeout=60, capture_output=True)
+
+
+def test_scattering():
+    sys.path.insert(0, str(REPO / "examples"))
+    import scattering
+    from scattering import Integrals, Scatterer, TMatrix, divide, spheroid
+
+    # Size, m, extinction and scattering of spheres, from Mie theory with 60 digits.
+    spheres = [
+        (1e-3, 1.311, 3.129334888057248e-19, 3.129334888057248e-19),
+        (3, 1.311, 44.182378605691945, 44.182378605691945),
+        (10, 1.5 + 0.1j, 772.7659853566113, 388.03199742831083),
+    ]
+    # Shape, axis ratio, size, m, accuracy, amplitude matrix, its tolerance, extinction and scattering. They come from
+    # the FP128 program amplq.lp.f of NASA GISS.
+    ice = [[-0.3889430 + 0.0419028j, -1.2040362 + 2.5512447j], [-0.7143417 - 0.2599314j, -1.4532713 + 2.1801905j]]
+    dust = [[1.7958229 - 0.4948010j, 1.3401494 + 0.3505259j], [-0.6493574 + 0.2117759j, 3.1443356 - 0.0107603j]]
+    water = [[0.5572039 - 0.9275731j, -0.2470824 - 0.5107767j], [-0.4505655 + 0.8473337j, -0.4168593 - 0.3090724j]]
+    particles = [
+        (Scatterer.SHAPE_SPHEROID, 3, 20, 1.311, 1e-6, ice, 1e-5, 3315.6800973, 3315.6800973),
+        (Scatterer.SHAPE_CYLINDER, 0.5, 5, 1.5 + 0.02j, 1e-3, dust, 1e-2, 322.68677, 288.40710),
+        (Scatterer.SHAPE_SPHEROID, 3, 3, 7.99 + 2.21j, 1e-5, water, 1e-5, 86.747856, 62.893921),
+    ]
+    unit = 2 * math.pi  # with this wavelength, sizes are in units of wavelength / 2 pi
+    with Device() as gpu:
+        for size, m, *expected in spheres:
+            t = Scatterer(gpu, radius=size, wavelength=unit, m=m)
+            assert np.allclose(t.random_cross_sections(), expected, rtol=1e-6, atol=0), (size, m)
+        for shape, ratio, size, m, accuracy, s, tolerance, *expected in particles:
+            t = Scatterer(gpu, shape=shape, axis_ratio=ratio, radius=size, wavelength=unit, m=m, ddelt=accuracy)
+            t.set_geometry((50, 70, 10, 80, 30, 40))
+            assert error(t.get_S(), np.array(s)) < tolerance and t.tmatrix.error < 2 * accuracy, (shape, size)
+            assert np.allclose(t.random_cross_sections(), expected, rtol=accuracy, atol=0), (shape, size)
+        s, z = t.get_SZ()
+        assert np.isclose(z[0, 0], (np.abs(s) ** 2).sum() / 2)
+
+        # A tiny needle, against the closed formula for particles much smaller than the wavelength
+        needle = Scatterer(gpu, axis_ratio=0.05, radius=1e-4, wavelength=unit, m=1.78 + 0.003j)
+        e, eps = math.sqrt(1 - 0.05**2), (1.78 + 0.003j) ** 2 - 1
+        along = 0.05**2 / e**2 * (math.atanh(e) / e - 1)
+        s = [1e-12 / 3 * eps / (1 + x * eps) for x in (along, (1 - along) / 2)]
+        assert np.allclose(np.abs(np.diag(needle.get_S())), np.abs(s), rtol=1e-5, atol=0)
+
+        # The waves inside of a metal sphere leave the range of FP64. The values are those of Mie theory.
+        t = Scatterer(gpu, radius=8, wavelength=unit, m=25 + 90j)
+        assert np.allclose(t.random_cross_sections(), (421.604, 418.087), rtol=1e-5)
+        try:
+            t.eps = 2  # an old name of axis_ratio in pytmatrix
+            raise AssertionError("no error for an unknown setting")
+        except AttributeError:
+            pass
+
+        # The error of particles with edges falls slowly. With orders 51, 61 and 71, the program of NASA gives 1.06335,
+        # 1.06387 and 1.06424 for the extinction of this cylinder, so the exact value is about 1.066.
+        t = Scatterer(gpu, shape=-2, axis_ratio=0.5, radius=0.5, wavelength=unit, m=3.1 + 1.7j, ddelt=3e-3)
+        assert abs(t.random_cross_sections()[0] / 1.066 - 1) < 5e-3
+
+        # The products must be as good as those of NumPy in FP128, although entries of the factors differ by 2^133.
+        surface = spheroid(80, *np.array([10, 1]).astype(quad))
+        t, reference = (TMatrix.solve(Integrals(x, surface, 1.5 + 0.1j, 40).groups(1), 1, 32)[0] for x in (gpu, np))
+        assert error(t, reference) < 3e-8
+
+        # A system that is too ill-conditioned for FP64. The exact solution x consists of small integers.
+        i = np.arange(12)
+        h = (math.lcm(*range(1, 24)) // (i[:, None] + i + 1)).astype(quad)
+        x, y = (i[:, None] - i).astype(quad), (i[:, None] * i % 7).astype(quad)
+        p, q = np.stack([x @ h - y @ h[::-1], x @ h[::-1] + y @ h]), np.stack([h, h[::-1]])
+        assert error(divide(p, q, gpu), x.astype(np.float64) + 1j * y.astype(np.float64)) < 1e-14
+        assert error(divide(p, q), x.astype(np.float64) + 1j * y.astype(np.float64)) > 1e-3
+
+        # If FP64 cannot solve the systems, the program must use the FP128 solver.
+        def only_fp128(p, q, gpu=None):
+            if gpu is None:
+                raise np.linalg.LinAlgError
+            return divide(p, q, gpu)
+
+        t, expected = (Scatterer(gpu, wavelength=unit, m=8 + 2j, axis_ratio=2) for _ in range(2))
+        with mock.patch.object(scattering, "divide", only_fp128):
+            assert t.tmatrix.error < 1e-3
+        assert np.allclose(t.random_cross_sections(), expected.random_cross_sections(), rtol=1e-3, atol=0)
+
+        # The average over all orientations, from the T-matrix and from S for many orientations.
+        t = Scatterer(gpu, radius=2, wavelength=unit, m=1.5 + 0.02j, axis_ratio=2, thet0=0, thet=0, phi=0, n_beta=12)
+        t.or_pdf = lambda beta: math.sin(math.radians(beta))
+        t.orient = lambda t: np.average([t.get_SZ_single(beta=b)[0] for b in t.beta_p], axis=0, weights=t.beta_w)
+        assert np.isclose(unit * np.trace(t.get_SZ()).imag, t.random_cross_sections()[0], rtol=1e-6)
+
+        raises(ArithmeticError, "FP128 is not enough", Scatterer(gpu, axis_ratio=8, m=1.5, ddelt=1e-14).get_S)
+        raises(ValueError, "imaginary part", Scatterer(gpu, m=1.5 - 0.1j).get_S)
+        raises(TypeError, "axis", lambda: Scatterer(gpu, axis=2))
 
 
 def test_crtblas_run():
@@ -403,6 +621,104 @@ def test_crtblas_run():
     assert res.stdout == "\n" and "Running on the CPU" in res.stderr and "'no such device'" in res.stderr, res
     assert run("no-such-command").returncode == 127
     assert run().returncode == 2
+
+
+def spd_exact(n, extra=0):
+    """The Hilbert matrix with exact fractions, scaled to whole numbers, and x = 1, -2, 3, ..."""
+    scale = math.lcm(*range(1, 2 * n))
+    a = np.array([[scale // (i + j + 1) for j in range(n)] for i in range(n)], dtype=object)
+    x = np.array([(-1) ** i * (i + 1) for i in range(n)], dtype=object)
+    return a, x
+
+
+def test_solve_spd_hilbert():
+    # Condition numbers: 1e13, 1e58, 1e149. The sizes test one block, a full one, and several with padding.
+    for n, bits, good in (10, 64, 15), (40, 256, 60), (100, 1024, 480):
+        a, x = spd_exact(n)
+        got = crtblas.solve_spd(a, a @ x, bits)
+        assert got.shape == (n,)
+        assert max(abs(g - int(w)) for g, w in zip(got, x)) < 2.0**-good, (n, bits)
+    a, x = spd_exact(100)
+    for bits in 64, 128, 256, 400:
+        raises(np.linalg.LinAlgError, f"too close to it for {bits} bits", crtblas.solve_spd, a, a @ x, bits)
+
+
+def test_solve_spd_residual():
+    """Sizes with many blocks: b - a @ x with exact whole numbers."""
+    for n, bits in (64, 128), (65, 256), (200, 512), (321, 192):
+        f = RNG.integers(-(2**20), 2**20, (n, n + 5)).astype(object)
+        a = (f @ f.T).astype(object)
+        b = RNG.integers(-(2**40), 2**40, (n, 3)).astype(object)
+        got = crtblas.solve_spd(a, b, bits)
+        shift = bits + 100
+        whole = np.array([[int(v._mpf_[1]) * (-1) ** v._mpf_[0] * 2 ** (v._mpf_[2] + shift) if v else 0 for v in row] for row in got], dtype=object)
+        rest = (b * 2**shift - a @ whole).ravel()
+        size = max(map(abs, (a @ np.abs(whole)).ravel()))
+        assert max(map(abs, rest)) * 2 ** (bits - 12) < size, (n, bits)
+
+
+def test_solve_spd_numbers():
+    import mpmath
+
+    f = RNG.uniform(-1, 1, (90, 90))
+    a, b = f @ f.T + np.eye(90), RNG.uniform(-1, 1, (90, 2))
+    a = np.tril(a) + np.tril(a, -1).T
+    want = crtblas.solve_spd(a, b)
+    assert np.abs(want.astype(float) - np.linalg.solve(a, b)).max() < 1e-12
+    mpf = np.vectorize(mpmath.mpf, otypes=[object])
+    scale = 2.0 ** RNG.integers(-400, 400, 90)  # exact, and changes no bit of the solution
+    for matrix, right in (
+        (a.astype(quad), b.astype(quad)),
+        (a.astype(object), b.astype(object)),
+        (mpf(a), mpf(b)),
+        (mpmath.matrix(a.tolist()), mpmath.matrix(b.tolist())),
+        (np.asfortranarray(a), b[::1]),
+        (np.tril(a) + np.triu(np.full((90, 90), 7.0), 1), b),  # only the lower triangle counts
+    ):
+        assert (crtblas.solve_spd(matrix, right) == want).all()
+    scaled = crtblas.solve_spd(mpf(a) * mpf(scale) * mpf(scale)[:, None], mpf(b) * mpf(scale)[:, None])
+    with mpmath.workprec(256):  # otherwise, mpmath rounds the products to 53 bits
+        assert (scaled * mpf(scale)[:, None] == want).all()
+    assert (crtblas.solve_spd(a, b[:, 1]) == want[:, 1]).all()
+
+    # 1 / 3 with every number of bits, the numbers in quad that need care, and whole numbers
+    for bits in range(64, 1025, 60):
+        got = crtblas.solve_spd([[3]], [1], bits)[0]
+        assert abs(Fraction(int(got._mpf_[1])) * Fraction(2) ** got._mpf_[2] - Fraction(1, 3)) < Fraction(1, 2 ** (bits + 1))
+    texts = ["1", "-1", "0", "-0.0", "3.3621e-4932", "-1.1897e4932", "-18446744073709551616", "-6.5e-4966"]
+    got = crtblas.solve_spd([[1]], np.array([texts], dtype=quad))[0]
+    assert got[-1] == mpmath.ldexp(-1, -16494)  # the smallest number in FP128
+    with mpmath.workprec(256):
+        for g, text in zip(got[:-1], texts):
+            w = mpmath.mpf(text)
+            assert g == w or abs(g / w - 1) < 1e-30, (g, text)
+    assert crtblas.solve_spd(np.eye(2, dtype=np.uint64), np.array([2**63, 1], dtype=np.uint64))[0] == 2**63
+    assert crtblas.solve_spd(np.zeros((0, 0)), np.zeros(0)).shape == (0,)
+
+
+def test_solve_spd_errors():
+    a = np.eye(70)
+    a[69, 69] = -1
+    raises(np.linalg.LinAlgError, "not positive definite", crtblas.solve_spd, a, np.ones(70))
+    a[69, 69] = 1
+    a[69, 0] = 2
+    raises(np.linalg.LinAlgError, "not positive definite", crtblas.solve_spd, a, np.ones(70))
+    a[69, 0] = 1
+    raises(np.linalg.LinAlgError, "singular", crtblas.solve_spd, a, np.ones(70))
+    # Indefinite, with a tiny pivot. The next row then has numbers that are far too large.
+    for n, k in (3, 0), (11, 5), (130, 5), (130, 100):
+        for power in range(8, 53, 2):
+            a = np.eye(n)
+            a[k + 1, k] = 1 - 2.0**-power
+            a[n - 1, k + 1] = 0.3
+            raises(np.linalg.LinAlgError, "not positive definite", crtblas.solve_spd, a, np.ones(n))
+    raises(CrtblasError, "NaN", crtblas.solve_spd, [[1.0]], [np.inf])
+    raises(CrtblasError, "NaN", crtblas.solve_spd, np.array([["nan"]], dtype=quad), [1.0])
+    raises(TypeError, "complex", crtblas.solve_spd, np.eye(2) * 1j, np.ones(2))
+    raises(TypeError, "Fraction", crtblas.solve_spd, [[Fraction(1, 3)]], [1])
+    raises(ValueError, "bits", crtblas.solve_spd, np.eye(2), np.ones(2), 2000)
+    raises(ValueError, "do not match", crtblas.solve_spd, np.eye(2), np.ones(3))
+    raises(ValueError, "square", crtblas.solve_spd, np.ones((2, 3)), np.ones(2))
 
 
 def test_docs_show_the_real_quickstart():
