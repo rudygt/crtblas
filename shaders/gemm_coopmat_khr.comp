@@ -1,0 +1,132 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// INT8 x INT8 -> INT32 GEMM on the matrix units of any vendor (VK_KHR_cooperative_matrix).
+// Same tiles and buffers as gemm_coopmat.comp, but the size of a cooperative matrix and of a subgroup are
+// specialization constants: 16x16x16 on AMD, 8x8x32 or 8x16x32 on Intel, 16x16x32 on NVIDIA.
+//
+// Block tile: BM=128, BN=128, BK=64 (4 uvec4 per row). Each of the 256 / SG subgroups computes
+// ACC_M x ACC_N cooperative matrices of the tile. coopmat_khr_config() in crtblas.cpp picks the constants.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint CM_M = 16;
+layout(constant_id = 1) const uint CM_N = 16;
+layout(constant_id = 2) const uint CM_K = 32;  // 16, 32 or 64
+layout(constant_id = 3) const uint ACC_M = 2;
+layout(constant_id = 4) const uint ACC_N = 4;
+
+const uint ACC = ACC_M * ACC_N;
+const uint GROUPS_N = 128u / (CM_N * ACC_N); // subgroups side by side in a tile
+const uint STEPS = 64u / CM_K;
+const uint CELL_V4 = CM_M * CM_N / 4u;
+
+layout(std430, binding = 0) readonly buffer InA {
+    uvec4 A_v4[]; // [channels, M_pad, K_v4] (each uvec4 = 16 int8 along K)
+};
+
+layout(std430, binding = 1) readonly buffer InB {
+    uvec4 B_v4[]; // [channels, N_pad, K_v4] (transposed: each uvec4 = 16 int8 along K)
+};
+
+layout(std430, binding = 2) writeonly buffer OutC {
+    int C[]; // [channels, M, sum_stride]
+};
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint M_pad;   // multiple of 128
+    uint N_pad;   // multiple of 128
+    uint K_words; // multiple of 16
+    uint sum_stride; // INT32 row stride of C: N rounded up to a multiple of 4 (16 bytes)
+    uint symmetric;  // 1 = A and B are the same, so skip the tiles above the diagonal
+} pc;
+
+// 5 uvec4 per row: 64 bytes of data and 16 bytes that avoid bank conflicts.
+const uint ROW = 5u;
+shared uvec4 As[128 * 5];
+shared uvec4 Bs[128 * 5];
+
+#define MAT_A coopmat<int8_t, gl_ScopeSubgroup, CM_M, CM_K, gl_MatrixUseA>
+#define MAT_B coopmat<int8_t, gl_ScopeSubgroup, CM_K, CM_N, gl_MatrixUseB>
+#define MAT_C coopmat<int, gl_ScopeSubgroup, CM_M, CM_N, gl_MatrixUseAccumulator>
+
+void main() {
+    if (pc.symmetric != 0u && gl_WorkGroupID.x > gl_WorkGroupID.y) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg_m = (gl_SubgroupID / GROUPS_N) * ACC_M * CM_M; // first row and column of this subgroup
+    uint sg_n = (gl_SubgroupID % GROUPS_N) * ACC_N * CM_N;
+
+    uint tile_n = gl_WorkGroupID.x * 128u;
+    uint tile_m = gl_WorkGroupID.y * 128u;
+    uint ch = gl_WorkGroupID.z;
+
+    uint K_v4 = pc.K_words >> 2u;
+    uint a_base = (ch * pc.M_pad + tile_m) * K_v4;
+    uint b_base = (ch * pc.N_pad + tile_n) * K_v4;
+
+    MAT_C acc[ACC];
+    [[unroll]] for (uint i = 0u; i < ACC; ++i) acc[i] = MAT_C(0);
+
+    uint r = tid >> 2u;
+    uint v = tid & 3u;
+    for (uint kv = 0u; kv < K_v4; kv += 4u) {
+        As[r * ROW + v]         = A_v4[a_base + r * K_v4 + kv + v];
+        As[(r + 64u) * ROW + v] = A_v4[a_base + (r + 64u) * K_v4 + kv + v];
+        Bs[r * ROW + v]         = B_v4[b_base + r * K_v4 + kv + v];
+        Bs[(r + 64u) * ROW + v] = B_v4[b_base + (r + 64u) * K_v4 + kv + v];
+        barrier();
+
+        [[unroll]] for (uint s = 0u; s < STEPS; ++s) {
+            uint k = s * (CM_K / 16u);
+            MAT_A a[ACC_M];
+            MAT_B b[ACC_N];
+            [[unroll]] for (uint i = 0u; i < ACC_M; ++i)
+                coopMatLoad(a[i], As, (sg_m + i * CM_M) * ROW + k, ROW, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < ACC_N; ++j)
+                coopMatLoad(b[j], Bs, (sg_n + j * CM_N) * ROW + k, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < ACC_M; ++i)
+                [[unroll]] for (uint j = 0u; j < ACC_N; ++j)
+                    acc[i * ACC_N + j] = coopMatMulAdd(a[i], b[j], acc[i * ACC_N + j]);
+        }
+        barrier();
+    }
+
+    uint c_base = ch * pc.M * pc.sum_stride;
+    uint cell = gl_SubgroupID * CELL_V4;
+    [[unroll]] for (uint i = 0u; i < ACC_M; ++i) {
+        [[unroll]] for (uint j = 0u; j < ACC_N; ++j) {
+            uint gm = tile_m + sg_m + i * CM_M;
+            uint gn = tile_n + sg_n + j * CM_N;
+            if (gm + CM_M <= pc.M && gn + CM_N <= pc.N) {
+                coopMatStore(acc[i * ACC_N + j], C, c_base + gm * pc.sum_stride + gn, pc.sum_stride,
+                             gl_CooperativeMatrixLayoutRowMajor);
+            } else if (gm < pc.M && gn < pc.N) {
+                // At the edge of C: copy only the entries that exist
+                coopMatStore(acc[i * ACC_N + j], As, cell, CM_N / 4u, gl_CooperativeMatrixLayoutRowMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                for (uint e = gl_SubgroupInvocationID; e < CELL_V4; e += gl_SubgroupSize) {
+                    uint row = gm + e / (CM_N / 4u);
+                    uint col = gn + (e % (CM_N / 4u)) * 4u;
+                    if (row < pc.M) {
+                        uvec4 x = As[cell + e];
+                        uint at = c_base + row * pc.sum_stride + col;
+                        if (col + 0u < pc.N) C[at + 0u] = int(x.x);
+                        if (col + 1u < pc.N) C[at + 1u] = int(x.y);
+                        if (col + 2u < pc.N) C[at + 2u] = int(x.z);
+                        if (col + 3u < pc.N) C[at + 3u] = int(x.w);
+                    }
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup,
+                               gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
+        }
+    }
+}
