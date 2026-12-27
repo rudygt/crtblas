@@ -154,6 +154,7 @@ The GPU must support `shaderFloat64`, `shaderInt64` and hardware integer dot pro
 - [Julia guide](julia/README.md)
 - [Accelerating existing programs](docs/blas.md)
 - [Light scattering by small particles](docs/scattering.md)
+- [Ideas for applications, and what the first tests showed](docs/applications.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Accuracy and numerical contract](docs/accuracy.md)
 - [How it works, and references](docs/algorithm.md)
