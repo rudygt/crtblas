@@ -44,7 +44,7 @@ __all__ = [
     "solve",
     "solve_spd",
 ]
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 #: NumPy dtype of FP128 arrays (IEEE binary128).
 quad = QuadPrecDType()
