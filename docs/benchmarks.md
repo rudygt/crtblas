@@ -43,6 +43,20 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 | **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 4096 | 565.962 ms (243 GF) | **244.987 ms** | **561 GFLOPS** | **2.31×** | 401.084 ms |
 | **AMD Radeon iGPU** (RADV, 2 CU) | Universal DP4A (`v_dot4_i32_i8`) | 1024 | 63.741 ms (33.7 GF) | **52.942 ms** | **40.6 GFLOPS** | **1.20×** | 56.237 ms |
 
+### Matrix Units on an AMD GPU
+
+The integrated Radeon 780M of a Ryzen 7 PRO 8700GE (RDNA 3, Ubuntu 24.04, Mesa RADV 25.2.8), December 2026. Both shaders took turns in the same program, with `CRTBLAS_ACCURACY_FAST`. The times are medians of 7 GPU timestamps, and the results had the same bits. crtblas chooses the matrix units by itself here.
+
+| Type | `N` | INT8 products: DP4A | Matrix units | All GPU steps: DP4A | Matrix units |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `FP64` | 256 | 0.292 ms | **0.187 ms** (1.6×) | 0.972 ms | **0.860 ms** (1.1×) |
+| `FP64` | 512 | 2.090 ms | **1.141 ms** (1.8×) | 3.985 ms | **3.040 ms** (1.3×) |
+| `FP64` | 1024 | 16.257 ms | **8.550 ms** (1.9×) | 22.695 ms | **14.995 ms** (1.5×) |
+| `FP64` | 2048 | 101.064 ms | **62.469 ms** (1.6×) | 117.603 ms | **80.905 ms** (1.5×) |
+| `FP128` | 256 | 0.639 ms | **0.358 ms** (1.8×) | 2.192 ms | **1.928 ms** (1.1×) |
+| `FP128` | 512 | 5.340 ms | **2.653 ms** (2.0×) | 9.994 ms | **7.297 ms** (1.4×) |
+| `FP128` | 1024 | 37.776 ms | **19.691 ms** (1.9×) | 52.126 ms | **36.199 ms** (1.4×) |
+
 ## 3. Zero-Code-Change NumPy (`LD_PRELOAD`) at `4096 × 4096`
 
 | Configuration | Wall Time | Effective Throughput |

@@ -6,7 +6,7 @@ Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are
 
 - **`FP128` with about 34 digits:** matrix products, all eigenvalues and eigenvectors of symmetric matrices, and linear systems (only in Python).
 - **`FP64` faster than the GPU's own `FP64`:** up to 13× on an RTX 4070 Ti SUPER.
-- **Any vendor:** plain Vulkan 1.3, tested on NVIDIA and AMD. It uses NVIDIA's Tensor Cores when they are available.
+- **Any vendor:** plain Vulkan 1.3, tested on NVIDIA and AMD. It uses the matrix units of the GPU where they are faster: NVIDIA's Tensor Cores, and those of newer AMD GPUs.
 - **Reproducible:** the results are bit-identical on every GPU tested.
 - **Use it from Python, Julia or C/C++**, or let it speed up NumPy, SciPy and PySCF without changing them.
 
