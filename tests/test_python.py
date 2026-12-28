@@ -657,6 +657,19 @@ def test_solve_spd_residual():
         assert max(map(abs, rest)) * 2 ** (bits - 12) < size, (n, bits)
 
 
+def test_solve_spd_changing_bits():
+    """Every change of bits replaces a pipeline on the GPU, more often here than there is room for old ones."""
+    f = RNG.integers(-9, 10, (70, 73)).astype(float)
+    a, b = f @ f.T, np.ones(70)
+    want = {}
+    for bits in 128, 256, 512:
+        with Device() as device:
+            want[bits] = device.solve_spd(a, b, bits)
+    with Device() as device:
+        for bits in (128, 256, 512, 256) * 4:
+            assert (device.solve_spd(a, b, bits) == want[bits]).all(), bits
+
+
 def test_solve_spd_numbers():
     import mpmath
 
