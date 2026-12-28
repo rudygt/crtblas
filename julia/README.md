@@ -100,16 +100,17 @@ digits. `:strict` throws one if any input digit would be lost.
 ## Speed
 
 RTX 4070 Ti SUPER against Julia's own `A * B` on one thread of a Ryzen 7 7800X3D (Julia 1.13.5, Windows).
-Times include copying the matrices to the GPU and back:
+Times include copying the matrices to the GPU and back. The `Float128` products use `matmul!`, which reuses
+the result matrix:
 
 | `N` | `Float128`, CPU | `Float128`, GPU | `Float64x2`, CPU | `Float64x2`, GPU |
 | ---: | ---: | ---: | ---: | ---: |
-| 128 | 123 ms | **0.16 ms** | **1.5 ms** | 2.2 ms |
-| 256 | 827 ms | **0.37 ms** | 11.9 ms | **8.0 ms** |
-| 512 | 6650 ms | **1.2 ms** | 104 ms | **40 ms** |
-| 1024 | - | **4.6 ms** | 804 ms | **126 ms** |
-| 2048 | - | **19 ms** | - | - |
-| 4096 | - | **95 ms** | - | - |
+| 128 | 123 ms | **0.14 ms** | **1.5 ms** | 2.2 ms |
+| 256 | 827 ms | **0.33 ms** | 11.9 ms | **8.0 ms** |
+| 512 | 6650 ms | **1.1 ms** | 104 ms | **40 ms** |
+| 1024 | - | **3.4 ms** | 804 ms | **126 ms** |
+| 2048 | - | **14 ms** | - | - |
+| 4096 | - | **64 ms** | - | - |
 
 - **`Float128`** gains the most, because CPUs compute it in software.
 - **`Float64x2`** is much faster on the CPU, and most of its GPU time is spent converting on one CPU thread.

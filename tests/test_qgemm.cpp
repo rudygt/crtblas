@@ -290,6 +290,20 @@ static int run_verify_file(const char *dev, const std::string &dir, int64_t M, i
     return 0;
 }
 
+// Median time of up to five whole calls, including the transfers
+static double median_e2e_ms(crtblas_ctx_t *ctx, int64_t N, const std::vector<crtblas_f128_t> &A,
+                            const std::vector<crtblas_f128_t> &B, std::vector<crtblas_f128_t> &C, int iters) {
+    std::vector<double> samples;
+    for (int i = 0; i < std::max(1, std::min(iters, 5)); ++i) {
+        crtblas_timing_t t{};
+        crtblas_qgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS, N, N, N, from_q(1.0Q), A.data(), N,
+                      B.data(), N, from_q(0.0Q), C.data(), N, &t);
+        samples.push_back(t.total_wall_ms);
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+}
+
 static int run_bench(const char *dev, const std::vector<int64_t> &sizes, int iters, bool bench_cpu) {
     crtblas_ctx_t *ctx = crtblas_create(dev);
     if (!ctx) {
@@ -343,12 +357,10 @@ static int run_bench(const char *dev, const std::vector<int64_t> &sizes, int ite
             }
             max_rel_vs_cpu = static_cast<double>(worst);
 
-            crtblas_timing_t et{};
-            crtblas_qgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
-                          M, N, K, from_q(1.0Q), A.data(), K, B.data(), N, from_q(0.0Q), C_gpu.data(), N, &et);
+            const double e2e_ms = median_e2e_ms(ctx, N, A, B, C_gpu, n_iters);
             double gpu_gf = gflops_work / (gpu_ms * 1e-3);
             std::printf("%-6lld | %11.2f %9.2f | %11.3f %10.1f | %8.1fx | %10.3f | %.2f / %.2f / %.2f (err=%.1e)\n",
-                        (long long)N, cpu_ms, cpu_gf, gpu_ms, gpu_gf, cpu_ms / gpu_ms, et.total_wall_ms,
+                        (long long)N, cpu_ms, cpu_gf, gpu_ms, gpu_gf, cpu_ms / gpu_ms, e2e_ms,
                         t.split_ms, t.gemm_ms, t.reconstruct_ms, max_rel_vs_cpu);
         } else {
             double gpu_ms = 0.0;
@@ -356,12 +368,10 @@ static int run_bench(const char *dev, const std::vector<int64_t> &sizes, int ite
             int n_iters = (N >= 2048) ? std::min(iters, 5) : iters;
             crtblas_bench_qgemm_resident(ctx, M, N, K, A.data(), B.data(), C_gpu.data(), 1, n_iters, &gpu_ms, &t);
 
-            crtblas_timing_t et{};
-            crtblas_qgemm(ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
-                          M, N, K, from_q(1.0Q), A.data(), K, B.data(), N, from_q(0.0Q), C_gpu.data(), N, &et);
+            const double e2e_ms = median_e2e_ms(ctx, N, A, B, C_gpu, n_iters);
             double gpu_gf = gflops_work / (gpu_ms * 1e-3);
             std::printf("%-6lld | %11s %9s | %11.3f %10.1f | %9s | %10.3f | %.2f / %.2f / %.2f\n",
-                        (long long)N, "-", "-", gpu_ms, gpu_gf, "-", et.total_wall_ms,
+                        (long long)N, "-", "-", gpu_ms, gpu_gf, "-", e2e_ms,
                         t.split_ms, t.gemm_ms, t.reconstruct_ms);
         }
         std::fflush(stdout);

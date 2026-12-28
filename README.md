@@ -91,7 +91,7 @@ RTX 4070 Ti SUPER, GPU time without transfers:
 | `FP64` product, `N = 4096` | **9.26 TFLOPS** | 13.5× the card's own `FP64` speed |
 | `FP64` products from quantum chemistry (PySCF) | **4.3–5.5 TFLOPS** | 7.9–9.6× cuBLAS 13, and 1.02–1.28× its `FP64` emulation |
 
-- **Transfers matter:** copying the matrices to the GPU and back is included in the full time, which for the `FP128` product above is 114 ms instead of 32 ms.
+- **Transfers matter:** copying the matrices to the GPU and back is included in the full time, which for the `FP128` product above is 70 ms instead of 32 ms.
 - **Where cuBLAS is faster:** on large square random matrices, its `FP64` emulation beats `crtblas` by 15–25%.
 - **Without Tensor Cores (GTX 1080):** up to **617 GFLOPS** in `FP64` (2.5–2.8× native, 2.0–2.5× cuBLAS 12 on PySCF) and **280 GFLOPS** in `FP128` — faster in quad precision than the card's own native `FP64`.
 - **Eigenvalues:** all eigenvalues and eigenvectors of a 2048 × 2048 `FP128` matrix take 0.93 s in total, with errors of about `2e-34`.
