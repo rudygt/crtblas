@@ -435,6 +435,15 @@ struct crtblas_ctx {
     VkBuf h_stage_up;
     VkBuf h_stage_down;
 
+    // Large host matrices are transferred in pieces, so that the CPU copies one while the GPU transfers another.
+    static constexpr VkDeviceSize kPieceBytes = VkDeviceSize{4} << 20;
+    static constexpr uint32_t kPieceSlots = 16;
+    VkCommandBuffer piece_cmd[kPieceSlots] = {};
+    VkFence piece_fence[kPieceSlots] = {};
+    bool piece_busy[kPieceSlots] = {};
+    uint32_t next_slot = 0;
+    uint32_t direct_types = 0; // memory types for GPU memory that the CPU can write to, or 0
+
     uint32_t find_mem_type(uint32_t type_bits, VkMemoryPropertyFlags req, VkMemoryPropertyFlags pref = 0) {
         VkPhysicalDeviceMemoryProperties mp{};
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
@@ -486,7 +495,9 @@ struct crtblas_ctx {
 
         VkMemoryRequirements mr{};
         vkGetBufferMemoryRequirements(device, b.buffer, &mr);
-        uint32_t mt = find_mem_type(mr.memoryTypeBits, mem_req, mem_pref);
+        uint32_t types = mr.memoryTypeBits;
+        if (map_it && (mem_req & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) types &= direct_types;
+        uint32_t mt = find_mem_type(types, mem_req, mem_pref);
         if (mt == UINT32_MAX) {
             destroy_buf(b);
             return false;
@@ -512,6 +523,15 @@ struct crtblas_ctx {
         }
         b.size = needed;
         return true;
+    }
+
+    // A buffer in GPU memory for a host matrix, mapped if the CPU can write to that memory
+    bool ensure_input_buf(VkBuf &b, VkDeviceSize needed, VkBufferUsageFlags usage) {
+        return (direct_types != 0 &&
+                ensure_buf(b, needed, usage,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, true)) ||
+               ensure_buf(b, needed, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     }
 
     bool create_pipeline(PipelineObj &p, const uint32_t *code, size_t code_bytes,
@@ -601,14 +621,141 @@ struct crtblas_ctx {
             0, 1, &mb, 0, nullptr, 0, nullptr);
     }
 
-    bool submit_and_wait() {
-        vkResetFences(device, 1, &fence);
+    bool submit(VkCommandBuffer cb, VkFence done) {
+        vkResetFences(device, 1, &done);
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
-        return vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        si.pCommandBuffers = &cb;
+        return vkQueueSubmit(queue, 1, &si, done) == VK_SUCCESS;
+    }
+
+    bool wait() { return vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS; }
+
+    bool submit_and_wait() { return submit(cmd, fence) && wait(); }
+
+    bool wait_piece(uint32_t slot) {
+        if (!piece_busy[slot]) return true;
+        piece_busy[slot] = false;
+        return vkWaitForFences(device, 1, &piece_fence[slot], VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    }
+
+    bool wait_all_pieces() {
+        bool ok = true;
+        for (uint32_t i = 0; i < kPieceSlots; ++i) ok = wait_piece(i) && ok;
+        return ok;
+    }
+
+    // Copy one piece on its own, before everything that is submitted later.
+    bool submit_piece(VkBuffer src, VkBuffer dst, const VkBufferCopy &region) {
+        const uint32_t slot = next_slot;
+        if (!wait_piece(slot)) return false;
+        VkCommandBuffer cb = piece_cmd[slot];
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return false;
+        vkCmdCopyBuffer(cb, src, dst, 1, &region);
+        VkMemoryBarrier mb{}; // only downloads need it
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0,
+                             nullptr);
+        if (vkEndCommandBuffer(cb) != VK_SUCCESS || !submit(cb, piece_fence[slot])) return false;
+        piece_busy[slot] = true;
+        next_slot = (slot + 1) % kPieceSlots;
+        return true;
+    }
+
+    static bool in_pieces(VkDeviceSize bytes) { return bytes >= 2 * kPieceBytes; }
+
+    static int64_t rows_per_piece(VkDeviceSize row_bytes) {
+        return std::max<int64_t>(1, static_cast<int64_t>(kPieceBytes / row_bytes));
+    }
+
+    // Bring a host matrix into `dst`, before the commands that are recorded in `cmd` after this call.
+    // `pack(first, last, to)` copies rows to `to`. `offset` is the used part of the upload staging buffer.
+    template <typename Pack>
+    bool upload(const VkBuf &dst, int64_t rows, VkDeviceSize row_bytes, VkDeviceSize &offset, Pack pack) {
+        if (dst.mapped) {
+            pack(0, rows, static_cast<uint8_t *>(dst.mapped));
+            return true;
+        }
+        auto *stage = static_cast<uint8_t *>(h_stage_up.mapped) + offset;
+        const VkDeviceSize start = offset, bytes = static_cast<VkDeviceSize>(rows) * row_bytes;
+        offset += bytes;
+        if (!in_pieces(bytes)) {
+            pack(0, rows, stage);
+            const VkBufferCopy region{start, 0, bytes};
+            vkCmdCopyBuffer(cmd, h_stage_up.buffer, dst.buffer, 1, &region);
+            return true;
+        }
+        const int64_t step = rows_per_piece(row_bytes);
+        for (int64_t first = 0; first < rows; first += step) {
+            const int64_t last = std::min(rows, first + step);
+            const VkDeviceSize at = static_cast<VkDeviceSize>(first) * row_bytes;
+            pack(first, last, stage + at);
+            const VkBufferCopy region{start + at, at, static_cast<VkDeviceSize>(last - first) * row_bytes};
+            if (!submit_piece(h_stage_up.buffer, dst.buffer, region)) return false;
+        }
+        return true;
+    }
+
+    // Submit `cmd`, which computes d_C and the flags, and the transfer of both. Returns when the flags are there.
+    bool run_and_download(int64_t rows, VkDeviceSize row_bytes, uint32_t flags[4]) {
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(rows) * row_bytes;
+        const VkBufferCopy result{0, 0, bytes}, flag_words{0, bytes, 16};
+        if (!in_pieces(bytes)) vkCmdCopyBuffer(cmd, d_C.buffer, h_stage_down.buffer, 1, &result);
+        vkCmdCopyBuffer(cmd, d_flags.buffer, h_stage_down.buffer, 1, &flag_words);
+        if (vkEndCommandBuffer(cmd) != VK_SUCCESS || !submit(cmd, fence)) return false;
+        download_slot = next_slot;
+        download_next = 0;
+        while (in_pieces(bytes) && download_next < rows && download_next < kPieceSlots * rows_per_piece(row_bytes)) {
+            if (!submit_download(rows, row_bytes)) return false;
+        }
+        if (!wait()) return false;
+        std::memcpy(flags, static_cast<const uint8_t *>(h_stage_down.mapped) + bytes, 16);
+        return true;
+    }
+
+    // Pass the rows of the result to `unpack(first, last, from)` as they arrive. With `all_first`, that starts
+    // when all have arrived: the caller's C is then still intact if a transfer fails.
+    template <typename Unpack>
+    bool finish_download(int64_t rows, VkDeviceSize row_bytes, bool all_first, Unpack unpack) {
+        const auto *stage = static_cast<const uint8_t *>(h_stage_down.mapped);
+        if (!in_pieces(static_cast<VkDeviceSize>(rows) * row_bytes)) {
+            unpack(0, rows, stage);
+            return true;
+        }
+        if (all_first) {
+            while (download_next < rows) {
+                if (!submit_download(rows, row_bytes)) return false;
+            }
+            if (!wait_all_pieces()) return false;
+            unpack(0, rows, stage);
+            return true;
+        }
+        const int64_t step = rows_per_piece(row_bytes);
+        for (int64_t first = 0; first < rows; first += step) {
+            if (!wait_piece(download_slot)) return false;
+            download_slot = (download_slot + 1) % kPieceSlots;
+            if (download_next < rows && !submit_download(rows, row_bytes)) return false;
+            unpack(first, std::min(rows, first + step), stage + static_cast<VkDeviceSize>(first) * row_bytes);
+        }
+        return true;
+    }
+
+    uint32_t download_slot = 0; // of the next piece to unpack
+    int64_t download_next = 0;  // first row that is not submitted yet
+
+    bool submit_download(int64_t rows, VkDeviceSize row_bytes) {
+        const int64_t last = std::min(rows, download_next + rows_per_piece(row_bytes));
+        const VkDeviceSize at = static_cast<VkDeviceSize>(download_next) * row_bytes;
+        const VkBufferCopy region{at, at, static_cast<VkDeviceSize>(last - download_next) * row_bytes};
+        download_next = last;
+        return submit_piece(d_C.buffer, h_stage_down.buffer, region);
     }
 
     bool check_limits_n(int64_t M, int64_t N, int64_t K, bool need_ozaki,
@@ -799,9 +946,9 @@ struct crtblas_ctx {
         VkBufferUsageFlags dev_usage =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-        if (!ensure_buf(d_A, szA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!no_b && !ensure_buf(d_B, szB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
-        if (!ensure_buf(d_C, szC, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return false;
+        if (!ensure_input_buf(d_A, szA, dev_usage)) return false;
+        if (!no_b && !ensure_input_buf(d_B, szB, dev_usage)) return false;
+        if (!ensure_input_buf(d_C, szC, dev_usage)) return false;
 
         if (need_ozaki) {
             if (!allocate_ozaki_scratch(M, N, K, num_ch, false, no_b)) return false;
@@ -1145,6 +1292,20 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
             ctx->device_heap_bytes = std::max<uint64_t>(ctx->device_heap_bytes, heap.size);
         }
     }
+    // Without Resizable BAR, the CPU reaches only a small heap of 256 MiB, which is left to other programs.
+    const char *no_direct_env = std::getenv("CRTBLAS_NO_DIRECT_UPLOAD");
+    if (!(no_direct_env && std::strcmp(no_direct_env, "1") == 0)) {
+        constexpr VkMemoryPropertyFlags kDirect = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            const VkMemoryType &type = mem_props.memoryTypes[i];
+            if ((type.propertyFlags & kDirect) == kDirect &&
+                mem_props.memoryHeaps[type.heapIndex].size >= ctx->device_heap_bytes / 2) {
+                ctx->direct_types |= 1u << i;
+            }
+        }
+    }
     ctx->max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange;
     if (const char *mb = std::getenv("CRTBLAS_MAX_BUFFER_MB")) { // to test splitting with small products
         const uint64_t bytes = std::strtoull(mb, nullptr, 10) << 20;
@@ -1282,12 +1443,23 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         crtblas_destroy(ctx);
         return nullptr;
     }
+    cbai.commandBufferCount = crtblas_ctx::kPieceSlots;
+    if (vkAllocateCommandBuffers(ctx->device, &cbai, ctx->piece_cmd) != VK_SUCCESS) {
+        crtblas_destroy(ctx);
+        return nullptr;
+    }
 
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     if (vkCreateFence(ctx->device, &fci, nullptr, &ctx->fence) != VK_SUCCESS) {
         crtblas_destroy(ctx);
         return nullptr;
+    }
+    for (VkFence &f : ctx->piece_fence) {
+        if (vkCreateFence(ctx->device, &fci, nullptr, &f) != VK_SUCCESS) {
+            crtblas_destroy(ctx);
+            return nullptr;
+        }
     }
 
     VkQueryPoolCreateInfo qpci{};
@@ -1420,6 +1592,9 @@ void crtblas_destroy(crtblas_ctx_t *ctx) {
         if (ctx->desc_pool) vkDestroyDescriptorPool(ctx->device, ctx->desc_pool, nullptr);
         if (ctx->query_pool) vkDestroyQueryPool(ctx->device, ctx->query_pool, nullptr);
         if (ctx->fence) vkDestroyFence(ctx->device, ctx->fence, nullptr);
+        for (VkFence f : ctx->piece_fence) {
+            if (f) vkDestroyFence(ctx->device, f, nullptr);
+        }
         if (ctx->cmd_pool) vkDestroyCommandPool(ctx->device, ctx->cmd_pool, nullptr);
         vkDestroyDevice(ctx->device, nullptr);
     }
@@ -1747,11 +1922,12 @@ crtblas_status_t crtblas_dgemm(
     VkDeviceSize szA = static_cast<VkDeviceSize>(M) * K * sizeof(double);
     VkDeviceSize szB = symmetric && !ctx->splitting ? 0 : static_cast<VkDeviceSize>(K) * N * sizeof(double);
     VkDeviceSize szC = static_cast<VkDeviceSize>(M) * N * sizeof(double);
-    VkDeviceSize up_total = szA + szB + (beta != 0.0 ? szC : 0);
-    VkDeviceSize down_total = szC + 16;
 
     auto alloc = [&] {
-        return ctx->allocate_workspace(uM, uN, uK, true, symmetric) && ctx->ensure_staging(up_total, down_total);
+        if (!ctx->allocate_workspace(uM, uN, uK, true, symmetric)) return false;
+        const VkDeviceSize staged = (ctx->d_A.mapped ? 0 : szA) + (ctx->d_B.mapped ? 0 : szB) +
+                                    (beta == 0.0 || ctx->d_C.mapped ? 0 : szC);
+        return ctx->ensure_staging(staged, szC + 16);
     };
     bool allocated;
     if (ctx->reuse_a || ctx->reuse_b) { // reclaiming memory would also free the residues to reuse
@@ -1764,44 +1940,36 @@ crtblas_status_t crtblas_dgemm(
         return ctx->splitting ? CRTBLAS_ERR_VULKAN : split();
     }
 
-    // Copy A, B (and C if beta != 0) into staging upload buffer
-    auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
-    if (!ctx->reuse_a) pack_2d_to_contig(A, a_outer, a_inner, lda, reinterpret_cast<double *>(up_ptr));
-    if (!ctx->reuse_b && !symmetric) pack_2d_to_contig(B, b_outer, b_inner, ldb, reinterpret_cast<double *>(up_ptr + szA));
-    if (beta != 0.0) {
-        pack_2d_to_contig(C, c_outer, c_inner, ldc, reinterpret_cast<double *>(up_ptr + szA + szB));
-    }
-
     vkResetCommandBuffer(ctx->cmd, 0);
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(ctx->cmd, &bi);
 
-    VkBufferCopy cA{0, 0, szA};
-    VkBufferCopy cB{szA, 0, szB};
-    if (!ctx->reuse_a) vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_A.buffer, 1, &cA);
-    if (!ctx->reuse_b && !symmetric) vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
-    if (beta != 0.0) {
-        VkBufferCopy cC{szA + szB, 0, szC};
-        vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_C.buffer, 1, &cC);
+    // Bring A, B (and C if beta != 0) into GPU memory
+    auto upload = [&, offset = VkDeviceSize{0}](const VkBuf &dst, const double *src, int64_t outer, int64_t inner,
+                                                int64_t ld) mutable {
+        return ctx->upload(dst, outer, inner * sizeof(double), offset, [&](int64_t first, int64_t last, uint8_t *to) {
+            pack_2d_to_contig(src + first * ld, last - first, inner, ld, reinterpret_cast<double *>(to));
+        });
+    };
+    if ((!ctx->reuse_a && !upload(ctx->d_A, A, a_outer, a_inner, lda)) ||
+        (!ctx->reuse_b && !symmetric && !upload(ctx->d_B, B, b_outer, b_inner, ldb)) ||
+        (beta != 0.0 && !upload(ctx->d_C, C, c_outer, c_inner, ldc))) {
+        ctx->wait_all_pieces();
+        return CRTBLAS_ERR_VULKAN;
     }
     ctx->mem_barrier(ctx->cmd);
 
     ctx->record_ozaki_compute(ctx->cmd, uM, uN, uK, a_sr, a_sk, b_sr, b_sk, c_sr, c_sc,
                               alpha, beta, P, true, symmetric);
 
-    VkBufferCopy rC{0, 0, szC};
-    VkBufferCopy rF{0, szC, 16};
-    vkCmdCopyBuffer(ctx->cmd, ctx->d_C.buffer, ctx->h_stage_down.buffer, 1, &rC);
-    vkCmdCopyBuffer(ctx->cmd, ctx->d_flags.buffer, ctx->h_stage_down.buffer, 1, &rF);
-
-    vkEndCommandBuffer(ctx->cmd);
-    if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
-
-    auto *down_ptr = static_cast<uint8_t *>(ctx->h_stage_down.mapped);
+    const VkDeviceSize c_row_bytes = static_cast<VkDeviceSize>(c_inner) * sizeof(double);
     uint32_t flags[4] = {};
-    std::memcpy(flags, down_ptr + szC, 16);
+    if (!ctx->run_and_download(c_outer, c_row_bytes, flags)) {
+        ctx->wait_all_pieces();
+        return CRTBLAS_ERR_VULKAN;
+    }
     flags[0] |= ctx->split_flags; // A or B may have been split with an earlier block
 
     if (timing_out) {
@@ -1813,6 +1981,7 @@ crtblas_status_t crtblas_dgemm(
     uint32_t eff_spread = ctx->effective_max_spread(P, false);
     if (ctx->should_fallback(flags[0], eff_spread)) {
         // Safety guard triggered (NaN/Inf, spread, or STRICT truncation) — host C untouched!
+        ctx->wait_all_pieces();
         if (timing_out) {
             auto t_end = std::chrono::steady_clock::now();
             timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -1820,14 +1989,22 @@ crtblas_status_t crtblas_dgemm(
         return CRTBLAS_ERR_FALLBACK;
     }
 
-    if (ctx->triangle == Triangle::None) {
-        unpack_contig_to_2d(reinterpret_cast<const double *>(down_ptr), c_outer, c_inner, ldc, C);
-    } else {
-        for (int64_t i = 0; i < c_outer; ++i) {
-            const auto [first, last] = triangle_row(ctx->triangle, i, c_inner);
-            std::memcpy(C + i * ldc + first, reinterpret_cast<const double *>(down_ptr) + i * c_inner + first,
-                        static_cast<size_t>(last - first) * sizeof(double));
-        }
+    const bool received = ctx->finish_download(
+        c_outer, c_row_bytes, beta != 0.0, [&](int64_t row, int64_t row_end, const uint8_t *from) {
+            const auto *src = reinterpret_cast<const double *>(from);
+            if (ctx->triangle == Triangle::None) {
+                unpack_contig_to_2d(src, row_end - row, c_inner, ldc, C + row * ldc);
+                return;
+            }
+            for (int64_t i = row; i < row_end; ++i) {
+                const auto [first, last] = triangle_row(ctx->triangle, i, c_inner);
+                std::memcpy(C + i * ldc + first, src + (i - row) * c_inner + first,
+                            static_cast<size_t>(last - first) * sizeof(double));
+            }
+        });
+    if (!received) {
+        ctx->wait_all_pieces();
+        return CRTBLAS_ERR_VULKAN;
     }
 
     if (timing_out) {
@@ -2134,14 +2311,10 @@ crtblas_status_t crtblas_qgemm(
 
     if (!ctx->alloc_or_reclaim([&] {
             return ctx->allocate_workspace_n(uM, uN, uK, true, kNumModuliF128, sizeof(crtblas_f128_t)) &&
-                   ctx->ensure_staging(szA + szB, szC + 16);
+                   ctx->ensure_staging((ctx->d_A.mapped ? 0 : szA) + (ctx->d_B.mapped ? 0 : szB), szC + 16);
         })) {
         return ctx->splitting ? CRTBLAS_ERR_VULKAN : split();
     }
-
-    auto *up_ptr = static_cast<uint8_t *>(ctx->h_stage_up.mapped);
-    pack_2d_f128(A, a_outer, a_inner, lda, reinterpret_cast<crtblas_f128_t *>(up_ptr));
-    pack_2d_f128(B, b_outer, b_inner, ldb, reinterpret_cast<crtblas_f128_t *>(up_ptr + szA));
 
     bool direct_gpu = f128_is_zero(beta) && (f128_is_pos_one(alpha) || f128_is_neg_one(alpha));
     uint32_t negate_out = (direct_gpu && f128_is_neg_one(alpha)) ? 1u : 0u;
@@ -2152,26 +2325,28 @@ crtblas_status_t crtblas_qgemm(
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(ctx->cmd, &bi);
 
-    VkBufferCopy cA{0, 0, szA};
-    VkBufferCopy cB{szA, 0, szB};
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_A.buffer, 1, &cA);
-    vkCmdCopyBuffer(ctx->cmd, ctx->h_stage_up.buffer, ctx->d_B.buffer, 1, &cB);
+    auto upload = [&, offset = VkDeviceSize{0}](const VkBuf &dst, const crtblas_f128_t *src, int64_t outer,
+                                                int64_t inner, int64_t ld) mutable {
+        return ctx->upload(dst, outer, inner * sizeof(crtblas_f128_t), offset,
+                           [&](int64_t first, int64_t last, uint8_t *to) {
+            pack_2d_f128(src + first * ld, last - first, inner, ld, reinterpret_cast<crtblas_f128_t *>(to));
+        });
+    };
+    if (!upload(ctx->d_A, A, a_outer, a_inner, lda) || !upload(ctx->d_B, B, b_outer, b_inner, ldb)) {
+        ctx->wait_all_pieces();
+        return CRTBLAS_ERR_VULKAN;
+    }
     ctx->mem_barrier(ctx->cmd);
 
     ctx->record_ozaki_f128_compute(ctx->cmd, uM, uN, uK, a_sr, a_sk, b_sr, b_sk, c_sr, c_sc,
                                    P, negate_out, true);
 
-    VkBufferCopy rC{0, 0, szC};
-    VkBufferCopy rF{0, szC, 16};
-    vkCmdCopyBuffer(ctx->cmd, ctx->d_C.buffer, ctx->h_stage_down.buffer, 1, &rC);
-    vkCmdCopyBuffer(ctx->cmd, ctx->d_flags.buffer, ctx->h_stage_down.buffer, 1, &rF);
-
-    vkEndCommandBuffer(ctx->cmd);
-    if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
-
-    auto *down_ptr = static_cast<uint8_t *>(ctx->h_stage_down.mapped);
+    const VkDeviceSize c_row_bytes = static_cast<VkDeviceSize>(c_inner) * sizeof(crtblas_f128_t);
     uint32_t flags[4] = {};
-    std::memcpy(flags, down_ptr + szC, 16);
+    if (!ctx->run_and_download(c_outer, c_row_bytes, flags)) {
+        ctx->wait_all_pieces();
+        return CRTBLAS_ERR_VULKAN;
+    }
 
     if (timing_out) {
         ctx->read_timestamps(timing_out);
@@ -2181,6 +2356,7 @@ crtblas_status_t crtblas_qgemm(
 
     uint32_t eff_spread = ctx->effective_max_spread(P, true);
     if (ctx->should_fallback(flags[0], eff_spread)) {
+        ctx->wait_all_pieces();
         if (timing_out) {
             auto t_end = std::chrono::steady_clock::now();
             timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
@@ -2188,22 +2364,29 @@ crtblas_status_t crtblas_qgemm(
         return CRTBLAS_ERR_FALLBACK;
     }
 
-    const auto *gpu_res = reinterpret_cast<const crtblas_f128_t *>(down_ptr);
-    if (direct_gpu) {
-        unpack_2d_f128(gpu_res, c_outer, c_inner, ldc, C);
-    } else {
-        __float128 aq = to_q(alpha);
-        __float128 bq = to_q(beta);
-        bool beta_zero = f128_is_zero(beta);
-        for (int64_t i = 0; i < c_outer; ++i) {
-            const crtblas_f128_t *srow = gpu_res + i * c_inner;
-            crtblas_f128_t *drow = C + i * ldc;
-            if (beta_zero) {
-                for (int64_t j = 0; j < c_inner; ++j) drow[j] = from_q(aq * to_q(srow[j]));
-            } else {
-                for (int64_t j = 0; j < c_inner; ++j) drow[j] = from_q(aq * to_q(srow[j]) + bq * to_q(drow[j]));
+    const bool beta_zero = f128_is_zero(beta);
+    const bool received = ctx->finish_download(
+        c_outer, c_row_bytes, !beta_zero, [&](int64_t row, int64_t row_end, const uint8_t *from) {
+            const auto *gpu_res = reinterpret_cast<const crtblas_f128_t *>(from);
+            if (direct_gpu) {
+                unpack_2d_f128(gpu_res, row_end - row, c_inner, ldc, C + row * ldc);
+                return;
             }
-        }
+            const __float128 aq = to_q(alpha);
+            const __float128 bq = to_q(beta);
+            for (int64_t i = row; i < row_end; ++i) {
+                const crtblas_f128_t *srow = gpu_res + (i - row) * c_inner;
+                crtblas_f128_t *drow = C + i * ldc;
+                if (beta_zero) {
+                    for (int64_t j = 0; j < c_inner; ++j) drow[j] = from_q(aq * to_q(srow[j]));
+                } else {
+                    for (int64_t j = 0; j < c_inner; ++j) drow[j] = from_q(aq * to_q(srow[j]) + bq * to_q(drow[j]));
+                }
+            }
+        });
+    if (!received) {
+        ctx->wait_all_pieces();
+        return CRTBLAS_ERR_VULKAN;
     }
 
     if (timing_out) {
