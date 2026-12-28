@@ -1505,6 +1505,7 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; // see crtblas_residues::prepare
     dpci.maxSets = 12;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &dps;
@@ -2581,7 +2582,6 @@ static bool create(crtblas_ctx_t *ctx, PipelineObj &pipe, VkDescriptorSet &ds, c
                    uint32_t bindings, const VkSpecializationInfo *constants) {
     if (pipe.pipeline) return true;
     if (ctx->create_pipeline(pipe, code, size, bindings, sizeof(PushConstants), constants)) {
-        if (ds) return true; // layouts with the same bindings are compatible
         VkDescriptorSetAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         ai.descriptorPool = ctx->desc_pool;
@@ -2597,6 +2597,10 @@ static bool create(crtblas_ctx_t *ctx, PipelineObj &pipe, VkDescriptorSet &ds, c
 bool prepare(crtblas_ctx_t *ctx, uint32_t words, uint32_t P, uint32_t Q, const Buffers &b) {
     const uint32_t constants[3] = {words, P, Q};
     if (std::memcmp(constants, ctx->residues_constants, sizeof constants) != 0) {
+        if (ctx->ds_residues_solve) { // cannot be updated any more once its layout is destroyed
+            vkFreeDescriptorSets(ctx->device, ctx->desc_pool, 1, &ctx->ds_residues_solve);
+            ctx->ds_residues_solve = VK_NULL_HANDLE;
+        }
         ctx->destroy_pipeline(ctx->pipe_residues_solve);
         std::memcpy(ctx->residues_constants, constants, sizeof constants);
     }
