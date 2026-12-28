@@ -2,6 +2,7 @@
 
 Tested on a Ryzen 7800X3D (16-thread) host:
 - **RTX 4070 Ti SUPER in sections 1, 2, 4b and 5:** Windows 11, NVIDIA driver 621.47, commit `130fc7e`. GPU times are GPU timestamps; each value is the median of 5 runs (3 runs in 4b and 5).
+- **Its times with transfers in sections 1 and 2, and the products in 4c except `ZGEMM`:** version 0.4.2, which transfers large matrices while copying them. In sections 1 and 2, each value is the median of 3 program runs, which each take the median of 5 calls.
 - **GTX 1080 (150 W power limit):** Ubuntu 22.04, NVIDIA driver 580.196.07, commit `4cf0681`. GPU times are GPU timestamps (median of 7 iterations at `N ≤ 2048`, 5 at `N = 4096`, and 10 in 4b).
 - **Everything else** (AMD iGPU, sections 3 and 4a on RTX 4070, and the OpenBLAS timings in 4b): Ubuntu 22.04, NVIDIA driver 580.196.07, Mesa RADV 23.2.1, measured on an earlier version.
 
@@ -11,11 +12,11 @@ All GPUs verified **0 raw INT32 sum mismatches** and **0 raw output bit differen
 
 | GPU | Path | `N` | CPU `__float128` (16T) | GPU `FP128` | Effective `FP128` | Speedup vs. CPU | E2E (w/ PCIe) | Max Diff vs. CPU |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 256 | 54.67 ms (0.61 GF) | **0.052 ms** | **645 GFLOPS** | **1,051×** | 0.719 ms (76×) | `2.5e-32` |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 400.77 ms (0.67 GF) | **0.190 ms** | **1.41 TFLOPS** | **2,109×** | 1.554 ms (258×) | `5.9e-32` |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | — | **0.927 ms** | **2.32 TFLOPS** | — | 5.386 ms | — |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | — | **4.586 ms** | **3.75 TFLOPS** | — | 20.794 ms | — |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | — | **31.509 ms** | **4.36 TFLOPS** | — | 114.023 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 256 | 54.67 ms (0.61 GF) | **0.052 ms** | **645 GFLOPS** | **1,051×** | 0.310 ms (176×) | `2.5e-32` |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 400.77 ms (0.67 GF) | **0.190 ms** | **1.41 TFLOPS** | **2,109×** | 0.970 ms (413×) | `5.9e-32` |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | — | **0.927 ms** | **2.32 TFLOPS** | — | 3.660 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | — | **4.586 ms** | **3.75 TFLOPS** | — | 15.165 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | — | **31.509 ms** | **4.36 TFLOPS** | — | 69.894 ms | — |
 | **GTX 1080** (Pascal) | Universal DP4A | 256 | 52.53 ms (0.64 GF) | **0.325 ms** | **103 GFLOPS** | **162×** | 1.970 ms (27×) | `2.5e-32` |
 | **GTX 1080** (Pascal) | Universal DP4A | 512 | 397.02 ms (0.68 GF) | **1.420 ms** | **189 GFLOPS** | **280×** | 7.328 ms (54×) | `5.9e-32` |
 | **GTX 1080** (Pascal) | Universal DP4A | 1024 | — | **8.434 ms** | **255 GFLOPS** | — | 31.866 ms | — |
@@ -32,11 +33,11 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 
 | GPU | Path | `N` | Native FP64 | Ozaki-II GPU | Effective FP64 | Speedup vs. Native | End-to-End (w/ PCIe) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 0.388 ms (692 GF) | **0.099 ms** | **2.71 TFLOPS** | **3.92×** | 0.712 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | 3.060 ms (702 GF) | **0.503 ms** | **4.27 TFLOPS** | **6.08×** | 2.488 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 25.279 ms (680 GF) | **2.521 ms** | **6.81 TFLOPS** | **10.03×** | 10.298 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 200.210 ms (686 GF) | **14.850 ms** | **9.26 TFLOPS** | **13.48×** | 44.307 ms |
-| **RTX 4070 Ti SUPER** (Ada) | Universal DP4A (`NO_COOPMAT=1`) | 2048 | 25.225 ms (681 GF) | **9.117 ms** | **1.88 TFLOPS** | **2.77×** | 16.810 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 0.388 ms (692 GF) | **0.099 ms** | **2.71 TFLOPS** | **3.92×** | 0.591 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | 3.060 ms (702 GF) | **0.503 ms** | **4.27 TFLOPS** | **6.08×** | 1.970 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 25.279 ms (680 GF) | **2.521 ms** | **6.81 TFLOPS** | **10.03×** | 7.436 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 200.210 ms (686 GF) | **14.850 ms** | **9.26 TFLOPS** | **13.48×** | 33.871 ms |
+| **RTX 4070 Ti SUPER** (Ada) | Universal DP4A (`NO_COOPMAT=1`) | 2048 | 25.225 ms (681 GF) | **9.117 ms** | **1.88 TFLOPS** | **2.77×** | 14.087 ms |
 | **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 512 | 1.395 ms (192 GF) | **0.619 ms** | **434 GFLOPS** | **2.25×** | 3.027 ms |
 | **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 1024 | 10.357 ms (207 GF) | **3.696 ms** | **581 GFLOPS** | **2.80×** | 13.160 ms |
 | **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 2048 | 70.479 ms (244 GF) | **27.857 ms** | **617 GFLOPS** | **2.53×** | 66.384 ms |
@@ -133,12 +134,12 @@ These have not been run end to end on the GPU. The programs ran on the CPU of th
 
 | Program | Product | CPU | `crtblas` 4070 |
 | --- | --- | ---: | ---: |
-| NumPy `X.T @ X`, `X` is 6000 × 2000 | `DSYRK` | 61 ms | about 26 ms |
-| NumPy `X.T @ X`, `X` is 8000 × 4000 | `DSYRK` | 309 ms | about 110 ms |
-| GEMMA relatedness matrix, 4,000 samples, per 20,000 variants | `DGEMM` with `A = B` | 1,320 ms | 119 ms |
+| NumPy `X.T @ X`, `X` is 6000 × 2000 | `DSYRK` | 61 ms | about 22 ms |
+| NumPy `X.T @ X`, `X` is 8000 × 4000 | `DSYRK` | 309 ms | about 97 ms |
+| GEMMA relatedness matrix, 4,000 samples, per 20,000 variants | `DGEMM` with `A = B` | 1,320 ms | 77 ms |
 | PySCF crystal RPA, 1344 × 1344 × 6144 | `ZGEMM` | 210 ms | 50 ms |
 
-- **NumPy:** it copies one half of the result to the other itself. The GPU column includes 11 ms and 60 ms for that and for allocating the result, measured on the CPU. The products alone took 15 ms and 50 ms.
+- **NumPy:** it copies one half of the result to the other itself. The GPU column includes 11 ms and 60 ms for that and for allocating the result, measured on the CPU. The products alone took 11 ms and 37 ms.
 - **PySCF crystal RPA:** the whole step takes about 65 s on the CPU for 16 silicon atoms and 40 frequencies, and an estimated 31–39 s with `crtblas`. In our runs, the CPU was much faster with `OPENBLAS_NUM_THREADS=7 OMP_NUM_THREADS=7` than with the default settings, so the comparison uses those. Crystal MP2 does not benefit, because PySCF cuts its products into pieces that are too small.
 - **GEMMA 1.0 (development version):** 8,000 samples and 500,000 variants take about 7.5 minutes on the CPU, scaled up from 20,000 variants, and an estimated 3.7 minutes with `crtblas`. The release 0.98.5 gains only about 7%, because it spends most of its time in a single-threaded step.
 
