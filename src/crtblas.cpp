@@ -968,7 +968,8 @@ struct crtblas_ctx {
 
     // The tiles run row by row, and each row of tiles reads all of B. If its residues do not fit in the cache of the
     // GPU, that takes up to 1.6 times as long, so do it for one strip of B after another. Strips of too few tiles
-    // would keep the GPU busy with several channels at once, which is even slower.
+    // would keep the GPU busy with several channels at once, which is even slower. So a short rest goes into the last
+    // strip, but not a longer one: together they would no longer fit in the cache.
     uint64_t strip_bytes = uint64_t{16} << 20; // of one channel
     uint32_t min_strip_tiles = 256;
 
@@ -977,8 +978,10 @@ struct crtblas_ctx {
         const uint32_t tiles_m = M_pad / tile_mn, tiles_n = N_pad / tile_mn;
         const uint32_t strip = std::max(static_cast<uint32_t>(strip_bytes / (uint64_t{K_pad} * tile_mn)),
                                         (min_strip_tiles + tiles_m - 1) / tiles_m);
-        for (uint32_t first = 0; first < tiles_n; first += strip) {
-            vkCmdDispatchBase(cb, first, 0, 0, std::min(strip, tiles_n - first), tiles_m, num_ch);
+        for (uint32_t first = 0, width; first < tiles_n; first += width) {
+            const uint32_t left = tiles_n - first;
+            width = left <= strip || uint64_t{left - strip} * tiles_m < min_strip_tiles / 2 ? left : strip;
+            vkCmdDispatchBase(cb, first, 0, 0, width, tiles_m, num_ch);
         }
     }
 
@@ -1326,9 +1329,10 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
     }
     ctx->max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange;
     if (const char *narrow = std::getenv("CRTBLAS_NARROW_STRIPS")) { // to test dispatch_gemm with small products
-        if (std::strcmp(narrow, "1") == 0) {
+        const uint32_t tiles = static_cast<uint32_t>(std::strtoul(narrow, nullptr, 10));
+        if (tiles != 0) {
             ctx->strip_bytes = 0;
-            ctx->min_strip_tiles = 1;
+            ctx->min_strip_tiles = tiles;
         }
     }
     if (const char *mb = std::getenv("CRTBLAS_MAX_BUFFER_MB")) { // to test splitting with small products
