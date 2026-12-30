@@ -1,5 +1,5 @@
-/* Only the BLAS functions are visible to the program into which the shim is loaded. */
+/* Only the BLAS and LAPACK functions are visible to the program into which the shim is loaded. */
 {
-    global: dgemm_*; dsyrk_*; zgemm_*; cblas_dgemm*; cblas_dsyrk*; cblas_zgemm*; scipy_*;
+    global: dgemm_*; dsyrk_*; zgemm_*; dpotrf_*; cblas_dgemm*; cblas_dsyrk*; cblas_zgemm*; scipy_*;
     local: *;
 };

@@ -46,7 +46,7 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-coopmat check-buffers check-split check-transfers check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-crtblas-run check-fork check-eigen check-python check-julia
+CHECKS := check-edge check-coopmat check-buffers check-split check-transfers check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-cholesky check-crtblas-run check-fork check-eigen check-python check-julia
 
 # Python with numpy-quaddtype and mpmath, for check-python: python3 if it has it, else a temporary uv environment.
 # Without either, `make check` skips check-python.
@@ -75,13 +75,13 @@ build/spv/%.spv: shaders/%.comp
 build/spv_embed.hpp: $(SPV_FILES) tools/embed_spv.py
 	python3 tools/embed_spv.py $@ $(SPV_FILES)
 
-build/libcrtblas.so: src/crtblas.cpp src/residues.hpp include/crtblas.h build/spv_embed.hpp
+build/libcrtblas.so: src/crtblas.cpp src/cholesky.hpp src/residues.hpp include/crtblas.h build/spv_embed.hpp
 	@mkdir -p build
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -o $@ src/crtblas.cpp $(VK_LIB) -lpthread
 
 # Contains all of crtblas and its own C++ runtime: loaded into another program before that program's own
 # libraries, the system's libstdc++ would replace a newer one that they need.
-build/libcrtblas_shim.so: src/blas_shim.cpp src/blas_shim.map src/refusals.hpp src/crtblas.cpp src/residues.hpp include/crtblas.h build/spv_embed.hpp
+build/libcrtblas_shim.so: src/blas_shim.cpp src/blas_shim.map src/refusals.hpp src/crtblas.cpp src/cholesky.hpp src/residues.hpp include/crtblas.h build/spv_embed.hpp
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -shared -static-libstdc++ -static-libgcc -Wl,--version-script=src/blas_shim.map -o $@ src/blas_shim.cpp src/crtblas.cpp $(VK_LIB) -ldl -lpthread
 
 build/libflexiblas_hook_crtblas.so: src/flexiblas_hook.cpp src/refusals.hpp build/libcrtblas.so
@@ -128,14 +128,14 @@ build/fp128_eigen: examples/fp128_eigen.cpp examples/fp128_eigen.hpp build/libcr
 
 # Not part of `all`: crtblas plus the FP128 eigensolver, used by the Python package. It depends on the
 # Makefile because packages install whatever is in build/.
-build/libcrtblas_eigh.so: src/crtblas.cpp src/residues.hpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
+build/libcrtblas_eigh.so: src/crtblas.cpp src/cholesky.hpp src/residues.hpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) $(VK_INC) -fext-numeric-literals -fopenmp -shared -o $@ src/crtblas.cpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp $(VK_LIB) -lpthread
 
 # The same library for Windows, cross-compiled with MinGW-w64. The Vulkan import library is generated
 # from the functions that are used, because there is no Vulkan SDK for MinGW in Linux distributions.
 MINGW ?= x86_64-w64-mingw32-
 VK_HEADERS := $(abspath $(firstword $(wildcard third_party/vulkan-local/usr/include /usr/include)))
-build/crtblas_eigh.dll: src/crtblas.cpp src/residues.hpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
+build/crtblas_eigh.dll: src/crtblas.cpp src/cholesky.hpp src/residues.hpp src/eigh_capi.cpp src/quad_ops.cpp src/multiprecision.cpp examples/fp128_eigen.hpp include/crtblas.h build/spv_embed.hpp Makefile
 	@mkdir -p build/mingw/include
 	ln -sfn $(VK_HEADERS)/vulkan build/mingw/include/vulkan
 	ln -sfn $(VK_HEADERS)/vk_video build/mingw/include/vk_video
@@ -187,11 +187,11 @@ check-accuracy: check-device
 	$(CHECK_ENV) python3 tests/accuracy_report.py "$(CHECK_DEVICE)"
 
 check-shim-symbols: check-device build/test_shim_symbols
-	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so ./build/test_shim_symbols
+	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 CRTBLAS_MIN_CHOLESKY=250 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so ./build/test_shim_symbols
 	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 ./build/test_shim_symbols --hook build/libflexiblas_hook_crtblas.so
 	$(CHECK_ENV) CRTBLAS_MIN_OPS=100000 CRTBLAS_MIN_AI=0 ./build/test_shim_symbols --hook64 build/libflexiblas_hook_crtblas64.so
 	@notice() { CRTBLAS_VERBOSE=1 LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so "$$@" 2>&1; }; \
-	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM, DSYRK or ZGEMM call was intercepted" && \
+	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM, DSYRK, ZGEMM or DPOTRF call was intercepted" && \
 	test -z "$$(notice /bin/true)" || { echo "FAIL: wrong notice about unused shim"; exit 1; }
 	$(CHECK_ENV) python3 tests/check_refused.py
 
@@ -206,6 +206,9 @@ endef
 check-shim: check-device
 	$(call run_shim,tests/test_numpy_shim.py,)
 	@grep -q "dsyrk(" build/$@.log || { echo "FAIL $@: no DSYRK was offloaded"; exit 1; }
+
+check-cholesky: check-device
+	$(CHECK_ENV) python3 tests/test_cholesky_shim.py
 
 check-crtblas-run: check-device
 	@$(CHECK_ENV) CRTBLAS_LIBRARY=$(CURDIR)/build/libcrtblas.so \

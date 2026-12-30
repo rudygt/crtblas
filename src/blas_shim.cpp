@@ -1,9 +1,10 @@
 // Drop-in BLAS / LD_PRELOAD interceptor for crtblas.
 // Intercepts LP64 (dgemm_, cblas_dgemm) and ILP64 (dgemm_64_, cblas_dgemm64_) calls, with or
 // without the "scipy_" prefix used by the OpenBLAS builds inside NumPy and SciPy wheels.
-// Large dense DGEMMs, DSYRKs and ZGEMMs go to Vulkan Ozaki-II; small shapes, non-finite inputs and safety-guard
+// Large dense DGEMMs, DSYRKs, ZGEMMs and DPOTRFs (Cholesky) go to Vulkan Ozaki-II; small shapes, non-finite inputs and safety-guard
 // triggers transparently fall back to the underlying CPU BLAS.
 
+#include "cholesky.hpp"
 #include "crtblas.h"
 #include "refusals.hpp"
 
@@ -63,6 +64,12 @@ using cblas_zgemm_fn = void (*)(int, int, int,
                                 const void *, Int,
                                 const void *, void *, Int);
 
+template <typename Int>
+using fortran_dpotrf_fn = void (*)(const char *, const Int *, double *, const Int *, Int *, size_t);
+
+template <typename Int>
+using fortran_dtrtri_fn = void (*)(const char *, const char *, const Int *, double *, const Int *, Int *, size_t, size_t);
+
 thread_local bool tl_in_fallback = false;
 
 std::atomic<bool> any_call_intercepted{false};
@@ -82,6 +89,7 @@ struct ShimState {
     bool forked_child = false;
     int64_t min_ops = 512LL * 512LL * 512LL; // 134M MACs (~N=512 cube)
     double min_ai = 32.0;                    // Minimum arithmetic intensity (FLOPs/byte) to amortize PCIe
+    int64_t min_cholesky = 2048;             // Minimum N for DPOTRF, which sends the matrix both ways
     crtblas_accuracy_t accuracy = CRTBLAS_ACCURACY_ACCURATE;
     bool has_explicit_spread = false;
     uint32_t max_spread = 0u;
@@ -111,6 +119,10 @@ struct ShimState {
         if (const char *e = std::getenv("CRTBLAS_MIN_AI")) {
             double v = std::atof(e);
             if (v >= 0.0) min_ai = v;
+        }
+        if (const char *e = std::getenv("CRTBLAS_MIN_CHOLESKY")) {
+            long long v = std::atoll(e);
+            if (v >= 0) min_cholesky = v;
         }
         if (const char *e = std::getenv("CRTBLAS_ACCURACY")) {
             if (std::strcmp(e, "fast") == 0) {
@@ -275,9 +287,11 @@ static bool parse_cblas_trans(int t, crtblas_trans_t *out) {
 }
 
 // Runs `call(ctx, timing)` on the GPU if the product is large enough, and returns whether that worked.
-// `macs` counts real multiply-adds, `bytes` the size of all matrices.
+// `macs` counts real multiply-adds, `bytes` the size of all matrices. A Cholesky factorization has its own limit, and
+// has nothing to do with refused products.
 template <typename Call>
-static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool valid, double macs, double bytes, Call call) {
+static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool valid, double macs, double bytes, Call call,
+                    bool cholesky = false) {
     if (tl_in_fallback) return false;
     any_call_intercepted.store(true, std::memory_order_relaxed);
     register_atfork_once();
@@ -295,7 +309,7 @@ static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool vali
         return false;
     }
 
-    if (macs < static_cast<double>(st.min_ops) || 2.0 * macs / bytes < st.min_ai) {
+    if (cholesky ? N < st.min_cholesky : macs < static_cast<double>(st.min_ops) || 2.0 * macs / bytes < st.min_ai) {
         st.cpu_small_calls.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&st.mu);
         return false;
@@ -307,7 +321,7 @@ static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool vali
         return false;
     }
 
-    if (st.refusals.skip()) {
+    if (!cholesky && st.refusals.skip()) {
         st.fallback_calls.fetch_add(1, std::memory_order_relaxed);
         pthread_mutex_unlock(&st.mu);
         return false;
@@ -316,10 +330,13 @@ static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool vali
     crtblas_timing_t timing{};
     const crtblas_status_t rc = call(st.ctx, &timing);
     if (rc == CRTBLAS_OK) {
-        st.refusals.accepted();
+        if (!cholesky) st.refusals.accepted();
         st.offloaded_calls.fetch_add(1, std::memory_order_relaxed);
         st.offloaded_gflops += 2.0 * macs * 1e-9;
-        if (st.verbose) {
+        if (st.verbose && cholesky) {
+            std::fprintf(stderr, "[crtblas] %s(%lldx%lld) wall=%.3fms\n", name, static_cast<long long>(N),
+                         static_cast<long long>(N), timing.total_wall_ms);
+        } else if (st.verbose) {
             std::fprintf(stderr,
                          "[crtblas] %s(%lldx%lldx%lld) GPU=%.3fms wall=%.3fms (split=%.2f gemm=%.2f crt=%.2f)\n",
                          name, static_cast<long long>(M), static_cast<long long>(N), static_cast<long long>(K),
@@ -336,7 +353,7 @@ static bool offload(const char *name, int64_t M, int64_t N, int64_t K, bool vali
                      "[crtblas] Fallback to CPU BLAS (%s, rc=%d, flags=0x%x, spread=%u)\n",
                      name, static_cast<int>(rc), timing.flags, timing.max_spread);
     }
-    st.refusals.refused(rc, timing.flags, st.accuracy, "crtblas");
+    if (!cholesky) st.refusals.refused(rc, timing.flags, st.accuracy, "crtblas");
     pthread_mutex_unlock(&st.mu);
     return false;
 }
@@ -497,6 +514,44 @@ static void c_dsyrk(std::atomic<void *> &cache, const char *name, const void *se
     real_fn(Order, Uplo, Trans, N, K, alpha, A, lda, beta, C, ldc);
 }
 
+// The GPU does the products. The program's own LAPACK factors and inverts the small blocks on the diagonal.
+template <typename Int>
+static void fortran_dpotrf(std::atomic<void *> &cache, std::atomic<void *> &trtri_cache, const char *name,
+                           const char *trtri_name, const void *self_addr, const char *uplo, const Int *n, double *a,
+                           const Int *lda, Int *info, size_t len_u) {
+    auto real_fn = resolve_cached_blas<fortran_dpotrf_fn<Int>>(cache, name, self_addr);
+    crtblas_uplo_t ul{};
+    if (!tl_in_fallback && uplo && n && a && lda && info && parse_uplo_char(*uplo, &ul)) {
+        const double size = static_cast<double>(*n);
+        const bool done = offload("dpotrf", *n, *n, *n, *lda >= *n, size * size * size / 6.0, 8.0 * size * size,
+                                  [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
+            if (!trtri_cache.load(std::memory_order_acquire)) {
+                trtri_cache.store(find_real_sym(trtri_name, self_addr), std::memory_order_release);
+            }
+            const auto trtri = reinterpret_cast<fortran_dtrtri_fn<Int>>(trtri_cache.load(std::memory_order_acquire));
+            if (!trtri) return CRTBLAS_ERR_FALLBACK;
+            FallbackScope guard; // LAPACK may call DGEMM or DSYRK, which must not wait for this call to end
+            const auto factor = [&](int64_t w, int64_t ld, double *l, double *v) {
+                const Int size_w = static_cast<Int>(w), size_ld = static_cast<Int>(ld);
+                Int failed = 0;
+                real_fn(uplo, &size_w, l, &size_ld, &failed, 1);
+                if (failed != 0) return false;
+                std::memcpy(v, l, static_cast<size_t>(w * ld) * sizeof(double));
+                trtri(uplo, "N", &size_w, v, &size_ld, &failed, 1, 1);
+                return failed == 0;
+            };
+            return crtblas_cholesky(ctx, ul == CRTBLAS_UPPER, *n, a, *lda, factor, t);
+        }, true);
+        if (done) {
+            *info = 0;
+            return;
+        }
+    }
+    // Without a FallbackScope: if this LAPACK calls DGEMM or DSYRK, those can still use the GPU. After a failure it
+    // starts from the unchanged matrix, and reports where the matrix is not positive definite.
+    real_fn(uplo, n, a, lda, info, len_u);
+}
+
 // Without this notice, a program whose BLAS uses other names would run entirely on the CPU with no
 // sign that the shim did nothing. Programs that load no BLAS, such as subprocesses, stay silent.
 struct UnusedNotice {
@@ -511,7 +566,7 @@ struct UnusedNotice {
             const char *file = std::strrchr(path.c_str(), '/');
             file = file ? file + 1 : path.c_str();
             if (std::strstr(file, "blas") || std::strstr(file, "mkl")) {
-                std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM, DSYRK or ZGEMM call was intercepted\n",
+                std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM, DSYRK, ZGEMM or DPOTRF call was intercepted\n",
                              program_invocation_short_name, file);
                 return;
             }
@@ -574,6 +629,13 @@ struct UnusedNotice {
                      M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);                                \
     }
 
+#define DEFINE_FORTRAN_DPOTRF(name, trtri, Int)                                                    \
+    void name(const char *uplo, const Int *n, double *a, const Int *lda, Int *info, size_t len_u) { \
+        static std::atomic<void *> cache{nullptr}, trtri_cache{nullptr};                           \
+        fortran_dpotrf<Int>(cache, trtri_cache, #name, #trtri, reinterpret_cast<const void *>(&name), \
+                            uplo, n, a, lda, info, len_u);                                         \
+    }
+
 extern "C" {
 
 // Standard BLAS, and ILP64 OpenBLAS with the 64_ suffix (older NumPy wheels).
@@ -589,6 +651,8 @@ DEFINE_FORTRAN_ZGEMM(zgemm_, int)
 DEFINE_CBLAS_ZGEMM(cblas_zgemm, int)
 DEFINE_FORTRAN_ZGEMM(zgemm_64_, int64_t)
 DEFINE_CBLAS_ZGEMM(cblas_zgemm64_, int64_t)
+DEFINE_FORTRAN_DPOTRF(dpotrf_, dtrtri_, int)
+DEFINE_FORTRAN_DPOTRF(dpotrf_64_, dtrtri_64_, int64_t)
 
 // The OpenBLAS builds bundled with newer NumPy and SciPy wheels.
 DEFINE_FORTRAN_DGEMM(scipy_dgemm_, int)
@@ -603,5 +667,7 @@ DEFINE_FORTRAN_ZGEMM(scipy_zgemm_, int)
 DEFINE_CBLAS_ZGEMM(scipy_cblas_zgemm, int)
 DEFINE_FORTRAN_ZGEMM(scipy_zgemm_64_, int64_t)
 DEFINE_CBLAS_ZGEMM(scipy_cblas_zgemm64_, int64_t)
+DEFINE_FORTRAN_DPOTRF(scipy_dpotrf_, scipy_dtrtri_, int)
+DEFINE_FORTRAN_DPOTRF(scipy_dpotrf_64_, scipy_dtrtri_64_, int64_t)
 
 } // extern "C"

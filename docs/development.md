@@ -24,7 +24,7 @@ Build outputs in `build/`:
 
 ## Test and benchmark
 
-`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety, eigensolver, Python package and Julia package tests. It needs NumPy but no GPU (the eigensolver test also needs LAPACK, the Python package test `uv`, or `numpy-quaddtype` and `mpmath`, and the Julia package test Julia; each is skipped without it): by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
+`make check` runs the edge-case, bit-exactness, accuracy, shim, fork-safety, eigensolver, Python package and Julia package tests. It needs NumPy but no GPU (the Cholesky test covers more with SciPy, the eigensolver test also needs LAPACK, the Python package test `uv`, or `numpy-quaddtype` and `mpmath`, and the Julia package test Julia; each is skipped without it): by default it uses Mesa's CPU Vulkan driver (`llvmpipe`, from `mesa-vulkan-drivers`), which covers the DP4A path but not cooperative matrices.
 
 ```bash
 make -j check                      # CPU Vulkan driver
