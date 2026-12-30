@@ -1,5 +1,11 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VERIFY // compiled three times: without a check (0), with the fast one (1) and with the full one (2)
+#define VERIFY 0
+#endif
+#if VERIFY != 0
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -34,6 +40,10 @@ layout(push_constant) uniform PC {
     double beta;
     uint   check;     // 1 = compare the error bound of each element with sum |a||b|
     uint   symmetric; // 1 = the sums are symmetric, and only those up to the diagonal are there
+#if VERIFY != 0
+    float limit; // see check_size in verify.glsl
+    uint seed;
+#endif
 } pc;
 
 const int MODULI[16] = int[16](
@@ -169,7 +179,17 @@ uvec2 u128_to_double_bits(uint64_t w1, uint64_t w0, bool neg, int exp_shift) {
     return uvec2(lo, hi);
 }
 
+#if VERIFY != 0
+#include "verify.glsl"
+#endif
+#if VERIFY == 2
+shared int64_t part[256];
+int64_t checked = 0l; // the left side of the check in verify.glsl, for one element
+
+void element() {
+#else
 void main() {
+#endif
     uint col = gl_GlobalInvocationID.x;
     uint row = gl_GlobalInvocationID.y;
     if (row >= pc.M || col >= pc.N) return;
@@ -183,6 +203,9 @@ void main() {
     // Channel 0 (mod 256)
     {
         int r = sums[idx] & 255;
+#if VERIFY == 2
+        checked += wide(sums[idx], random(pc.seed, 0u));
+#endif
         int q = (r * M_INV[0]) & 255;
         q_over_m += double(q) * INV_MOD[0];
         a0 += q * MP[0][0]; a1 += q * MP[0][1]; a2 += q * MP[0][2];
@@ -193,6 +216,9 @@ void main() {
     for (int c = 1; c < 16; ++c) {
         uint um = uint(MODULI[c]);
         int s = sums[uint(c) * stride_ch + idx];
+#if VERIFY == 2
+        checked += wide(s, random(pc.seed, uint(c)));
+#endif
         uint ur;
         if (s >= 0) {
             ur = uint(s) % um;
@@ -207,6 +233,9 @@ void main() {
     }
 
     int t = int(round(q_over_m));
+#if VERIFY != 0
+    check_size(q_over_m, pc.limit);
+#endif
     a0 -= t * M_LIMBS[0];
     a1 -= t * M_LIMBS[1];
     a2 -= t * M_LIMBS[2];
@@ -262,6 +291,9 @@ void main() {
         uint nb = uint(exp_b[pc.N + col]);
         double err = double((na & 1u) != 0u ? nb >> 1u : 0u) + double((nb & 1u) != 0u ? na >> 1u : 0u);
         double terms = double(sums[16u * stride_ch + idx]);
+#if VERIFY == 2
+        checked += wide(sums[16u * stride_ch + idx], random(pc.seed, 16u));
+#endif
         // 2^-P * err / 2^7 <= 2^-38 * terms / 2^14
         if (err > terms * double(1u << uint(pc.P - 45))) {
             atomicOr(flags[0], 8u);
@@ -284,3 +316,22 @@ void main() {
         }
     }
 }
+
+#if VERIFY == 2
+void main() {
+    element();
+    checked *= wide(random(pc.seed, 64u + gl_GlobalInvocationID.x), random(pc.seed, 64u + pc.N + gl_GlobalInvocationID.y));
+    uint id = gl_LocalInvocationIndex;
+    part[id] = checked;
+    barrier();
+    if (id < 16u) {
+        for (uint i = id + 16u; i < 256u; i += 16u) checked += part[i];
+        part[id] = checked;
+    }
+    barrier();
+    if (id == 0u) {
+        for (uint i = 1u; i < 16u; ++i) checked += part[i];
+        add_to_total(checked);
+    }
+}
+#endif

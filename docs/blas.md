@@ -81,6 +81,7 @@ These apply to both the shim and the hook plugin. `CRTBLAS_DEVICE`, `CRTBLAS_NO_
 - `CRTBLAS_MIN_AI` — Minimum arithmetic intensity in FLOPs/byte, $\frac{2MNK}{8(MK + KN + MN)}$ for `DGEMM`, $\frac{N^2 K}{8(NK + N^2)}$ for `DSYRK` and $\frac{8MNK}{16(MK + KN + MN)}$ for `ZGEMM`, to offload over PCIe (default: `32`). Keeps skinny PCIe-bound contractions on CPU cache.
 - `CRTBLAS_ACCURACY` — `strict` (zero input-bit truncation; exact $\le 0.5$ ULP product or CPU fallback), `accurate` *(default; runs on the CPU if a result could lose too many digits, see [Accuracy](accuracy.md))*, or `fast` (NaN/Inf guard only; standard Ozaki-II normwise accuracy).
 - `CRTBLAS_MAX_SPREAD` — Optional explicit override for max allowed intra-row/col exponent spread (`0` disables the spread check while preserving NaN/Inf and `strict` truncation checks).
+- `CRTBLAS_VERIFY` — `off` *(default)*, `fast` or `full`: [check every product on the GPU](accuracy.md#checking-the-gpu), and compute it again on the CPU if it is wrong.
 - `CRTBLAS_NO_COOPMAT=1` — Force the universal DP4A shader even on GPUs with matrix units.
 - `CRTBLAS_COOPMAT` — Testing only: `khr` uses `VK_KHR_cooperative_matrix` even if DP4A is faster, `nv` uses `VK_NV_cooperative_matrix`.
 - `CRTBLAS_NO_DIRECT_UPLOAD=1` — Testing only: copy matrices through a transfer area even if the CPU can write directly into GPU memory (Resizable BAR).

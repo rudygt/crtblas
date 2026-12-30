@@ -18,6 +18,7 @@ Build outputs in `build/`:
 - `build/test_buffers` — GPU-resident buffer & `crtblas_dgemm_dev` / `crtblas_qgemm_dev` verification suite.
 - `build/test_split` — Checks that products too large for the GPU, which run in blocks, give the same bits as in one piece. It sets `CRTBLAS_MAX_BUFFER_MB`, which lowers the buffer limit so that small products are split, and `CRTBLAS_NARROW_STRIPS`, the smallest number of tiles in a strip, which runs the `INT8` step in many parts, as for products larger than the GPU cache. Also tests `crtblas_dsyrk`, and `crtblas_dgemm` with the same matrix as `A` and `B`.
 - `build/test_transfers` — Checks products of large host matrices, which are written directly into GPU memory or transferred in pieces. Both ways must give the same bits as small tiles, and a refused product must leave `C` unchanged.
+- `build/test_verify` — Checks `crtblas_set_verify`: correct products must pass with the same bits, and wrong sums, which the test writes into GPU memory, must be found: always by the full check, mostly by the fast one.
 - `build/test_zgemm` — Complex FP64 (`ZGEMM`) verifier and benchmark CLI.
 - `build/test_qgemm` — FP128 (`binary128`) edge-case verifier and GPU vs. multi-threaded CPU `__float128` benchmark CLI.
 - `build/fp128_eigen` — `FP128` symmetric eigensolver example. Not built by default: run `make build/fp128_eigen` (needs LAPACK, e.g. `liblapack-dev`, or set `LAPACK_LIBS`).

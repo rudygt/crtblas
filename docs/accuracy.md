@@ -26,6 +26,28 @@ Accepted: random and orthogonal matrices, $X^T X$ with columns in different unit
 
 If the shim or the FlexiBLAS plugin sees several refusals in a row, it sends the next large products straight to the CPU, tries again now and then, and prints one message.
 
+### Checking the GPU
+
+An overclocked GPU, faulty memory or a driver error can change a result without any message. `crtblas` can check its products on the GPU. This is off by default. A product found to be wrong returns `CRTBLAS_ERR_CORRUPTED`.
+
+| Mode | C | Python | Environment |
+| --- | --- | --- | --- |
+| Fast | `crtblas_set_verify(ctx, CRTBLAS_VERIFY_FAST)` | `Device(verify="fast")` | `CRTBLAS_VERIFY=fast` |
+| Full | `crtblas_set_verify(ctx, CRTBLAS_VERIFY_FULL)` | `Device(verify="full")` | `CRTBLAS_VERIFY=full` |
+
+- **Fast:** each result is first a whole number of at most $K \cdot 2^{2P}$, a small part of the range that the remainders can represent. A wrong remainder mostly moves it out of this limit, which takes one comparison to see. In tests with random flipped bits and `K` from 256 to 8192, this found 55 to 99% of single wrong sums, and all cases with 16 wrong sums in a row. It misses errors that are the same in all channels, such as a missing part of a product.
+- **Full:** also uses [Freivalds' method](https://doi.org/10.1007/3-540-09526-8_5). It adds up the INT32 sums of all channels, multiplied by random numbers, and computes the same total from the remainders of $A$ and $B$, which is much less work than the product. All of these are whole numbers, so the totals must be equal, without any tolerance. The chance to miss wrong sums is below $2^{-25}$ for each product, whichever and however many are wrong, if the random numbers are independent.
+- **Not covered:** transfers, the rounding of the result, and `solve_spd`. The full check starts from the remainders, so it does not find errors in the conversion to them.
+
+See [`shaders/verify.glsl`](../shaders/verify.glsl). Additional GPU time on an RTX 4070 Ti SUPER, measured in December 2026, without transfers:
+
+| `N` | Fast, `FP64` | Fast, `FP128` | Full, `FP64` | Full, `FP128` |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 3.2% | 1.3% | 33% | 40% |
+| 1024 | 2.7% | 0.4% | 24% | 17% |
+| 2048 | 2.1% | 0.2% | 13% | 12% |
+| 4096 | 1.5% | 0.1% | 8% | 8% |
+
 ### Other guarantees
 
 The `strict` guarantee covers the product $op(A) \, op(B)$. Applying `alpha` and `beta` afterwards is ordinary FP64 arithmetic, so the final result is correctly rounded only for `alpha = 1`, `beta = 0`.

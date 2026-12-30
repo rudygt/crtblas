@@ -29,7 +29,8 @@ typedef enum {
     CRTBLAS_ERR_NO_DEVICE   = -1,
     CRTBLAS_ERR_VULKAN      = -2,
     CRTBLAS_ERR_INVALID_ARG = -3,
-    CRTBLAS_ERR_FALLBACK    = 1   /* Input triggered safety guard (NaN/Inf/spread/truncation/limits) */
+    CRTBLAS_ERR_FALLBACK    = 1,  /* Input triggered safety guard (NaN/Inf/spread/truncation/limits) */
+    CRTBLAS_ERR_CORRUPTED   = 2   /* The GPU multiplied wrongly, see crtblas_set_verify */
 } crtblas_status_t;
 
 /* Accuracy contract modes controlling input-splitting safety guards:
@@ -60,6 +61,7 @@ typedef enum {
 #define CRTBLAS_FLAG_NONFINITE 0x1u /* NaN or Inf encountered in A or B */
 #define CRTBLAS_FLAG_SPREAD    0x2u /* Row/column exponent spread exceeded max_spread */
 #define CRTBLAS_FLAG_TRUNCATED 0x4u /* At least one non-zero input mantissa bit was truncated */
+#define CRTBLAS_FLAG_CORRUPTED 0x10u /* crtblas_set_verify found a wrong product */
 #define CRTBLAS_FLAG_INACCURATE 0x8u /* Set with SPREAD, unless ACCURATE found the result accurate anyway */
 
 typedef struct {
@@ -109,6 +111,34 @@ void crtblas_set_accuracy(crtblas_ctx_t *ctx, crtblas_accuracy_t mode);
  * 0 disables the spread guard while keeping NaN/Inf and STRICT truncation checks). With an explicit
  * limit, a wider spread is always refused, even if the result would be accurate. */
 void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread);
+
+/* Checks of the products on the GPU, for example for an unstable GPU or a flipped bit in its memory:
+ *  - CRTBLAS_VERIFY_OFF: no check. The default, unless the environment variable CRTBLAS_VERIFY is fast or full.
+ *  - CRTBLAS_VERIFY_FAST:
+ *      Tests if the size of each reconstructed whole number is possible. Takes about 0 to 3 % more GPU time.
+ *      Finds 55 to 99 % of single wrong sums, depending on K, and nearly always finds errors in many elements.
+ *      Misses errors that are the same in all channels, such as a missing part of a product.
+ *  - CRTBLAS_VERIFY_FULL:
+ *      Also multiplies the INT32 sums of all channels by random numbers, adds them up, and compares that with
+ *      the same total computed from the factors. Both are exact, so it needs no tolerance. If any sums are
+ *      wrong, it finds that with a probability above 1 - 2^-25. Takes about 8 % more GPU time for
+ *      N = 4096, and more for smaller products.
+ * After an error, the call returns CRTBLAS_ERR_CORRUPTED, with C as described for CRTBLAS_ERR_FALLBACK, and may
+ * be repeated. The checks do not cover transfers, the rounding of the result, the benchmark helpers or
+ * solve_spd.
+ */
+typedef enum {
+    CRTBLAS_VERIFY_OFF  = 0,
+    CRTBLAS_VERIFY_FAST = 1,
+    CRTBLAS_VERIFY_FULL = 2
+} crtblas_verify_t;
+
+/* Returns CRTBLAS_ERR_VULKAN, and keeps the earlier mode, if the checks cannot be set up. */
+crtblas_status_t crtblas_set_verify(crtblas_ctx_t *ctx, crtblas_verify_t mode);
+
+/* Test helper: in the next product, replace one INT32 sum before the check and the reconstruction. `index`
+ * counts in the array [channels, M, N rounded up to a multiple of 4]. Several calls replace several sums. */
+void crtblas_debug_corrupt_sum(crtblas_ctx_t *ctx, int64_t index, int32_t value);
 
 /* Full Ozaki-II FP64 DGEMM: C = alpha * op(A) * op(B) + beta * C.
  * Notes:

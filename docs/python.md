@@ -114,7 +114,7 @@ with crtblas.Device("4070") as gpu:
     ...
 ```
 
-`Device(spec=None, accuracy="fast")` opens one GPU. `spec` is a device index or part of its name; by
+`Device(spec=None, accuracy="fast", *, verify=None)` opens one GPU. `spec` is a device index or part of its name; by
 default the `CRTBLAS_DEVICE` environment variable or the best available GPU is used.
 `crtblas.list_devices()` shows what is available. `crtblas.matmul`, `crtblas.eigh` and `crtblas.solve` are
 shortcuts that use one shared default device.
@@ -140,6 +140,11 @@ shortcuts that use one shared default device.
 `accuracy` applies to `matmul`. `"fast"` is accurate relative to the largest entries of each row of `a` and
 column of `b`. `"accurate"` raises an error if those entries differ so much in size that a result could lose
 many digits. `"strict"` raises one if any input digit would be lost.
+
+`verify` lets the GPU check its products, to find errors of an unstable GPU or its memory. A wrong product raises
+an error. `"fast"` takes 0 to 3% more GPU time and finds most errors. `"full"` misses practically none, but takes
+about 8% more for `N = 4096`, and more for smaller matrices. By default, the `CRTBLAS_VERIFY` environment variable
+decides, else it is `"off"`. `solve_spd` is not checked. See [Accuracy](accuracy.md#checking-the-gpu).
 
 ## Linear systems
 

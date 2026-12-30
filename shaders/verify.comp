@@ -1,0 +1,72 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InA {
+    uint A[]; // [channels, M_pad, K_words]
+};
+
+layout(std430, binding = 1) readonly buffer InB {
+    uint B[]; // [channels, N_pad, K_words]
+};
+
+layout(std430, binding = 2) buffer Combined {
+    int64_t combined[]; // [2, channels, 4 K_words]: the rows of A, then those of B, multiplied by x or y and added
+};
+
+layout(std430, binding = 3) buffer OutFlags {
+    uint flags[]; // see split_matrix.comp
+};
+
+layout(push_constant) uniform PC {
+    uint step;     // 0 = add up the rows of A, 1 = those of B, 2 = multiply both
+    uint rows;     // M or N
+    uint rows_pad;
+    uint K_words;  // multiple of 8
+    uint channels;
+    uint first;    // number of the first random number for the rows
+    uint seed;
+} pc;
+
+#include "verify.glsl"
+
+shared int64_t part[64];
+
+void combine_rows() {
+    uint ch = gl_WorkGroupID.y, word = gl_GlobalInvocationID.x;
+    if (word >= pc.K_words) return;
+    uint base = ch * pc.rows_pad * pc.K_words + word;
+    int64_t s0 = 0l, s1 = 0l, s2 = 0l, s3 = 0l;
+    for (uint row = 0u; row < pc.rows; ++row) {
+        uint at = base + row * pc.K_words;
+        int e = int(pc.step == 0u ? A[at] : B[at]);
+        int x = random(pc.seed, pc.first + row);
+        s0 += wide(bitfieldExtract(e, 0, 8), x);
+        s1 += wide(bitfieldExtract(e, 8, 8), x);
+        s2 += wide(bitfieldExtract(e, 16, 8), x);
+        s3 += wide(e >> 24, x);
+    }
+    uint to = ((pc.step * pc.channels + ch) * pc.K_words + word) * 4u;
+    combined[to] = s0;
+    combined[to + 1u] = s1;
+    combined[to + 2u] = s2;
+    combined[to + 3u] = s3;
+}
+
+void main() {
+    if (pc.step < 2u) {
+        combine_rows();
+        return;
+    }
+    uint id = gl_LocalInvocationID.x, ch = gl_WorkGroupID.y, K = pc.K_words * 4u;
+    int64_t sum = 0l;
+    for (uint k = id; k < K; k += 64u) sum += combined[ch * K + k] * combined[(pc.channels + ch) * K + k];
+    part[id] = sum;
+    barrier();
+    if (id == 0u) {
+        for (uint i = 1u; i < 64u; ++i) sum += part[i];
+        add_to_total(-sum * int64_t(random(pc.seed, ch)));
+    }
+}

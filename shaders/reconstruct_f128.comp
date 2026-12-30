@@ -1,5 +1,11 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifndef VERIFY // compiled three times: without a check (0), with the fast one (1) and with the full one (2)
+#define VERIFY 0
+#endif
+#if VERIFY != 0
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 // Exact 34-channel CRT reconstruction -> IEEE-754 binary128 (FP128, 16 bytes)
 // Uses 6 x 44-bit signed int64 limbs (264-bit signed exact accumulator, >100x headroom)
@@ -23,6 +29,12 @@ layout(std430, binding = 3) writeonly buffer OutC {
     uvec4 C[]; // IEEE-754 binary128 elements (16 bytes each)
 };
 
+#if VERIFY != 0
+layout(std430, binding = 4) buffer OutFlags {
+    uint flags[]; // see split_matrix.comp
+};
+#endif
+
 layout(push_constant) uniform PC {
     uint M;
     uint N;
@@ -31,6 +43,10 @@ layout(push_constant) uniform PC {
     int  P;
     uint negate_out; // 1 to flip output sign (for alpha == -1.0 && beta == 0.0)
     uint sum_stride; // INT32 row stride of sums (N rounded up to a multiple of 4)
+#if VERIFY != 0
+    float limit; // see check_size in verify.glsl
+    uint seed;
+#endif
 } pc;
 
 const uint MODULI34[34] = uint[34](
@@ -241,7 +257,17 @@ uvec4 u256_to_f128_exact(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3, boo
     return pack_f128(sig_lo, hi);
 }
 
+#if VERIFY != 0
+#include "verify.glsl"
+#endif
+#if VERIFY == 2
+shared int64_t part[256];
+int64_t checked = 0l; // the left side of the check in verify.glsl, for one element
+
+void element() {
+#else
 void main() {
+#endif
     uint col = gl_GlobalInvocationID.x;
     uint row = gl_GlobalInvocationID.y;
     if (row >= pc.M || col >= pc.N) return;
@@ -255,6 +281,9 @@ void main() {
     // Channel 0 (mod 256)
     {
         uint ur = uint(sums[idx]) & 255u;
+#if VERIFY == 2
+        checked += wide(sums[idx], random(pc.seed, 0u));
+#endif
         int64_t q = int64_t((ur * M34_INV[0]) & 255u);
         q_over_m += double(q) * INV_MOD34[0];
         a0 += q * MP34[0][0]; a1 += q * MP34[0][1]; a2 += q * MP34[0][2];
@@ -265,6 +294,9 @@ void main() {
     for (int c = 1; c < 34; ++c) {
         uint um = MODULI34[c];
         int s = sums[uint(c) * stride_ch + idx];
+#if VERIFY == 2
+        checked += wide(s, random(pc.seed, uint(c)));
+#endif
         uint ur;
         if (s >= 0) {
             ur = uint(s) % um;
@@ -279,6 +311,9 @@ void main() {
     }
 
     int64_t t = int64_t(round(q_over_m));
+#if VERIFY != 0
+    check_size(q_over_m, pc.limit);
+#endif
     a0 -= t * M34_LIMBS[0];
     a1 -= t * M34_LIMBS[1];
     a2 -= t * M34_LIMBS[2];
@@ -327,3 +362,22 @@ void main() {
 
     C[row * pc.stride_r + col * pc.stride_c] = res;
 }
+
+#if VERIFY == 2
+void main() {
+    element();
+    checked *= wide(random(pc.seed, 64u + gl_GlobalInvocationID.x), random(pc.seed, 64u + pc.N + gl_GlobalInvocationID.y));
+    uint id = gl_LocalInvocationIndex;
+    part[id] = checked;
+    barrier();
+    if (id < 16u) {
+        for (uint i = id + 16u; i < 256u; i += 16u) checked += part[i];
+        part[id] = checked;
+    }
+    barrier();
+    if (id == 0u) {
+        for (uint i = 1u; i < 16u; ++i) checked += part[i];
+        add_to_total(checked);
+    }
+}
+#endif

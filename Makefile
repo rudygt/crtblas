@@ -36,7 +36,7 @@ else
     SPIRV_VAL := true
 endif
 
-SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat gemm_coopmat_khr reconstruct reconstruct_f128 native_fp64 residue_syrk residue_solve
+SHADERS := split_matrix split_f128 gemm_dp4a gemm_coopmat gemm_coopmat_khr reconstruct reconstruct_f128 native_fp64 residue_syrk residue_solve verify reconstruct_fast reconstruct_full reconstruct_f128_fast reconstruct_f128_full
 SPV_FILES := $(patsubst %,build/spv/%.spv,$(SHADERS))
 
 # `make check` runs on Mesa's CPU Vulkan driver by default (no GPU needed; DP4A path only).
@@ -46,7 +46,7 @@ CHECK_ENV := CRTBLAS_DEVICE="$(CHECK_DEVICE)"
 ifneq ($(findstring llvmpipe,$(CHECK_DEVICE)),)
     CHECK_ENV += CRTBLAS_ALLOW_SOFT_DP4A=1
 endif
-CHECKS := check-edge check-coopmat check-buffers check-split check-transfers check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-crtblas-run check-fork check-eigen check-python check-julia
+CHECKS := check-edge check-coopmat check-buffers check-split check-transfers check-verify check-zgemm check-fp64 check-fp128 check-accuracy check-shim-symbols check-shim check-crtblas-run check-fork check-eigen check-python check-julia
 
 # Python with numpy-quaddtype and mpmath, for check-python: python3 if it has it, else a temporary uv environment.
 # Without either, `make check` skips check-python.
@@ -65,12 +65,25 @@ HAVE_LAPACK = $(shell echo 'extern "C" void dsyevd_(); int main() { dsyevd_(); }
 
 .PHONY: all clean packages check check-device check-flexiblas check-web $(CHECKS)
 
-all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_split build/test_transfers build/test_zgemm build/test_qgemm build/test_coopmat
+all: build/libcrtblas.so build/libcrtblas_shim.so build/libflexiblas_hook_crtblas.so build/libflexiblas_hook_crtblas64.so build/test_crtblas build/test_edge_cases build/test_buffers build/test_split build/test_transfers build/test_zgemm build/test_qgemm build/test_coopmat build/test_verify
 
 build/spv/%.spv: shaders/%.comp
 	@mkdir -p build/spv
 	$(GLSLANG) --target-env vulkan1.3 -V $< -o $@
 	$(SPIRV_VAL) --target-env vulkan1.3 $@
+
+# The same shaders with the two checks of crtblas_set_verify, so that they are as fast as before without them
+build/spv/%_fast.spv: shaders/%.comp shaders/verify.glsl
+	@mkdir -p build/spv
+	$(GLSLANG) --target-env vulkan1.3 -V -DVERIFY=1 $< -o $@
+	$(SPIRV_VAL) --target-env vulkan1.3 $@
+
+build/spv/%_full.spv: shaders/%.comp shaders/verify.glsl
+	@mkdir -p build/spv
+	$(GLSLANG) --target-env vulkan1.3 -V -DVERIFY=2 $< -o $@
+	$(SPIRV_VAL) --target-env vulkan1.3 $@
+
+build/spv/verify.spv: shaders/verify.glsl
 
 build/spv_embed.hpp: $(SPV_FILES) tools/embed_spv.py
 	python3 tools/embed_spv.py $@ $(SPV_FILES)
@@ -110,6 +123,9 @@ build/test_zgemm: tests/test_zgemm.cpp build/libcrtblas.so
 
 build/test_coopmat: tests/test_coopmat.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -o $@ tests/test_coopmat.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
+
+build/test_verify: tests/test_verify.cpp build/libcrtblas.so
+	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -o $@ tests/test_verify.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas
 
 build/test_qgemm: tests/test_qgemm.cpp build/libcrtblas.so
 	$(CXX) $(BASE_CXXFLAGS) $(CXXFLAGS) -fext-numeric-literals -fopenmp -o $@ tests/test_qgemm.cpp -Lbuild -Wl,-rpath,'$$ORIGIN' -lcrtblas -lquadmath
@@ -173,6 +189,9 @@ check-split: check-device
 
 check-transfers: check-device
 	$(CHECK_ENV) ./build/test_transfers "$(CHECK_DEVICE)"
+
+check-verify: check-device
+	$(CHECK_ENV) ./build/test_verify "$(CHECK_DEVICE)"
 
 check-zgemm: check-device
 	$(CHECK_ENV) ./build/test_zgemm "$(CHECK_DEVICE)"

@@ -7,6 +7,7 @@ Run through `make check-python`, or with pytest once the package is installed.
 
 import concurrent.futures
 import contextlib
+import ctypes
 import faulthandler
 import gc
 import math
@@ -129,6 +130,41 @@ def test_accuracy_modes():
     strict = Device(accuracy="strict")
     raises(CrtblasError, "differ too much", strict.matmul, a, a)
     assert float(strict.eigh(a).eigenvalues[-1]) == 1.1  # eigh always uses "fast"
+
+
+def test_verify():
+    """The checks accept correct results and find wrong numbers written into GPU memory."""
+    a = RNG.uniform(-1, 1, (90, 90))
+    a = a + a.T
+
+    def corrupt(device, first):
+        function = crtblas._lib.crtblas_debug_corrupt_sum
+        function.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32]
+        for i in range(8):  # enough for the fast check
+            function(device._ctx, first + i, 123456789 + 977 * i)
+
+    with Device() as plain:
+        for mode in "fast", "full":
+            with Device(verify=mode) as checked:
+                for x in a, a.astype(quad) / 3, a + 1j:
+                    want = plain.matmul(x, x)
+                    assert (checked.matmul(x, x) == want).all()
+                    corrupt(checked, 5 * 90 * 92 + 7)
+                    raises(CrtblasError, "wrong product", checked.matmul, x, x)
+                    assert (checked.matmul(x, x) == want).all()
+                with checked.upload(a) as left:
+                    corrupt(checked, 7)
+                    raises(CrtblasError, "wrong product", checked.matmul, left, left)
+                want = plain.solve(a, a[0])
+                assert np.abs(checked.solve(a, a[0]) - want).max() < 1e-30
+                corrupt(checked, 7)
+                raises(CrtblasError, "wrong product", checked.solve, a, a[0])
+                want = plain.eigh(a).eigenvalues
+                corrupt(checked, 7)
+                assert np.abs(checked.eigh(a).eigenvalues - want).max() < 1e-30
+    raises(ValueError, "verify must be one of", lambda: Device(verify="yes"))
+    with mock.patch.dict(os.environ, CRTBLAS_VERIFY="1"):
+        raises(CrtblasError, "", Device)
 
 
 def test_eigh():

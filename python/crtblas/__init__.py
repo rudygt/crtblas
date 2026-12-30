@@ -70,8 +70,9 @@ class EighResult(NamedTuple):
 
 _ROW_MAJOR = 101
 _NO_TRANS, _TRANS, _CONJ_TRANS = 111, 112, 113
-_ERR_FALLBACK = 1
+_ERR_FALLBACK, _ERR_CORRUPTED = 1, 2
 _ACCURACY = {"fast": 0, "accurate": 1, "strict": 2}
+_VERIFY = {"off": 0, "fast": 1, "full": 2}
 _FLAG_NONFINITE, _FLAG_SPREAD, _FLAG_TRUNCATED = 1, 2, 4
 _ADD, _SUBTRACT, _MULTIPLY, _TO_QUAD, _TO_FP64, _LARGEST = range(6)  # src/quad_ops.cpp
 _SINGULAR = "the matrix is singular, or too close to it for FP128"
@@ -140,6 +141,7 @@ def _load_library() -> ctypes.CDLL:
     lib.crtblas_device_info.restype = ctypes.POINTER(_Info)
     lib.crtblas_set_accuracy.argtypes = [ptr, integer]
     lib.crtblas_set_accuracy.restype = None
+    lib.crtblas_set_verify.argtypes = [ptr, integer]
     for function, scalar in (
         (lib.crtblas_dgemm, ctypes.c_double),
         (lib.crtblas_zgemm, _C128),
@@ -461,15 +463,22 @@ class Device:
     in size that a result could lose many digits. ``"strict"`` raises it if any input digit would
     be lost. ``eigh`` and ``solve`` always use ``"fast"``.
 
+    verify: lets the GPU check its products, except those of ``solve_spd``. ``"fast"`` takes almost no time
+    and finds most errors. ``"full"`` takes longer and misses practically none. If a product is wrong, for
+    example because the GPU is unstable, ``matmul`` and ``solve`` raise :class:`CrtblasError`, and ``eigh``
+    first tries again. By default, the ``CRTBLAS_VERIFY`` environment variable decides, else ``"off"``.
+
     Use it in a ``with`` block, or call :meth:`close`, to free the GPU memory at a known point.
     Calls from several threads are safe and run one after another. Do not use crtblas in a process
     forked from one that already used it: choose the "spawn" start method of multiprocessing.
     """
 
-    def __init__(self, spec: str | int | None = None, accuracy: str = "fast") -> None:
+    def __init__(self, spec: str | int | None = None, accuracy: str = "fast", *, verify: str | None = None) -> None:
         self._ctx = None
         if accuracy not in _ACCURACY:
             raise ValueError(f"accuracy must be one of {', '.join(_ACCURACY)}, got {accuracy!r}")
+        if verify is not None and verify not in _VERIFY:
+            raise ValueError(f"verify must be one of {', '.join(_VERIFY)}, got {verify!r}")
         self._accuracy = _ACCURACY[accuracy]
         self._lock = threading.Lock()
         self._pid = os.getpid()
@@ -482,6 +491,9 @@ class Device:
         self._ctx = _lib.crtblas_create(None if spec is None else str(spec).encode())
         if not self._ctx:
             raise CrtblasError(self._no_device(spec))
+        if verify is not None and _lib.crtblas_set_verify(self._ctx, _VERIFY[verify]) != 0:
+            self.close()
+            raise CrtblasError("could not set up the check of the products on the GPU")
         self.info = _device_info(_lib.crtblas_device_info(self._ctx).contents)
 
     @staticmethod
@@ -701,6 +713,8 @@ class Device:
         return dst
 
     def _gemm_error(self, status: int, flags: int, shape: tuple[int, ...]) -> str:
+        if status == _ERR_CORRUPTED:
+            return f"{self.info.name} computed a wrong product, which may mean that it is unstable or its memory is faulty"
         if status == _ERR_FALLBACK:
             if flags & _FLAG_NONFINITE:
                 return "the input contains NaN or infinity"

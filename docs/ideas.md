@@ -21,12 +21,13 @@ On GPUs with Tensor Cores, the products are so fast that reading and writing mem
 
 `solve_spd` converts remainders on the GPU. Putting numbers together from remainders is itself mostly a matrix product with a small fixed matrix, and [homomorphic encryption](https://doi.org/10.1007/978-3-319-69453-5_23) relies on such conversions. Together with inverting the blocks on the diagonal, this made it 2.4 to 4 times faster.
 
+[Freivalds' check](https://doi.org/10.1007/3-540-09526-8_5) tests a product `C = A B` with random vectors, as `A (B r) = C r`. In floating point it needs a tolerance, but with whole numbers both sides must be equal. `crtblas` can [check its products](accuracy.md#checking-the-gpu) this way.
+
 ## The other tricks
 
 | Trick | What it saves | Verdict |
 | --- | --- | --- |
 | **Keep the remainders of a matrix** | A matrix that is used in many products must be sent and split only once. | **Simple and certain.** For an `FP128` product with `N = 4096`, transfers and preparation take 82 of 114 ms. It needs a new function for prepared matrices. |
-| **[Freivalds' check](https://doi.org/10.1007/3-540-09526-8_5)** | Tests `C = A B` with random vectors, as `A (B r) = C r`, which is far cheaper than a second product. In floating point it needs a tolerance. With remainders both sides must be equal. | **Good for trust,** not speed: it would find errors of the GPU or its driver. It must run before the final rounding. |
 | **Three products for complex numbers (3M)** | One of four real products. | **Worth it** once complex products are needed. |
 | **Fewer moduli** | Whole numbers or short inputs need fewer moduli than the fixed 16 or 34. Time on the GPU falls about in proportion. | **Useful for special inputs only.** |
 | **Karatsuba's multiplication** | Splits each remainder of 13 bits in halves, so three INT8 products replace one large one. [SDPB](https://github.com/davidsd/sdpb) works on this. Tensor Cores could then do the products of `solve_spd`. | **Not yet:** these products are less than 10% of the time. |

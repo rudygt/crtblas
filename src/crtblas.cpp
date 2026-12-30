@@ -14,6 +14,7 @@
 #include <fenv.h>
 #include <memory>
 #include <new>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,6 +58,18 @@ struct ReconstructPC {
     double   beta;
     uint32_t check;
     uint32_t symmetric;
+    float    limit; // this and the next one are only used with crtblas_set_verify, like those below
+    uint32_t seed;
+};
+
+struct VerifyPC {
+    uint32_t step;
+    uint32_t rows;
+    uint32_t rows_pad;
+    uint32_t K_words;
+    uint32_t channels;
+    uint32_t first;
+    uint32_t seed;
 };
 
 // The part of C that a product writes, seen as `outer` rows of `inner` elements in memory
@@ -70,6 +83,8 @@ struct ReconstructF128PC {
     int32_t  P;
     uint32_t negate_out;
     uint32_t sum_stride;
+    float    limit;
+    uint32_t seed;
 };
 
 struct NativeFp64PC {
@@ -386,6 +401,33 @@ struct crtblas_ctx {
         return false;
     }
 
+    // The status of a product with these flags
+    crtblas_status_t verdict(uint32_t flags, uint32_t eff_spread) const {
+        if (flags & CRTBLAS_FLAG_CORRUPTED) return CRTBLAS_ERR_CORRUPTED;
+        return should_fallback(flags, eff_spread) ? CRTBLAS_ERR_FALLBACK : CRTBLAS_OK;
+    }
+
+    // See crtblas_set_verify and shaders/verify.glsl
+    crtblas_verify_t verify = CRTBLAS_VERIFY_OFF;
+    std::mt19937 verify_random;
+    uint32_t verify_seed = 0;    // of the current product
+    uint64_t verify_groups = 0;  // of the current product: what the total must be
+
+    // Copy the flags of a product, and evaluate its check
+    void read_flags(const void *from, uint32_t flags[4]) const {
+        std::memcpy(flags, from, 16);
+        if (verify == CRTBLAS_VERIFY_FULL && (flags[2] | uint64_t{flags[3]} << 32) != verify_groups) {
+            flags[0] |= CRTBLAS_FLAG_CORRUPTED;
+        }
+    }
+
+    // The largest possible size of a reconstructed whole number, K 2^(2P), divided by the product of the moduli,
+    // which is a little more than 2^log2_moduli. The rounding of both sides needs much less than the extra 1e-5.
+    static float size_limit(uint32_t K, int32_t P, double log2_moduli) {
+        return static_cast<float>(1.00001 * K * std::exp2(2 * P - log2_moduli));
+    }
+    std::vector<std::pair<VkDeviceSize, int32_t>> wrong_sums; // see crtblas_debug_corrupt_sum
+
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -400,6 +442,7 @@ struct crtblas_ctx {
     PipelineObj pipe_recon;
     PipelineObj pipe_recon_f128;
     PipelineObj pipe_native;
+    PipelineObj pipe_verify, pipe_recon_checked[2], pipe_recon_f128_checked[2]; // [fast, full], see crtblas_set_verify
     PipelineObj pipe_residues, pipe_residues_solve; // created when they are first used
     uint32_t residues_constants[3] = {};            // of pipe_residues_solve
 
@@ -411,6 +454,8 @@ struct crtblas_ctx {
     VkDescriptorSet ds_recon = VK_NULL_HANDLE;
     VkDescriptorSet ds_recon_f128 = VK_NULL_HANDLE;
     VkDescriptorSet ds_native = VK_NULL_HANDLE;
+    VkDescriptorSet ds_verify = VK_NULL_HANDLE;
+    VkDescriptorSet ds_recon_f128_checked = VK_NULL_HANDLE;
     VkDescriptorSet ds_residues = VK_NULL_HANDLE;
     VkDescriptorSet ds_residues_solve = VK_NULL_HANDLE;
 
@@ -432,6 +477,7 @@ struct crtblas_ctx {
     VkBuf d_packA, d_packB;
     VkBuf d_sums;
     VkBuf d_flags;
+    VkBuf d_combined; // for the check of the products
     VkBuf h_stage_up;
     VkBuf h_stage_down;
 
@@ -718,7 +764,7 @@ struct crtblas_ctx {
             if (!submit_download(rows, row_bytes)) return false;
         }
         if (!wait()) return false;
-        std::memcpy(flags, static_cast<const uint8_t *>(h_stage_down.mapped) + bytes, 16);
+        read_flags(static_cast<const uint8_t *>(h_stage_down.mapped) + bytes, flags);
         return true;
     }
 
@@ -865,6 +911,7 @@ struct crtblas_ctx {
         destroy_buf(d_packA);
         destroy_buf(d_packB);
         destroy_buf(d_sums);
+        destroy_buf(d_combined);
         destroy_buf(h_stage_up);
         destroy_buf(h_stage_down);
     }
@@ -913,7 +960,10 @@ struct crtblas_ctx {
                    ensure_buf(d_packA, szPackA, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
                    (symmetric || ensure_buf(d_packB, szPackB, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) &&
                    ensure_buf(d_sums, szSums, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-                   ensure_buf(d_flags, 64, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                   ensure_buf(d_flags, 64, dev_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                   (verify != CRTBLAS_VERIFY_FULL ||
+                    ensure_buf(d_combined, 2 * static_cast<VkDeviceSize>(num_ch) * K_pad * sizeof(int64_t), dev_usage,
+                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
         };
         if (try_alloc()) return true;
         if (can_release_cached) {
@@ -935,7 +985,14 @@ struct crtblas_ctx {
             bind_buffers(ds_split_f128_b, {bufB, d_expB.buffer, d_packB.buffer, d_flags.buffer});
             bind_buffers(ds_recon_f128, {d_sums.buffer, d_expA.buffer, d_expB.buffer, bufC});
         }
-        bind_buffers(ds_gemm, {d_packA.buffer, symmetric ? d_packA.buffer : d_packB.buffer, d_sums.buffer});
+        const VkBuffer packB = symmetric ? d_packA.buffer : d_packB.buffer;
+        bind_buffers(ds_gemm, {d_packA.buffer, packB, d_sums.buffer});
+        if (verify == CRTBLAS_VERIFY_FULL) {
+            bind_buffers(ds_verify, {d_packA.buffer, packB, d_combined.buffer, d_flags.buffer});
+        }
+        if (verify != CRTBLAS_VERIFY_OFF && num_ch == kNumModuliF128) {
+            bind_buffers(ds_recon_f128_checked, {d_sums.buffer, d_expA.buffer, d_expB.buffer, bufC, d_flags.buffer});
+        }
     }
 
     bool allocate_workspace_n(uint32_t M, uint32_t N, uint32_t K, bool need_ozaki,
@@ -982,6 +1039,32 @@ struct crtblas_ctx {
             const uint32_t left = tiles_n - first;
             width = left <= strip || uint64_t{left - strip} * tiles_m < min_strip_tiles / 2 ? left : strip;
             vkCmdDispatchBase(cb, first, 0, 0, width, tiles_m, num_ch);
+        }
+    }
+
+    // After the INT8 products: write wrong sums if a test asked for them, and do the full check
+    void record_verify(VkCommandBuffer cb, const GemmDp4aPC &g, uint32_t num_ch) {
+        for (const auto &[index, value] : wrong_sums) {
+            const VkDeviceSize at = index * sizeof(int32_t);
+            if (at < d_sums.size) vkCmdUpdateBuffer(cb, d_sums.buffer, at, sizeof(int32_t), &value);
+        }
+        if (!wrong_sums.empty()) mem_barrier(cb);
+        wrong_sums.clear();
+        if (verify != CRTBLAS_VERIFY_FULL) return;
+        verify_seed = verify_random();
+        const uint32_t recon_groups[2] = {(g.N + 15u) / 16u, (g.M + 15u) / 16u};
+        verify_groups = num_ch + uint64_t{recon_groups[0]} * recon_groups[1];
+        const VerifyPC steps[3] = {
+            {0u, g.M, g.M_pad, g.K_words, num_ch, 64u + g.N, verify_seed},
+            {1u, g.N, g.N_pad, g.K_words, num_ch, 64u, verify_seed},
+            {2u, 0u, 0u, g.K_words, num_ch, 0u, verify_seed},
+        };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_verify.pipeline);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_verify.layout, 0, 1, &ds_verify, 0, nullptr);
+        for (const VerifyPC &pc : steps) {
+            vkCmdPushConstants(cb, pipe_verify.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cb, pc.step == 2u ? 1u : (g.K_words + 63u) / 64u, num_ch, 1u);
+            if (pc.step != 0u) mem_barrier(cb); // the first two steps are independent
         }
     }
 
@@ -1037,16 +1120,18 @@ struct crtblas_ctx {
         dispatch_gemm(cb, M_pad, N_pad, K_pad, kNumModuliF128);
 
         mem_barrier(cb);
+        record_verify(cb, pcg, kNumModuliF128);
         if (do_ts) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 2);
         }
 
         // 3. Exact 34-channel CRT -> IEEE-754 binary128 reconstruction
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon_f128.pipeline);
-        ReconstructF128PC pcr{M, N, c_sr, c_sc, P, negate_out, sums_row_stride(N)};
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon_f128.layout,
-                                0, 1, &ds_recon_f128, 0, nullptr);
-        vkCmdPushConstants(cb, pipe_recon_f128.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
+        const PipelineObj &recon = verify == CRTBLAS_VERIFY_OFF ? pipe_recon_f128 : pipe_recon_f128_checked[verify - 1];
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, recon.pipeline);
+        ReconstructF128PC pcr{M, N, c_sr, c_sc, P, negate_out, sums_row_stride(N), size_limit(K, P, 254.95), verify_seed};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, recon.layout,
+                                0, 1, verify == CRTBLAS_VERIFY_OFF ? &ds_recon_f128 : &ds_recon_f128_checked, 0, nullptr);
+        vkCmdPushConstants(cb, recon.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
         vkCmdDispatch(cb, (N + 15u) / 16u, (M + 15u) / 16u, 1);
 
         mem_barrier(cb);
@@ -1107,15 +1192,19 @@ struct crtblas_ctx {
         dispatch_gemm(cb, M_pad, N_pad, K_pad, num_ch);
 
         mem_barrier(cb);
+        record_verify(cb, pcg, num_ch);
         if (do_ts) {
             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, 2);
         }
 
         // 3. Exact CRT reconstruction
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.pipeline);
-        ReconstructPC pcr{M, N, c_sr, c_sc, P, sums_row_stride(N), alpha, beta, check, symmetric ? 1u : 0u};
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_recon.layout, 0, 1, &ds_recon, 0, nullptr);
-        vkCmdPushConstants(cb, pipe_recon.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
+        // All three take the same descriptor sets
+        const PipelineObj &recon = verify == CRTBLAS_VERIFY_OFF ? pipe_recon : pipe_recon_checked[verify - 1];
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, recon.pipeline);
+        ReconstructPC pcr{M, N, c_sr, c_sc, P, sums_row_stride(N), alpha, beta, check, symmetric ? 1u : 0u,
+                          size_limit(K, P, 125.19), verify_seed};
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, recon.layout, 0, 1, &ds_recon, 0, nullptr);
+        vkCmdPushConstants(cb, recon.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcr), &pcr);
         vkCmdDispatch(cb, (N + 15u) / 16u, (M + 15u) / 16u, 1);
 
         mem_barrier(cb);
@@ -1533,7 +1622,7 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         }
     }
 
-    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48};
+    VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 56};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; // see crtblas_residues::prepare
@@ -1588,6 +1677,19 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         }
     }
 
+    const char *verify_env = std::getenv("CRTBLAS_VERIFY");
+    if (verify_env && *verify_env && std::strcmp(verify_env, "off") != 0) {
+        const bool fast = std::strcmp(verify_env, "fast") == 0;
+        if (!fast && std::strcmp(verify_env, "full") != 0) {
+            std::fprintf(stderr, "[crtblas] CRTBLAS_VERIFY must be off, fast or full, not %s\n", verify_env);
+            crtblas_destroy(ctx);
+            return nullptr;
+        }
+        if (crtblas_set_verify(ctx, fast ? CRTBLAS_VERIFY_FAST : CRTBLAS_VERIFY_FULL) != CRTBLAS_OK) {
+            crtblas_destroy(ctx);
+            return nullptr;
+        }
+    }
     return ctx;
 }
 
@@ -1610,6 +1712,7 @@ void crtblas_destroy(crtblas_ctx_t *ctx) {
         ctx->destroy_buf(ctx->d_packB);
         ctx->destroy_buf(ctx->d_sums);
         ctx->destroy_buf(ctx->d_flags);
+        ctx->destroy_buf(ctx->d_combined);
         ctx->destroy_buf(ctx->h_stage_up);
         ctx->destroy_buf(ctx->h_stage_down);
         ctx->destroy_pipeline(ctx->pipe_split);
@@ -1619,6 +1722,9 @@ void crtblas_destroy(crtblas_ctx_t *ctx) {
         ctx->destroy_pipeline(ctx->pipe_recon);
         ctx->destroy_pipeline(ctx->pipe_recon_f128);
         ctx->destroy_pipeline(ctx->pipe_native);
+        ctx->destroy_pipeline(ctx->pipe_verify);
+        for (PipelineObj &p : ctx->pipe_recon_checked) ctx->destroy_pipeline(p);
+        for (PipelineObj &p : ctx->pipe_recon_f128_checked) ctx->destroy_pipeline(p);
         ctx->destroy_pipeline(ctx->pipe_residues);
         ctx->destroy_pipeline(ctx->pipe_residues_solve);
         if (ctx->desc_pool) vkDestroyDescriptorPool(ctx->device, ctx->desc_pool, nullptr);
@@ -1651,6 +1757,45 @@ void crtblas_set_max_spread(crtblas_ctx_t *ctx, uint32_t max_spread) {
     if (!ctx) return;
     ctx->has_explicit_spread = true;
     ctx->max_spread = max_spread;
+}
+
+crtblas_status_t crtblas_set_verify(crtblas_ctx_t *ctx, crtblas_verify_t mode) {
+    if (!ctx || mode < CRTBLAS_VERIFY_OFF || mode > CRTBLAS_VERIFY_FULL) return CRTBLAS_ERR_INVALID_ARG;
+    if (mode != CRTBLAS_VERIFY_OFF && !ctx->ds_verify) {
+        struct Shader { PipelineObj *pipe; const uint32_t *code; size_t size; uint32_t bindings, constants; };
+        const Shader shaders[] = {
+            {&ctx->pipe_verify, crtblas_spv::verify_words, crtblas_spv::verify_size, 4, sizeof(VerifyPC)},
+            {&ctx->pipe_recon_checked[0], crtblas_spv::reconstruct_fast_words, crtblas_spv::reconstruct_fast_size, 5,
+             sizeof(ReconstructPC)},
+            {&ctx->pipe_recon_checked[1], crtblas_spv::reconstruct_full_words, crtblas_spv::reconstruct_full_size, 5,
+             sizeof(ReconstructPC)},
+            {&ctx->pipe_recon_f128_checked[0], crtblas_spv::reconstruct_f128_fast_words,
+             crtblas_spv::reconstruct_f128_fast_size, 5, sizeof(ReconstructF128PC)},
+            {&ctx->pipe_recon_f128_checked[1], crtblas_spv::reconstruct_f128_full_words,
+             crtblas_spv::reconstruct_f128_full_size, 5, sizeof(ReconstructF128PC)},
+        };
+        for (const Shader &x : shaders) {
+            ctx->destroy_pipeline(*x.pipe); // left by an earlier call that failed
+            if (!ctx->create_pipeline(*x.pipe, x.code, x.size, x.bindings, x.constants)) return CRTBLAS_ERR_VULKAN;
+        }
+        const VkDescriptorSetLayout layouts[2] = {ctx->pipe_verify.dsl, ctx->pipe_recon_f128_checked[0].dsl};
+        VkDescriptorSet sets[2] = {};
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = ctx->desc_pool;
+        ai.descriptorSetCount = 2;
+        ai.pSetLayouts = layouts;
+        if (vkAllocateDescriptorSets(ctx->device, &ai, sets) != VK_SUCCESS) return CRTBLAS_ERR_VULKAN;
+        ctx->ds_verify = sets[0];
+        ctx->ds_recon_f128_checked = sets[1];
+        ctx->verify_random.seed(std::random_device{}());
+    }
+    ctx->verify = mode;
+    return CRTBLAS_OK;
+}
+
+void crtblas_debug_corrupt_sum(crtblas_ctx_t *ctx, int64_t index, int32_t value) {
+    if (ctx && index >= 0) ctx->wrong_sums.emplace_back(static_cast<VkDeviceSize>(index), value);
 }
 
 // Copy padded [channels, M, sums_row_stride(N)] sums into the caller's compact [channels, M, N] array.
@@ -2011,14 +2156,14 @@ crtblas_status_t crtblas_dgemm(
     }
 
     uint32_t eff_spread = ctx->effective_max_spread(P, false);
-    if (ctx->should_fallback(flags[0], eff_spread)) {
+    if (const crtblas_status_t rc = ctx->verdict(flags[0], eff_spread); rc != CRTBLAS_OK) {
         // Safety guard triggered (NaN/Inf, spread, or STRICT truncation) — host C untouched!
         ctx->wait_all_pieces();
         if (timing_out) {
             auto t_end = std::chrono::steady_clock::now();
             timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
         }
-        return CRTBLAS_ERR_FALLBACK;
+        return rc;
     }
 
     const bool received = ctx->finish_download(
@@ -2387,13 +2532,13 @@ crtblas_status_t crtblas_qgemm(
     }
 
     uint32_t eff_spread = ctx->effective_max_spread(P, true);
-    if (ctx->should_fallback(flags[0], eff_spread)) {
+    if (const crtblas_status_t rc = ctx->verdict(flags[0], eff_spread); rc != CRTBLAS_OK) {
         ctx->wait_all_pieces();
         if (timing_out) {
             auto t_end = std::chrono::steady_clock::now();
             timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
         }
-        return CRTBLAS_ERR_FALLBACK;
+        return rc;
     }
 
     const bool beta_zero = f128_is_zero(beta);
@@ -2931,7 +3076,7 @@ crtblas_status_t crtblas_dgemm_dev(
     if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
 
     uint32_t flags[4] = {};
-    std::memcpy(flags, ctx->h_stage_down.mapped, 16);
+    ctx->read_flags(ctx->h_stage_down.mapped, flags);
 
     if (timing_out) {
         ctx->read_timestamps(timing_out);
@@ -2942,8 +3087,8 @@ crtblas_status_t crtblas_dgemm_dev(
     }
 
     uint32_t eff_spread = ctx->effective_max_spread(P, false);
-    if (ctx->should_fallback(flags[0], eff_spread)) {
-        return CRTBLAS_ERR_FALLBACK;
+    if (const crtblas_status_t rc = ctx->verdict(flags[0], eff_spread); rc != CRTBLAS_OK) {
+        return rc;
     }
     return CRTBLAS_OK;
 }
@@ -3085,7 +3230,7 @@ crtblas_status_t crtblas_qgemm_dev(
     if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
 
     uint32_t flags[4] = {};
-    std::memcpy(flags, ctx->h_stage_down.mapped, 16);
+    ctx->read_flags(ctx->h_stage_down.mapped, flags);
 
     if (timing_out) {
         ctx->read_timestamps(timing_out);
@@ -3096,8 +3241,8 @@ crtblas_status_t crtblas_qgemm_dev(
     }
 
     uint32_t eff_spread = ctx->effective_max_spread(P, true);
-    if (ctx->should_fallback(flags[0], eff_spread)) {
-        return CRTBLAS_ERR_FALLBACK;
+    if (const crtblas_status_t rc = ctx->verdict(flags[0], eff_spread); rc != CRTBLAS_OK) {
+        return rc;
     }
     return CRTBLAS_OK;
 }
@@ -3341,7 +3486,7 @@ crtblas_status_t crtblas_zgemm(
         if (!ctx->submit_and_wait()) return CRTBLAS_ERR_VULKAN;
 
         uint32_t flags[4] = {};
-        std::memcpy(flags, static_cast<const uint8_t *>(ctx->h_stage_down.mapped) + 2 * szC, 16);
+        ctx->read_flags(static_cast<const uint8_t *>(ctx->h_stage_down.mapped) + 2 * szC, flags);
         agg_flags |= flags[0];
         if (flags[1] > agg_spread) agg_spread = flags[1];
         if (timing_out) {
@@ -3354,12 +3499,12 @@ crtblas_status_t crtblas_zgemm(
             timing_out->flags           = agg_flags;
             timing_out->max_spread      = agg_spread;
         }
-        if (ctx->should_fallback(flags[0], eff_spread)) {
+        if (const crtblas_status_t rc = ctx->verdict(flags[0], eff_spread); rc != CRTBLAS_OK) {
             if (timing_out) {
                 auto t_end = std::chrono::steady_clock::now();
                 timing_out->total_wall_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
             }
-            return CRTBLAS_ERR_FALLBACK;
+            return rc;
         }
     }
 

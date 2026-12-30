@@ -26,7 +26,9 @@ layout(std430, binding = 3) buffer OutFlags {
     //           bit 1 (0x2) = row/col exponent spread > max_spread,
     //           bit 2 (0x4) = at least one non-zero input mantissa bit was truncated during scaling,
     //           bit 3 (0x8) = set with bit 1 if pc.check == 0, because reconstruct.comp will not check the result
+    //           bit 4 (0x10) = the fast check in verify.glsl found a wrong element
     // flags[1]: max row/col exponent spread observed across all rows
+    // flags[2], flags[3]: total of the full check in verify.glsl
     uint flags[];
 };
 
