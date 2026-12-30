@@ -61,8 +61,9 @@ It helps programs that spend most of their time multiplying large, dense `FP64` 
 | PySCF, crystals | RPA energies, from about 16 atoms | about 2× (estimate) |
 | [GEMMA](https://github.com/genetics-statistics/GEMMA) 1.0, in development (genetics) | Whole analysis of 8,000 samples and 500,000 variants | about 2× (estimate) |
 | NumPy | `X.T @ X` and `np.cov`, from about 2,000 columns | 2–3× (estimate) |
+| NumPy, SciPy, scikit-learn | Cholesky factorizations (`np.linalg.cholesky`, `scipy.linalg.cho_factor`, Gaussian processes) | 2.5× for 8,000 rows, 4× for 16,000 (estimate) |
 
-Small products, sparse matrices and solvers such as `np.linalg.solve` gain little or nothing. See [how this was measured](docs/benchmarks.md#4c-other-programs-estimates) and [all settings](docs/blas.md), which also describes a plugin for FlexiBLAS.
+Small products, sparse matrices and other solvers such as `np.linalg.solve` gain little or nothing. See [how this was measured](docs/benchmarks.md#4c-other-programs-estimates) and [all settings](docs/blas.md), which also describes a plugin for FlexiBLAS.
 
 ## Julia
 

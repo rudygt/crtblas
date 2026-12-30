@@ -1,9 +1,9 @@
-// Tests every DGEMM, DSYRK and ZGEMM name exported by the LD_PRELOAD shim, and the functions of the FlexiBLAS
+// Tests every DGEMM, DSYRK, ZGEMM and DPOTRF name exported by the LD_PRELOAD shim, and the functions of the FlexiBLAS
 // hook, independently of any installed BLAS.
 //
 // Built twice: with -DFAKE_BLAS as a library that exports the same names and records its calls,
 // and as a program linked against that library. Run the program with the shim preloaded and
-// CRTBLAS_MIN_OPS=100000. For each name it checks that
+// CRTBLAS_MIN_OPS=100000 and CRTBLAS_MIN_CHOLESKY=250. For each name it checks that
 //  - large products are computed by crtblas, correctly, without reaching the library
 //  - a small product reaches the library's function of the same name with its arguments intact
 //  - neither leaves floating-point exception flags set, which NumPy would report as a warning
@@ -44,6 +44,11 @@ using Z = std::complex<double>;
     FORTRAN(scipy_dsyrk_, int) CBLAS(scipy_cblas_dsyrk, int)        \
     FORTRAN(scipy_dsyrk_64_, int64_t) CBLAS(scipy_cblas_dsyrk64_, int64_t)
 
+#define FOR_EACH_POTRF(FORTRAN)              \
+    FORTRAN(dpotrf_, dtrtri_, int)           \
+    FORTRAN(dpotrf_64_, dtrtri_64_, int64_t) \
+    FORTRAN(scipy_dpotrf_, scipy_dtrtri_, int) FORTRAN(scipy_dpotrf_64_, scipy_dtrtri_64_, int64_t)
+
 // CBLAS takes alpha and beta by value for DGEMM and by address for ZGEMM.
 template <typename T> struct Scalar;
 template <> struct Scalar<double> {
@@ -57,7 +62,7 @@ template <> struct Scalar<Z> {
     static Z value(const Z *x) { return *x; }
 };
 
-// For DSYRK, ta is uplo, tb is trans, m is n, and b and ldb are not used.
+// For DSYRK, ta is uplo, tb is trans, m is n, and b and ldb are not used. For DPOTRF, only ta, n, a and lda are used.
 struct Call {
     char name[32];
     int count, layout, ta, tb;
@@ -111,6 +116,42 @@ FOR_EACH_GEMM(FORTRAN, CBLAS)
     }
 FOR_EACH_SYRK(SYRK_FORTRAN, SYRK_CBLAS)
 
+// Factor or invert the lower triangle of A, seen as rows if uplo is 'U'.
+static int potrf(char uplo, int64_t n, double *a, int64_t lda) {
+    auto l = [&](int64_t i, int64_t j) -> double & { return uplo == 'U' ? a[i * lda + j] : a[j * lda + i]; };
+    for (int64_t j = 0; j < n; ++j) {
+        for (int64_t i = j; i < n; ++i) {
+            double sum = l(i, j);
+            for (int64_t k = 0; k < j; ++k) sum -= l(i, k) * l(j, k);
+            if (i == j && !(sum > 0)) return static_cast<int>(j + 1);
+            l(i, j) = i == j ? std::sqrt(sum) : sum / l(j, j);
+        }
+    }
+    return 0;
+}
+static int trtri(char uplo, int64_t n, double *a, int64_t lda) {
+    auto l = [&](int64_t i, int64_t j) -> double & { return uplo == 'U' ? a[i * lda + j] : a[j * lda + i]; };
+    for (int64_t j = n; j-- > 0;) { // the columns after j are already inverted
+        const double d = 1 / l(j, j);
+        for (int64_t i = n; --i > j;) {
+            double sum = 0;
+            for (int64_t k = j + 1; k <= i; ++k) sum += l(i, k) * l(k, j);
+            l(i, j) = -sum * d;
+        }
+        l(j, j) = d;
+    }
+    return 0;
+}
+#define POTRF(fn, inverse, Int)                                                                        \
+    void fn(const char *uplo, const Int *n, double *a, const Int *lda, Int *info, size_t) {            \
+        last_call = Call{#fn, last_call.count + 1, 102, *uplo, 0, 0, *n, 0, *lda, 0, 0, 0.0, 0.0, a, nullptr, nullptr}; \
+        *info = *n < 250 || *n == 256 ? potrf(*uplo, *n < 3 ? 0 : *n, a, *lda) : -99;                  \
+    }                                                                                                  \
+    void inverse(const char *uplo, const char *, const Int *n, double *a, const Int *lda, Int *info, size_t, size_t) { \
+        *info = trtri(*uplo, *n, a, *lda);                                                             \
+    }
+FOR_EACH_POTRF(POTRF)
+
 void flexiblas_chain_dsyrk_(const char *uplo, const char *trans, const void *n, const void *k, const double *alpha,
                             const double *a, const void *lda, const double *beta, double *c, const void *ldc,
                             size_t, size_t) {
@@ -151,6 +192,9 @@ FOR_EACH_GEMM(FORTRAN, CBLAS)
 FOR_EACH_SYRK(FORTRAN, CBLAS)
 #undef FORTRAN
 #undef CBLAS
+#define FORTRAN(fn, inverse, Int) void fn(const char *, const Int *, double *, const Int *, Int *, size_t);
+FOR_EACH_POTRF(FORTRAN)
+#undef FORTRAN
 }
 
 static int failures = 0;
@@ -357,6 +401,55 @@ template <typename Int, typename Fn> static void test_syrk_cblas(Fn fn, const ch
     report(name, large, syrk_passed_through(name, before, 101, 121, 113, big, &a, &c));
 }
 
+// A large matrix must reach the library only as two blocks on the diagonal, of 256 and 44 rows.
+template <typename Int, typename Fn> static bool potrf_offloads(Fn fn, const char *name, char uplo) {
+    const int n = 300;
+    const Int v[] = {n, n + 5, -1};
+    Int info[] = {-7, -7};
+    std::vector<double> l(n * n), a((n + 5) * n);
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<double> u(-1, 1);
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) l[i * n + j] = i == j ? 10 + u(rng) : u(rng);
+    }
+    for (double &x : a) x = u(rng);
+    auto expected = a;
+    const bool upper = uplo == 'U' || uplo == 'u';
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double sum = 0;
+            for (int k = 0; k <= j; ++k) sum += l[i * n + k] * l[j * n + k];
+            const int at = upper ? i * (n + 5) + j : j * (n + 5) + i;
+            a[at] = sum;
+            expected[at] = l[i * n + j];
+        }
+    }
+    const int before = last_call.count;
+    fn(&uplo, &v[0], a.data(), &v[1], &info[0], 1);
+    if (last_call.count != before + 2 || last_call.n != 44 || std::strcmp(last_call.name, name) != 0) return false;
+    if (info[0] != 0 || info[1] != -7) return false;
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n + 5; ++j) {
+            const bool in_triangle = j < n && (upper ? j <= i : j >= i);
+            const double got = a[i * (n + 5) + j], want = expected[i * (n + 5) + j];
+            if (in_triangle ? !(std::abs(got - want) <= 1e-13) : got != want) return false;
+        }
+    }
+    return true;
+}
+
+template <typename Int, typename Fn> static void test_potrf(Fn fn, const char *name) {
+    const bool large = potrf_offloads<Int>(fn, name, 'U') && potrf_offloads<Int>(fn, name, 'L');
+    double a = 1;
+    const Int v[] = {2, big_ld<Int>(), -1};
+    Int info = -7;
+    const int before = last_call.count;
+    fn("l", &v[0], &a, &v[1], &info, 1);
+    const Call &l = last_call;
+    report(name, large, l.count == before + 1 && std::strcmp(l.name, name) == 0 && l.ta == 'l' && l.n == 2 &&
+                            l.lda == v[1] && l.a == &a && info == 0);
+}
+
 template <typename Int, typename T> static void test_hook(void *plugin, const char *name, const char *target) {
     using Fn = void (*)(const char *, const char *, const Int *, const Int *, const Int *, const T *, const T *,
                         const Int *, const T *, const Int *, const T *, T *, const Int *, size_t, size_t);
@@ -432,6 +525,8 @@ int main(int argc, char **argv) {
 #define SYRK_FORTRAN(fn, Int) test_syrk_fortran<Int>(fn, #fn, #fn);
 #define SYRK_CBLAS(fn, Int) test_syrk_cblas<Int>(fn, #fn);
         FOR_EACH_SYRK(SYRK_FORTRAN, SYRK_CBLAS)
+#define POTRF(fn, inverse, Int) test_potrf<Int>(fn, #fn);
+        FOR_EACH_POTRF(POTRF)
     }
     std::printf(failures ? "%d SHIM SYMBOL TEST(S) FAILED\n" : "ALL SHIM SYMBOL TESTS PASS\n", failures);
     return failures ? 1 : 0;

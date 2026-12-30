@@ -1,4 +1,5 @@
 #include "crtblas.h"
+#include "cholesky.hpp"
 #include "residues.hpp"
 #include "spv_embed.hpp"
 
@@ -403,6 +404,7 @@ struct crtblas_ctx {
     PipelineObj pipe_residues, pipe_residues_solve; // created when they are first used
     uint32_t residues_constants[3] = {};            // of pipe_residues_solve
 
+    // Of an FP64 product. crtblas_cholesky replaces them, to record several products in one command buffer.
     VkDescriptorSet ds_split_a = VK_NULL_HANDLE;
     VkDescriptorSet ds_split_b = VK_NULL_HANDLE;
     VkDescriptorSet ds_split_f128_a = VK_NULL_HANDLE;
@@ -594,12 +596,13 @@ struct crtblas_ctx {
         p = {};
     }
 
-    void bind_buffers(VkDescriptorSet ds, const std::vector<VkBuffer> &bufs) {
+    // Binding `at` starts `offset` bytes into its buffer.
+    void bind_buffers(VkDescriptorSet ds, const std::vector<VkBuffer> &bufs, size_t at = 0, VkDeviceSize offset = 0) {
         std::vector<VkDescriptorBufferInfo> infos(bufs.size());
         std::vector<VkWriteDescriptorSet> writes(bufs.size());
         for (size_t i = 0; i < bufs.size(); ++i) {
             infos[i].buffer = bufs[i];
-            infos[i].offset = 0;
+            infos[i].offset = i == at ? offset : 0;
             infos[i].range = VK_WHOLE_SIZE;
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = ds;
@@ -650,6 +653,10 @@ struct crtblas_ctx {
 
     // Copy one piece on its own, before everything that is submitted later.
     bool submit_piece(VkBuffer src, VkBuffer dst, const VkBufferCopy &region) {
+        return submit_piece(src, dst, &region, 1);
+    }
+
+    bool submit_piece(VkBuffer src, VkBuffer dst, const VkBufferCopy *regions, uint32_t count) {
         const uint32_t slot = next_slot;
         if (!wait_piece(slot)) return false;
         VkCommandBuffer cb = piece_cmd[slot];
@@ -658,7 +665,7 @@ struct crtblas_ctx {
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return false;
-        vkCmdCopyBuffer(cb, src, dst, 1, &region);
+        vkCmdCopyBuffer(cb, src, dst, count, regions);
         VkMemoryBarrier mb{}; // only downloads need it
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -3414,3 +3421,355 @@ crtblas_status_t crtblas_zgemm(
 }
 
 } // extern "C"
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Cholesky factorization, see cholesky.hpp
+
+namespace {
+
+// A = L L^T, one block column of `nb` columns after another. Each of them gets the updates of all earlier columns in
+// one product, the CPU factors the block on its diagonal, and the GPU solves for the rows below with its inverse.
+class Cholesky {
+public:
+    Cholesky(crtblas_ctx_t *ctx, bool by_rows, int64_t n)
+        : ctx_(ctx), by_rows_(by_rows), n_(n), nb_(n <= 8192 ? 256 : 512), ld_((n + 31) / 32 * 32), t_ld_(by_rows ? nb_ : ld_),
+          saved_{ctx->ds_split_a, ctx->ds_split_b, ctx->ds_gemm, ctx->ds_recon}, accuracy_(ctx->accuracy),
+          explicit_spread_(ctx->has_explicit_spread) {
+        // The rows of A are scaled to about the same size, and the error of an element of a product is relative to the
+        // sizes of its row and column. This is what the error bound of the factorization needs, so the checks for
+        // small elements are not necessary.
+        ctx->accuracy = CRTBLAS_ACCURACY_FAST;
+        ctx->has_explicit_spread = false;
+    }
+
+    ~Cholesky() {
+        ctx_->wait_all_pieces();
+        ctx_->ds_split_a = saved_[0];
+        ctx_->ds_split_b = saved_[1];
+        ctx_->ds_gemm = saved_[2];
+        ctx_->ds_recon = saved_[3];
+        ctx_->accuracy = accuracy_;
+        ctx_->has_explicit_spread = explicit_spread_;
+        if (pool_) vkDestroyDescriptorPool(ctx_->device, pool_, nullptr);
+    }
+
+    Cholesky(const Cholesky &) = delete;
+    Cholesky &operator=(const Cholesky &) = delete;
+
+    crtblas_status_t run(double *A, int64_t lda, const CholeskyBlock &factor) {
+        // Scale A to S A S with a diagonal of 1 to 4. S has powers of two, so this does not round.
+        scale_.resize(static_cast<size_t>(n_));
+        for (int64_t i = 0; i < n_; ++i) {
+            const double d = A[i * lda + i];
+            if (!std::isfinite(d) || d <= 0.0) return CRTBLAS_ERR_FALLBACK;
+            scale_[i] = std::ldexp(1.0, -(std::ilogb(d) >> 1));
+        }
+        if (!fits()) return CRTBLAS_ERR_FALLBACK;
+        if (!ctx_->alloc_or_reclaim([this] { return allocate(); }) || !create_sets()) return CRTBLAS_ERR_VULKAN;
+        if (!upload(A, lda)) return CRTBLAS_ERR_VULKAN;
+
+        std::vector<double> block(static_cast<size_t>(nb_ * nb_)), inverse(block.size());
+        const VkBuffer a = ctx_->d_A.buffer, t = ctx_->d_C.buffer;
+        for (int64_t j = 0; j < n_; j += nb_) {
+            const int64_t w = std::min(nb_, n_ - j), rows = n_ - j;
+            if (!begin()) return CRTBLAS_ERR_VULKAN;
+            if (j > 0) record_solve(j - nb_);
+            copy(a, at(j, j), ld_, t, 0, t_ld_, rows, w);
+            if (j > 0) {
+                product({t, 0, t_ld_}, {a, at(j, 0), ld_}, {a, at(j, 0), ld_}, rows, w, j, -1.0, 1.0);
+            }
+            copy(t, 0, t_ld_, ctx_->h_stage_down.buffer, kFlagBytes / sizeof(double), nb_, w, w);
+            if (!finish()) return CRTBLAS_ERR_VULKAN;
+            if (nonfinite()) return CRTBLAS_ERR_FALLBACK;
+
+            const auto *from = reinterpret_cast<const double *>(static_cast<const uint8_t *>(ctx_->h_stage_down.mapped) + kFlagBytes);
+            std::copy(from, from + w * nb_, block.begin());
+            if (!factor(w, nb_, block.data(), inverse.data())) return CRTBLAS_ERR_FALLBACK;
+            refine_ = clear_and_check(w, block, inverse);
+            auto *to = reinterpret_cast<double *>(static_cast<uint8_t *>(ctx_->h_stage_up.mapped) + kRingBytes);
+            std::copy(inverse.begin(), inverse.end(), to);
+            std::copy(block.begin(), block.end(), to + nb_ * nb_);
+        }
+        const int64_t last = (n_ - 1) / nb_ * nb_;
+        if (!begin()) return CRTBLAS_ERR_VULKAN;
+        record_solve(last);
+        if (!finish()) return CRTBLAS_ERR_VULKAN;
+        return download(A, lda) ? CRTBLAS_OK : CRTBLAS_ERR_VULKAN;
+    }
+
+private:
+    struct Part { // of a matrix in a buffer, in elements
+        VkBuffer buffer;
+        int64_t offset, ld;
+    };
+
+    static constexpr uint32_t kMaxProducts = 4; // in one command buffer
+    static constexpr VkDeviceSize kFlagBytes = 16 * kMaxProducts;
+    static constexpr VkDeviceSize kRingBytes = crtblas_ctx::kPieceSlots * crtblas_ctx::kPieceBytes;
+
+    // Offsets are multiples of 32 elements, or 256 bytes: Vulkan devices may not require more.
+    int64_t at(int64_t row, int64_t col) const { return by_rows_ ? row * ld_ + col : col * ld_ + row; }
+
+    // The part of row o of A in memory that belongs to the lower triangle
+    std::pair<int64_t, int64_t> used(int64_t o) const { return by_rows_ ? std::pair(int64_t{0}, o + 1) : std::pair(o, n_); }
+
+    int64_t used_elements(int64_t first, int64_t last) const { // of the rows first ... last - 1 in memory
+        const int64_t rows = last - first, sum = (first + last - 1) * rows / 2;
+        return by_rows_ ? sum + rows : rows * n_ - sum;
+    }
+
+    bool fits() const {
+        const uint64_t limit = std::min(ctx_->max_storage_buffer_range, ctx_->max_mem_alloc_size);
+        if (n_ > UINT32_MAX / 2 || static_cast<uint64_t>(n_) * static_cast<uint64_t>(ld_) > limit / sizeof(double)) return false;
+        for (int64_t j = nb_; j < n_; j += nb_) {
+            if (!ctx_->check_limits(n_ - j, std::min(nb_, n_ - j), j, true)) return false;
+        }
+        const double n = static_cast<double>(n_), nb = static_cast<double>(nb_);
+        // A, its residues, and per block column T, two sets of residues and the sums
+        const double bytes = 8.0 * n * static_cast<double>(ld_) + kNumModuli * n * n / 4.0 + (8.0 + 6.0 * kNumModuli) * n * nb;
+        return ctx_->check_limits(n_, std::min(nb_, n_), std::min(nb_, n_), true) &&
+               bytes <= 0.85 * static_cast<double>(ctx_->device_heap_bytes);
+    }
+
+    bool allocate() {
+        const VkBufferUsageFlags usage =
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        const uint32_t tile = 128; // of either shader
+        const uint32_t N = round_up(static_cast<uint32_t>(nb_), tile);
+        VkDeviceSize pack_a = 0, pack_b = 0;
+        for (int64_t j = nb_; j < n_; j += nb_) {
+            const VkDeviceSize K = static_cast<VkDeviceSize>(j);
+            pack_a = std::max(pack_a, kNumModuli * round_up(static_cast<uint32_t>(n_ - j), tile) * K);
+            pack_b = std::max(pack_b, kNumModuli * N * K);
+        }
+        const VkDeviceSize block = static_cast<VkDeviceSize>(nb_ * nb_) * sizeof(double);
+        const VkDeviceSize result = static_cast<VkDeviceSize>(used_elements(0, n_)) * sizeof(double);
+        const uint32_t n = static_cast<uint32_t>(n_), nb = static_cast<uint32_t>(nb_);
+        return ctx_->ensure_input_buf(ctx_->d_A, static_cast<VkDeviceSize>(n_ * ld_) * sizeof(double), usage) &&
+               ctx_->ensure_buf(ctx_->d_B, 2 * block, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+               ctx_->ensure_buf(ctx_->d_C, static_cast<VkDeviceSize>(ld_ * nb_) * sizeof(double), usage,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+               ctx_->ensure_buf(ctx_->d_packA, pack_a, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+               ctx_->ensure_buf(ctx_->d_packB, pack_b, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+               ctx_->allocate_ozaki_scratch(n, nb, nb, kNumModuli) &&
+               ctx_->ensure_staging(kRingBytes + 2 * block, std::max(result, kFlagBytes + block));
+    }
+
+    bool create_sets() {
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 * kMaxProducts};
+        VkDescriptorPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pci.maxSets = 4 * kMaxProducts;
+        pci.poolSizeCount = 1;
+        pci.pPoolSizes = &size;
+        if (vkCreateDescriptorPool(ctx_->device, &pci, nullptr, &pool_) != VK_SUCCESS) return false;
+        const VkDescriptorSetLayout layouts[4] = {ctx_->pipe_split.dsl, ctx_->pipe_split.dsl, ctx_->pipe_gemm.dsl,
+                                                  ctx_->pipe_recon.dsl};
+        for (auto &sets : sets_) {
+            VkDescriptorSetAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ai.descriptorPool = pool_;
+            ai.descriptorSetCount = 4;
+            ai.pSetLayouts = layouts;
+            if (vkAllocateDescriptorSets(ctx_->device, &ai, sets) != VK_SUCCESS) return false;
+        }
+        return true;
+    }
+
+    // Call `body(first, last)` for consecutive rows in memory of at most one piece each.
+    template <typename F> bool for_pieces(F body) const {
+        const int64_t most = static_cast<int64_t>(crtblas_ctx::kPieceBytes / sizeof(double));
+        for (int64_t first = 0, last; first < n_; first = last) {
+            last = first + 1;
+            while (last < n_ && used_elements(first, last + 1) <= most) ++last;
+            if (!body(first, last)) return false;
+        }
+        return true;
+    }
+
+    bool upload(const double *A, int64_t lda) {
+        auto pack = [&](int64_t o, int64_t begin, int64_t end, double *to) { // A[o][begin] goes to to[0]
+            const double *row = A + o * lda + begin, *scale = scale_.data() + begin, so = scale_[o];
+            for (int64_t x = 0; x < end - begin; ++x) to[x] = row[x] * so * scale[x];
+        };
+        if (ctx_->d_A.mapped) {
+            for (int64_t o = 0; o < n_; ++o) {
+                const auto [begin, end] = used(o);
+                pack(o, begin, end, static_cast<double *>(ctx_->d_A.mapped) + o * ld_ + begin);
+            }
+            return true;
+        }
+        std::vector<VkBufferCopy> regions;
+        return for_pieces([&](int64_t first, int64_t last) {
+            const uint32_t slot = ctx_->next_slot;
+            if (!ctx_->wait_piece(slot)) return false;
+            VkDeviceSize offset = slot * crtblas_ctx::kPieceBytes;
+            regions.clear();
+            for (int64_t o = first; o < last; ++o) {
+                const auto [begin, end] = used(o);
+                pack(o, begin, end, reinterpret_cast<double *>(static_cast<uint8_t *>(ctx_->h_stage_up.mapped) + offset));
+                regions.push_back(region(offset / sizeof(double), o * ld_ + begin, end - begin));
+                offset += regions.back().size;
+            }
+            return ctx_->submit_piece(ctx_->h_stage_up.buffer, ctx_->d_A.buffer, regions.data(),
+                                      static_cast<uint32_t>(regions.size()));
+        });
+    }
+
+    // Changes A only after everything has arrived.
+    bool download(double *A, int64_t lda) {
+        std::vector<VkBufferCopy> regions;
+        const bool ok = for_pieces([&](int64_t first, int64_t last) {
+            int64_t to = used_elements(0, first);
+            regions.clear();
+            for (int64_t o = first; o < last; ++o) {
+                const auto [begin, end] = used(o);
+                regions.push_back(region(o * ld_ + begin, to, end - begin));
+                to += end - begin;
+            }
+            return ctx_->submit_piece(ctx_->d_A.buffer, ctx_->h_stage_down.buffer, regions.data(),
+                                      static_cast<uint32_t>(regions.size()));
+        });
+        if (!ctx_->wait_all_pieces() || !ok) return false;
+        for (double &s : scale_) s = 1.0 / s;
+        const auto *from = static_cast<const double *>(ctx_->h_stage_down.mapped);
+        for (int64_t o = 0; o < n_; ++o) {
+            const auto [begin, end] = used(o);
+            double *row = A + o * lda + begin;
+            const double *scale = scale_.data() + begin, so = scale_[o];
+            for (int64_t x = 0; x < end - begin; ++x) row[x] = from[x] * (by_rows_ ? so : scale[x]);
+            from += end - begin;
+        }
+        return true;
+    }
+
+    static VkBufferCopy region(int64_t from, int64_t to, int64_t elements) {
+        return {static_cast<VkDeviceSize>(from) * sizeof(double), static_cast<VkDeviceSize>(to) * sizeof(double),
+                static_cast<VkDeviceSize>(elements) * sizeof(double)};
+    }
+
+    bool begin() {
+        products_ = 0;
+        vkResetCommandBuffer(ctx_->cmd, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(ctx_->cmd, &bi) != VK_SUCCESS) return false;
+        ctx_->mem_barrier(ctx_->cmd); // the matrix may still be on its way
+        return true;
+    }
+
+    bool finish() {
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(ctx_->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr,
+                             0, nullptr);
+        return vkEndCommandBuffer(ctx_->cmd) == VK_SUCCESS && ctx_->submit_and_wait();
+    }
+
+    bool nonfinite() const {
+        const auto *flags = static_cast<const uint32_t *>(ctx_->h_stage_down.mapped);
+        for (uint32_t p = 0; p < products_; ++p) {
+            if (flags[4 * p] & CRTBLAS_FLAG_NONFINITE) return true;
+        }
+        return false;
+    }
+
+    // Copy `rows` x `cols` elements of a matrix in the order of A.
+    void copy(VkBuffer src, int64_t from, int64_t from_ld, VkBuffer dst, int64_t to, int64_t to_ld, int64_t rows, int64_t cols) {
+        const int64_t outer = by_rows_ ? rows : cols, inner = by_rows_ ? cols : rows;
+        regions_.clear();
+        for (int64_t o = 0; o < outer; ++o) regions_.push_back(region(from + o * from_ld, to + o * to_ld, inner));
+        vkCmdCopyBuffer(ctx_->cmd, src, dst, static_cast<uint32_t>(regions_.size()), regions_.data());
+        ctx_->mem_barrier(ctx_->cmd);
+    }
+
+    // C = alpha A B^T + beta C, where C is M x N
+    void product(const Part &c, const Part &a, const Part &b, int64_t M, int64_t N, int64_t K, double alpha, double beta) {
+        auto stride_row = [this](const Part &p) { return by_rows_ ? static_cast<uint32_t>(p.ld) : 1u; };
+        auto stride_col = [this](const Part &p) { return by_rows_ ? 1u : static_cast<uint32_t>(p.ld); };
+        const VkDescriptorSet *sets = sets_[products_];
+        ctx_->ds_split_a = sets[0];
+        ctx_->ds_split_b = sets[1];
+        ctx_->ds_gemm = sets[2];
+        ctx_->ds_recon = sets[3];
+        const VkBuffer flags = ctx_->d_flags.buffer, sums = ctx_->d_sums.buffer, exp_a = ctx_->d_expA.buffer,
+                       exp_b = ctx_->d_expB.buffer, pack_a = ctx_->d_packA.buffer, pack_b = ctx_->d_packB.buffer;
+        ctx_->bind_buffers(sets[0], {a.buffer, exp_a, pack_a, flags}, 0, static_cast<VkDeviceSize>(a.offset) * sizeof(double));
+        ctx_->bind_buffers(sets[1], {b.buffer, exp_b, pack_b, flags}, 0, static_cast<VkDeviceSize>(b.offset) * sizeof(double));
+        ctx_->bind_buffers(sets[2], {pack_a, pack_b, sums});
+        ctx_->bind_buffers(sets[3], {sums, exp_a, exp_b, c.buffer, flags}, 3, static_cast<VkDeviceSize>(c.offset) * sizeof(double));
+        ctx_->record_ozaki_compute(ctx_->cmd, static_cast<uint32_t>(M), static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+                                   stride_row(a), stride_col(a), stride_row(b), stride_col(b), stride_row(c), stride_col(c),
+                                   alpha, beta, choose_scale_bits(K), false);
+        const VkBufferCopy words{0, 16 * products_, 16};
+        vkCmdCopyBuffer(ctx_->cmd, flags, ctx_->h_stage_down.buffer, 1, &words);
+        ctx_->mem_barrier(ctx_->cmd);
+        ++products_;
+    }
+
+    // Finish block column j, for which T has the updated elements, and the staging buffer its block on the diagonal.
+    void record_solve(int64_t j) {
+        const int64_t w = std::min(nb_, n_ - j), below = n_ - j - w, block = nb_ * nb_;
+        const VkBufferCopy both{kRingBytes, 0, 2 * static_cast<VkDeviceSize>(block) * sizeof(double)};
+        vkCmdCopyBuffer(ctx_->cmd, ctx_->h_stage_up.buffer, ctx_->d_B.buffer, 1, &both);
+        ctx_->mem_barrier(ctx_->cmd);
+        copy(ctx_->d_B.buffer, block, nb_, ctx_->d_A.buffer, at(j, j), ld_, w, w);
+        if (below == 0) return;
+        const Part x{ctx_->d_A.buffer, at(j + w, j), ld_}, t{ctx_->d_C.buffer, by_rows_ ? w * t_ld_ : w, t_ld_};
+        const Part inverse{ctx_->d_B.buffer, 0, nb_}, l{ctx_->d_B.buffer, block, nb_};
+        product(x, t, inverse, below, w, w, 1.0, 0.0);
+        if (refine_) { // X += (T - X L^T) L^-T
+            product(t, x, l, below, w, w, -1.0, 1.0);
+            product(x, t, inverse, below, w, w, 1.0, 1.0);
+        }
+    }
+
+    // Set the other triangle of both blocks to zero. Returns whether a product with the inverse V of L loses digits, so
+    // that it needs a correction: its error grows with |L| |V|, but the error of solving with L does not.
+    bool clear_and_check(int64_t w, std::vector<double> &L, std::vector<double> &V) const {
+        std::vector<double> sum_l(static_cast<size_t>(w)), sum_v(sum_l);
+        for (int64_t o = 0; o < w; ++o) {
+            for (int64_t x = 0; x < w; ++x) {
+                double &l = L[o * nb_ + x], &v = V[o * nb_ + x];
+                if (by_rows_ ? x > o : x < o) l = v = 0.0;
+                sum_l[by_rows_ ? o : x] += std::abs(l);
+                sum_v[by_rows_ ? o : x] += std::abs(v);
+            }
+        }
+        return *std::max_element(sum_l.begin(), sum_l.end()) * *std::max_element(sum_v.begin(), sum_v.end()) > 100.0;
+    }
+
+    crtblas_ctx_t *const ctx_;
+    const bool by_rows_;
+    const int64_t n_, nb_;
+    const int64_t ld_, t_ld_; // leading dimensions of A and T in GPU memory
+    const VkDescriptorSet saved_[4];
+    const crtblas_accuracy_t accuracy_;
+    const bool explicit_spread_;
+    std::vector<double> scale_;
+    std::vector<VkBufferCopy> regions_;
+    VkDescriptorPool pool_ = VK_NULL_HANDLE;
+    VkDescriptorSet sets_[kMaxProducts][4] = {};
+    uint32_t products_ = 0; // in the current command buffer
+    bool refine_ = false;
+};
+
+} // namespace
+
+crtblas_status_t crtblas_cholesky(crtblas_ctx_t *ctx, bool by_rows, int64_t n, double *A, int64_t lda,
+                                  const CholeskyBlock &factor, crtblas_timing_t *timing_out)
+{
+    if (timing_out) std::memset(timing_out, 0, sizeof(*timing_out));
+    if (!ctx || !A || n <= 0 || lda < n) return CRTBLAS_ERR_INVALID_ARG;
+    if (ctx->accuracy == CRTBLAS_ACCURACY_STRICT) return CRTBLAS_ERR_FALLBACK;
+    const auto t_start = std::chrono::steady_clock::now();
+    const crtblas_status_t rc = Cholesky(ctx, by_rows, n).run(A, lda, factor);
+    if (timing_out) {
+        timing_out->total_wall_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    }
+    return rc;
+}

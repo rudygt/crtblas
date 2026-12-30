@@ -143,6 +143,15 @@ These have not been run end to end on the GPU. The programs ran on the CPU of th
 - **PySCF crystal RPA:** the whole step takes about 65 s on the CPU for 16 silicon atoms and 40 frequencies, and an estimated 31–39 s with `crtblas`. In our runs, the CPU was much faster with `OPENBLAS_NUM_THREADS=7 OMP_NUM_THREADS=7` than with the default settings, so the comparison uses those. Crystal MP2 does not benefit, because PySCF cuts its products into pieces that are too small.
 - **GEMMA 1.0 (development version):** 8,000 samples and 500,000 variants take about 7.5 minutes on the CPU, scaled up from 20,000 variants, and an estimated 3.7 minutes with `crtblas`. The release 0.98.5 gains only about 7%, because it spends most of its time in a single-threaded step.
 
+Cholesky factorizations of a kernel matrix, as in Gaussian processes, in seconds. The CPU column is OpenBLAS 0.3.34 with 16 threads. The GPU column includes transfers, and the blocks that LAPACK factors on the CPU. This is the function that `crtblas-run` uses, called directly under Windows (best of 4 runs, the slower of both triangles).
+
+| Rows | CPU | `crtblas` 4070 |
+| ---: | ---: | ---: |
+| 2,048 | 0.034 | 0.026 |
+| 4,096 | 0.113 | 0.079 |
+| 8,192 | 0.518 | 0.221 |
+| 16,384 | 3.33 | 0.87 |
+
 ## 5. `FP128` Symmetric Eigensolver (Example)
 
 [`examples/fp128_eigen.hpp`](../examples/fp128_eigen.hpp) computes all eigenvalues and eigenvectors of a dense symmetric `FP128` matrix. LAPACK computes an ordinary FP64 eigendecomposition on the CPU, then a few refinement steps, each made of four `crtblas_qgemm` products, bring it to `FP128` accuracy (method: Ogita & Aishima). It needs LAPACK; the `crtblas` library itself does not.
