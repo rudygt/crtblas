@@ -536,7 +536,8 @@ struct crtblas_ctx {
 
     bool create_pipeline(PipelineObj &p, const uint32_t *code, size_t code_bytes,
                          uint32_t num_bindings, uint32_t pc_size,
-                         const VkSpecializationInfo *constants = nullptr, bool full_subgroups = false) {
+                         const VkSpecializationInfo *constants = nullptr, bool full_subgroups = false,
+                         VkPipelineCreateFlags flags = 0) {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = code_bytes;
@@ -571,6 +572,7 @@ struct crtblas_ctx {
 
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.flags = flags;
         cpci.layout = p.layout;
         cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -964,6 +966,22 @@ struct crtblas_ctx {
                                     sizeof(double), symmetric);
     }
 
+    // The tiles run row by row, and each row of tiles reads all of B. If its residues do not fit in the cache of the
+    // GPU, that takes up to 1.6 times as long, so do it for one strip of B after another. Strips of too few tiles
+    // would keep the GPU busy with several channels at once, which is even slower.
+    uint64_t strip_bytes = uint64_t{16} << 20; // of one channel
+    uint32_t min_strip_tiles = 256;
+
+    void dispatch_gemm(VkCommandBuffer cb, uint32_t M_pad, uint32_t N_pad, uint32_t K_pad, uint32_t num_ch) {
+        const uint32_t tile_mn = use_coopmat ? 128u : 64u;
+        const uint32_t tiles_m = M_pad / tile_mn, tiles_n = N_pad / tile_mn;
+        const uint32_t strip = std::max(static_cast<uint32_t>(strip_bytes / (uint64_t{K_pad} * tile_mn)),
+                                        (min_strip_tiles + tiles_m - 1) / tiles_m);
+        for (uint32_t first = 0; first < tiles_n; first += strip) {
+            vkCmdDispatchBase(cb, first, 0, 0, std::min(strip, tiles_n - first), tiles_m, num_ch);
+        }
+    }
+
     void record_ozaki_f128_compute(VkCommandBuffer cb,
                                    uint32_t M, uint32_t N, uint32_t K,
                                    uint32_t a_sr, uint32_t a_sk,
@@ -1013,7 +1031,7 @@ struct crtblas_ctx {
         GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N), 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
         vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
-        vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, kNumModuliF128);
+        dispatch_gemm(cb, M_pad, N_pad, K_pad, kNumModuliF128);
 
         mem_barrier(cb);
         if (do_ts) {
@@ -1083,7 +1101,7 @@ struct crtblas_ctx {
         GemmDp4aPC pcg{M, N, M_pad, N_pad, K_words, sums_row_stride(N), symmetric ? 1u : 0u};
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gemm_pipe.layout, 0, 1, &ds_gemm, 0, nullptr);
         vkCmdPushConstants(cb, gemm_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcg), &pcg);
-        vkCmdDispatch(cb, N_pad / tile_mn, M_pad / tile_mn, num_ch);
+        dispatch_gemm(cb, M_pad, N_pad, K_pad, num_ch);
 
         mem_barrier(cb);
         if (do_ts) {
@@ -1307,6 +1325,12 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         }
     }
     ctx->max_storage_buffer_range = props2.properties.limits.maxStorageBufferRange;
+    if (const char *narrow = std::getenv("CRTBLAS_NARROW_STRIPS")) { // to test dispatch_gemm with small products
+        if (std::strcmp(narrow, "1") == 0) {
+            ctx->strip_bytes = 0;
+            ctx->min_strip_tiles = 1;
+        }
+    }
     if (const char *mb = std::getenv("CRTBLAS_MAX_BUFFER_MB")) { // to test splitting with small products
         const uint64_t bytes = std::strtoull(mb, nullptr, 10) << 20;
         if (bytes != 0) ctx->max_storage_buffer_range = std::min(ctx->max_storage_buffer_range, bytes);
@@ -1476,7 +1500,8 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         !ctx->create_pipeline(ctx->pipe_split_f128, crtblas_spv::split_f128_words,
                               crtblas_spv::split_f128_size, 4, sizeof(SplitPC)) ||
         !ctx->create_pipeline(ctx->pipe_gemm, crtblas_spv::gemm_dp4a_words,
-                              crtblas_spv::gemm_dp4a_size, 3, sizeof(GemmDp4aPC)) ||
+                              crtblas_spv::gemm_dp4a_size, 3, sizeof(GemmDp4aPC), nullptr, false,
+                              VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) ||
         !ctx->create_pipeline(ctx->pipe_recon, crtblas_spv::reconstruct_words,
                               crtblas_spv::reconstruct_size, 5, sizeof(ReconstructPC)) ||
         !ctx->create_pipeline(ctx->pipe_recon_f128, crtblas_spv::reconstruct_f128_words,
@@ -1493,11 +1518,13 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         for (uint32_t i = 0; i < 5; ++i) entries[i] = {i, i * 4u, 4u};
         const VkSpecializationInfo constants{5, entries, sizeof(khr), &khr};
         khr_ready = ctx->create_pipeline(ctx->pipe_coopmat, crtblas_spv::gemm_coopmat_khr_words,
-                                         crtblas_spv::gemm_coopmat_khr_size, 3, sizeof(GemmDp4aPC), &constants, true);
+                                         crtblas_spv::gemm_coopmat_khr_size, 3, sizeof(GemmDp4aPC), &constants, true,
+                                         VK_PIPELINE_CREATE_DISPATCH_BASE_BIT);
     }
     if (enable_nv) {
         if (ctx->create_pipeline(ctx->pipe_coopmat, crtblas_spv::gemm_coopmat_words,
-                                 crtblas_spv::gemm_coopmat_size, 3, sizeof(GemmDp4aPC))) {
+                                 crtblas_spv::gemm_coopmat_size, 3, sizeof(GemmDp4aPC), nullptr, false,
+                                 VK_PIPELINE_CREATE_DISPATCH_BASE_BIT)) {
             ctx->use_coopmat = true;
         }
     }

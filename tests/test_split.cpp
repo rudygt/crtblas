@@ -274,12 +274,18 @@ int main(int argc, char **argv) {
     const char *dev = argc > 1 ? argv[1] : nullptr;
     crtblas_ctx_t *whole = crtblas_create(dev);
 #ifdef _WIN32
+    _putenv_s("CRTBLAS_NARROW_STRIPS", "1");
+    crtblas_ctx_t *strips = crtblas_create(dev);
+    _putenv_s("CRTBLAS_NARROW_STRIPS", "0");
     _putenv_s("CRTBLAS_MAX_BUFFER_MB", "4");
 #else
+    setenv("CRTBLAS_NARROW_STRIPS", "1", 1);
+    crtblas_ctx_t *strips = crtblas_create(dev);
+    setenv("CRTBLAS_NARROW_STRIPS", "0", 1);
     setenv("CRTBLAS_MAX_BUFFER_MB", "4", 1);
 #endif
     crtblas_ctx_t *small = crtblas_create(dev);
-    CHECK(whole && small, "no device");
+    CHECK(whole && strips && small, "no device");
     std::printf("=== Split Suite on [%u] %s ===\n", crtblas_device_info(small)->index, crtblas_device_info(small)->name);
 
     // This helper never splits, so it shows that the test products really need it
@@ -295,7 +301,12 @@ int main(int argc, char **argv) {
     test_overlap_and_refusal<crtblas_f128_t>(whole, small);
     test_accurate(small);
     test_symmetric(whole, small);
+    std::printf("The same, but in one piece with one column of tiles per dispatch:\n");
+    test_same_bits<double>(whole, strips);
+    test_same_bits<crtblas_f128_t>(whole, strips);
+    test_symmetric(whole, strips);
     crtblas_destroy(small);
+    crtblas_destroy(strips);
     crtblas_destroy(whole);
     std::printf("ALL SPLIT TESTS PASS!\n");
 }
