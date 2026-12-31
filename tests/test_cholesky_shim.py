@@ -108,8 +108,29 @@ def check_fails(name, a, pivot):
     print(f"{name:34s} n={len(a):5d}  fails as in LAPACK")
 
 
+def borderline_pivots():
+    """Duplicate row and column 1 across a block boundary, then perturb the last pivot in either direction."""
+    a = np.eye(257)
+    a[0, 1] = a[1, 0] = 0.02
+    a[-1, :] = a[1, :]
+    a[:, -1] = a[:, 1]
+    results = []
+    for d in (1.0, np.nextafter(1.0, 0.0), 1.0 + 1e-14):
+        a[-1, -1] = d
+        try:
+            np.linalg.cholesky(a)
+            results.append(0)
+        except np.linalg.LinAlgError:
+            results.append(len(a))
+        if sl:
+            for lower in (0, 1):
+                _, info = dpotrf(a, lower=lower)
+                results.append(info)
+    return results
+
+
 def main():
-    global gpu
+    global gpu, cpu
     check("too small for the GPU", wishart(MIN - 1), on_gpu=False)
     for n in (MIN, 255, 256, 257, 300, 512, 801):
         check("random", wishart(n))
@@ -136,8 +157,11 @@ def main():
         np.linalg.cholesky(b)
     except np.linalg.LinAlgError:
         pass
-    global cpu
     cpu += 1
+
+    pivots = borderline_pivots()
+    cpu += len(pivots)
+    print(f"Borderline pivots: {pivots}")
 
     x = np.linalg.solve(a, a[:, 0])  # DGESV, not DPOTRF
     assert abs(x[0] - 1) < 1e-10
@@ -153,8 +177,8 @@ def main():
 
 
 def run(**env):
-    env = os.environ | {"LD_PRELOAD": str(SHIM), "CRTBLAS_VERBOSE": "1", "CRTBLAS_MIN_CHOLESKY": str(MIN)} | env
-    res = subprocess.run([sys.executable, __file__], env=env, capture_output=True, text=True, timeout=600)
+    env = {"LD_PRELOAD": str(SHIM), "CRTBLAS_VERBOSE": "1", "CRTBLAS_MIN_CHOLESKY": str(MIN)} | env
+    res = subprocess.run([sys.executable, __file__], env=os.environ | env, capture_output=True, text=True, timeout=600)
     done = res.stderr.count("[crtblas] dpotrf(")
     refused = res.stderr.count("Fallback to CPU BLAS (dpotrf")
     if res.returncode != 0:
@@ -168,6 +192,10 @@ if __name__ == "__main__":
         sys.exit()
     out, done, refused = run()
     print(out, end="")
+    # Different LAPACK builds can disagree at the rounding limit. Compare with this one without the shim.
+    expected = borderline_pivots()
+    if f"Borderline pivots: {expected}\n" not in out:
+        sys.exit(f"FAIL: LAPACK without the shim returned {expected}")
     if f"EXPECTED gpu={done} cpu={refused}\n" not in out:
         sys.exit(f"FAIL: {done} factorizations on the GPU, {refused} refused")
     # The same checks must pass if the GPU takes none of the matrices: in STRICT mode, with a limit of 1 MB for GPU

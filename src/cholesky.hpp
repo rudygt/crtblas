@@ -15,7 +15,7 @@ using CholeskyBlock = std::function<bool(int64_t w, int64_t ld, double *L, doubl
 // the rows of A are contiguous (DPOTRF with uplo = 'U'), otherwise its columns (uplo = 'L'). The other triangle is
 // neither read nor written.
 //
-// A is unchanged unless this returns CRTBLAS_OK. It returns CRTBLAS_ERR_FALLBACK if A is not positive definite,
-// contains NaN or Inf, or is too large for the GPU, and in STRICT mode. FAST and ACCURATE give the same result.
+// A is unchanged unless this returns CRTBLAS_OK. It returns CRTBLAS_ERR_FALLBACK for a nonpositive pivot or one
+// close to rounding error, NaN or Inf, matrices too large for the GPU, and STRICT mode. FAST and ACCURATE agree.
 crtblas_status_t crtblas_cholesky(crtblas_ctx_t *ctx, bool by_rows, int64_t n, double *A, int64_t lda,
                                   const CholeskyBlock &factor, crtblas_timing_t *timing_out);

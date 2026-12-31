@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fenv.h>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -3485,6 +3486,13 @@ public:
             const auto *from = reinterpret_cast<const double *>(static_cast<const uint8_t *>(ctx_->h_stage_down.mapped) + kFlagBytes);
             std::copy(from, from + w * nb_, block.begin());
             if (!factor(w, nb_, block.data(), inverse.data())) return CRTBLAS_ERR_FALLBACK;
+            // Rounding in the updates can turn a zero or negative pivot slightly positive. Let LAPACK
+            // decide on the original matrix within one epsilon per term times the scaled diagonal (at most 4).
+            for (int64_t i = 0; i < w; ++i) {
+                const double d = block[i * nb_ + i]; // square root of the pivot
+                const double tol = 4.0 * (j + i + 1) * std::numeric_limits<double>::epsilon();
+                if (!std::isfinite(d) || d * d <= tol) return CRTBLAS_ERR_FALLBACK;
+            }
             refine_ = clear_and_check(w, block, inverse);
             auto *to = reinterpret_cast<double *>(static_cast<uint8_t *>(ctx_->h_stage_up.mapped) + kRingBytes);
             std::copy(inverse.begin(), inverse.end(), to);

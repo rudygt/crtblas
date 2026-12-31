@@ -523,6 +523,7 @@ static void fortran_dpotrf(std::atomic<void *> &cache, std::atomic<void *> &trtr
     crtblas_uplo_t ul{};
     if (!tl_in_fallback && uplo && n && a && lda && info && parse_uplo_char(*uplo, &ul)) {
         const double size = static_cast<double>(*n);
+        bool started = false;
         const bool done = offload("dpotrf", *n, *n, *n, *lda >= *n, size * size * size / 6.0, 8.0 * size * size,
                                   [&](crtblas_ctx_t *ctx, crtblas_timing_t *t) {
             if (!trtri_cache.load(std::memory_order_acquire)) {
@@ -532,6 +533,7 @@ static void fortran_dpotrf(std::atomic<void *> &cache, std::atomic<void *> &trtr
             if (!trtri) return CRTBLAS_ERR_FALLBACK;
             FallbackScope guard; // LAPACK may call DGEMM or DSYRK, which must not wait for this call to end
             const auto factor = [&](int64_t w, int64_t ld, double *l, double *v) {
+                started = true;
                 const Int size_w = static_cast<Int>(w), size_ld = static_cast<Int>(ld);
                 Int failed = 0;
                 real_fn(uplo, &size_w, l, &size_ld, &failed, 1);
@@ -546,9 +548,13 @@ static void fortran_dpotrf(std::atomic<void *> &cache, std::atomic<void *> &trtr
             *info = 0;
             return;
         }
+        if (started) {
+            // Let LAPACK settle borderline pivots with its own DGEMM and DSYRK on the original matrix.
+            FallbackScope guard;
+            return real_fn(uplo, n, a, lda, info, len_u);
+        }
     }
-    // Without a FallbackScope: if this LAPACK calls DGEMM or DSYRK, those can still use the GPU. After a failure it
-    // starts from the unchanged matrix, and reports where the matrix is not positive definite.
+    // For calls that bypassed the factorization, LAPACK's DGEMM and DSYRK can still use the GPU.
     real_fn(uplo, n, a, lda, info, len_u);
 }
 
