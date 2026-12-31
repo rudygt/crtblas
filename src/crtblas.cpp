@@ -1589,13 +1589,14 @@ crtblas_ctx_t *crtblas_create(const char *device_spec) {
         ctx->destroy_buf(ctx->d_packA); // leave the memory to the products
         ctx->destroy_buf(ctx->d_sums);
         ctx->use_coopmat = faster || force_khr;
-        ctx->info.has_coop_matrix = ctx->use_coopmat ? 1 : 0;
         if (debug) {
             std::fprintf(stderr, "[crtblas] VK_KHR_cooperative_matrix %ux%ux%u, subgroups of %u: %s\n", khr.cm_m,
                          khr.cm_n, khr.cm_k, ctx->info.subgroup_size, ctx->use_coopmat ? "used" : "not used");
         }
     }
 
+    // Device enumeration reports hardware support. An open context reports the selected pipeline.
+    ctx->info.has_coop_matrix = ctx->use_coopmat ? 1 : 0;
     return ctx;
 }
 

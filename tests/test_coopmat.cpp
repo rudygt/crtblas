@@ -28,6 +28,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::printf("=== Cooperative-Matrix Suite on %s ===\n", crtblas_device_info(khr)->name);
+    if (crtblas_device_info(dp4a)->has_coop_matrix) {
+        std::fprintf(stderr, "FAIL: DP4A context reports active matrix units with CRTBLAS_NO_COOPMAT=1\n");
+        crtblas_destroy(dp4a);
+        crtblas_destroy(khr);
+        return 1;
+    }
     if (!crtblas_device_info(khr)->has_coop_matrix) {
         std::printf("SKIPPED: no suitable VK_KHR_cooperative_matrix format\n");
         return 0;
