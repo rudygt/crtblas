@@ -27,14 +27,17 @@ uv add --editable /path/to/crtblas
 
 ## Speed up existing programs
 
-On Linux, `crtblas-run` runs a program with its large FP64 matrix products on the GPU, without changes to
-the program. It works with NumPy, SciPy, PySCF and other programs that load their BLAS as a shared library:
+On Linux, `crtblas-run` moves large FP64 matrix products and Cholesky factorizations to the GPU
+without changing the program. It works with NumPy, SciPy, PySCF and other programs that load BLAS
+and LAPACK as shared libraries.
 
 ```sh
 crtblas-run -v python your_program.py
 ```
 
-`-v` shows what runs on the GPU. See
+`-v` shows what runs on the GPU. By default, Cholesky factorizations (`DPOTRF`) are eligible from
+2,048 rows. If rounding could change the sign of a pivot, the program's own LAPACK retries the
+original matrix on the CPU. See
 [Accelerating existing programs](https://github.com/rudygt/crtblas/blob/main/docs/blas.md) for what to
 expect and all settings.
 
@@ -233,6 +236,6 @@ packaging/test.sh     # test the Linux package in a clean container
 ```
 
 To publish a release, set `__version__` in `python/crtblas/__init__.py` and push a matching tag, such as
-`v0.4.2`. GitHub Actions then builds, tests and publishes the packages. After that, follow
+`v0.5.0`. GitHub Actions then builds, tests and publishes the packages. After that, follow
 [packaging/julia_artifacts.jl](https://github.com/rudygt/crtblas/blob/main/packaging/julia_artifacts.jl)
 to give the Julia package the new library.

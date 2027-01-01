@@ -1,8 +1,8 @@
 # Benchmarks
 
 Tested on a Ryzen 7800X3D (16-thread) host:
-- **RTX 4070 Ti SUPER in sections 1, 2, 4b and 5:** Windows 11, NVIDIA driver 621.47, commit `130fc7e`. GPU times are GPU timestamps; each value is the median of 5 runs (3 runs in 4b and 5).
-- **Its times with transfers in sections 1 and 2, and the products in 4c except `ZGEMM`:** version 0.4.2, which transfers large matrices while copying them. In sections 1 and 2, each value is the median of 3 program runs, which each take the median of 5 calls.
+- **RTX 4070 Ti SUPER, cooperative matrices in sections 1 and 2:** Windows 11, NVIDIA driver 621.47, commit `2e44da7` (0.5.0). Each time is the median of 3 program runs. Each run takes the median of 5 GPU timestamps and 5 whole calls with transfers, and times one CPU quad-precision product per size. Speedups use the median throughput of each implementation.
+- **RTX 4070 Ti SUPER, DP4A in section 2 and results in 4b and 5:** same system, commit `130fc7e`. GPU times are medians of 5 runs in section 2 and 3 runs in 4b and 5. The DP4A time with transfers in section 2 and products in 4c except `ZGEMM` use version 0.4.2.
 - **GTX 1080 (150 W power limit):** Ubuntu 22.04, NVIDIA driver 580.196.07, commit `4cf0681`. GPU times are GPU timestamps (median of 7 iterations at `N ≤ 2048`, 5 at `N = 4096`, and 10 in 4b).
 - **Everything else** (AMD iGPU, sections 3 and 4a on RTX 4070, and the OpenBLAS timings in 4b): Ubuntu 22.04, NVIDIA driver 580.196.07, Mesa RADV 23.2.1, measured on an earlier version.
 
@@ -12,11 +12,11 @@ All GPUs verified **0 raw INT32 sum mismatches** and **0 raw output bit differen
 
 | GPU | Path | `N` | CPU `__float128` (16T) | GPU `FP128` | Effective `FP128` | Speedup vs. CPU | E2E (w/ PCIe) | Max Diff vs. CPU |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 256 | 54.67 ms (0.61 GF) | **0.052 ms** | **645 GFLOPS** | **1,051×** | 0.310 ms (176×) | `2.5e-32` |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 400.77 ms (0.67 GF) | **0.190 ms** | **1.41 TFLOPS** | **2,109×** | 0.970 ms (413×) | `5.9e-32` |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | — | **0.927 ms** | **2.32 TFLOPS** | — | 3.660 ms | — |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | — | **4.586 ms** | **3.75 TFLOPS** | — | 15.165 ms | — |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | — | **31.509 ms** | **4.36 TFLOPS** | — | 69.894 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 256 | 56.68 ms (0.59 GF) | **0.051 ms** | **660 GFLOPS** | **1,115×** | 0.390 ms (145×) | `2.5e-32` |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 450.67 ms (0.60 GF) | **0.177 ms** | **1.52 TFLOPS** | **2,549×** | 0.996 ms (452×) | `5.9e-32` |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | — | **0.912 ms** | **2.36 TFLOPS** | — | 3.883 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | — | **4.554 ms** | **3.77 TFLOPS** | — | 14.133 ms | — |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | — | **29.057 ms** | **4.73 TFLOPS** | — | 64.670 ms | — |
 | **GTX 1080** (Pascal) | Universal DP4A | 256 | 52.53 ms (0.64 GF) | **0.325 ms** | **103 GFLOPS** | **162×** | 1.970 ms (27×) | `2.5e-32` |
 | **GTX 1080** (Pascal) | Universal DP4A | 512 | 397.02 ms (0.68 GF) | **1.420 ms** | **189 GFLOPS** | **280×** | 7.328 ms (54×) | `5.9e-32` |
 | **GTX 1080** (Pascal) | Universal DP4A | 1024 | — | **8.434 ms** | **255 GFLOPS** | — | 31.866 ms | — |
@@ -33,10 +33,10 @@ Catastrophic cancellation test (`10^16 + π - 10^16`):
 
 | GPU | Path | `N` | Native FP64 | Ozaki-II GPU | Effective FP64 | Speedup vs. Native | End-to-End (w/ PCIe) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 0.388 ms (692 GF) | **0.099 ms** | **2.71 TFLOPS** | **3.92×** | 0.591 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | 3.060 ms (702 GF) | **0.503 ms** | **4.27 TFLOPS** | **6.08×** | 1.970 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 25.279 ms (680 GF) | **2.521 ms** | **6.81 TFLOPS** | **10.03×** | 7.436 ms |
-| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 200.210 ms (686 GF) | **14.850 ms** | **9.26 TFLOPS** | **13.48×** | 33.871 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 512 | 0.390 ms (688 GF) | **0.076 ms** | **3.53 TFLOPS** | **5.13×** | 0.521 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 1024 | 3.072 ms (699 GF) | **0.450 ms** | **4.78 TFLOPS** | **6.83×** | 2.069 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 2048 | 24.746 ms (694 GF) | **2.109 ms** | **8.15 TFLOPS** | **11.73×** | 7.553 ms |
+| **RTX 4070 Ti SUPER** (Ada) | `CoopMat` INT8 Tensor Core | 4096 | 195.214 ms (704 GF) | **14.245 ms** | **9.65 TFLOPS** | **13.70×** | 34.008 ms |
 | **RTX 4070 Ti SUPER** (Ada) | Universal DP4A (`NO_COOPMAT=1`) | 2048 | 25.225 ms (681 GF) | **9.117 ms** | **1.88 TFLOPS** | **2.77×** | 14.087 ms |
 | **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 512 | 1.395 ms (192 GF) | **0.619 ms** | **434 GFLOPS** | **2.25×** | 3.027 ms |
 | **GTX 1080** (Pascal) | Universal DP4A (no Tensor Cores) | 1024 | 10.357 ms (207 GF) | **3.696 ms** | **581 GFLOPS** | **2.80×** | 13.160 ms |

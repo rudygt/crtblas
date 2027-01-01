@@ -5,7 +5,7 @@
 Gaming GPUs are slow at `FP64` and have no `FP128` hardware at all, but they are very fast at multiplying small integers. `crtblas` turns one into the other: it splits each matrix into many small-integer matrices, multiplies those exactly, and combines the results with a single rounding at the end ([how it works](docs/algorithm.md)).
 
 - **`FP128` with about 34 digits:** matrix products, all eigenvalues and eigenvectors of symmetric matrices, and linear systems (only in Python).
-- **`FP64` faster than the GPU's own `FP64`:** up to 13× on an RTX 4070 Ti SUPER.
+- **`FP64` faster than the GPU's own `FP64`:** up to 13.7× on an RTX 4070 Ti SUPER.
 - **Any vendor:** plain Vulkan 1.3, tested on NVIDIA and AMD. It uses the matrix units of the GPU where they are faster: NVIDIA's Tensor Cores, and those of newer AMD GPUs.
 - **Reproducible:** the results are bit-identical on every GPU tested.
 - **Use it from Python, Julia or C/C++**, or let it speed up NumPy, SciPy and PySCF without changing them.
@@ -47,7 +47,7 @@ If `FP128` is not enough, `solve_spd` solves positive definite systems [in up to
 
 ## Speed up existing programs
 
-On Linux, `crtblas-run` (part of the Python package) starts a program with its large `FP64` matrix products on the GPU. You don't need to change the program, and it doesn't have to be written in Python:
+On Linux, `crtblas-run` (part of the Python package) moves large `FP64` matrix products and Cholesky factorizations to the GPU. You don't need to change the program, and it doesn't have to be written in Python.
 
 ```bash
 crtblas-run -v python your_program.py     # -v shows what runs on the GPU
@@ -88,12 +88,12 @@ RTX 4070 Ti SUPER, GPU time without transfers:
 
 | Workload | `crtblas` | Compared with |
 | --- | ---: | --- |
-| `FP128` product, `N = 4096` | **4.36 TFLOPS** | 6.4× the card's own `FP64` speed |
-| `FP64` product, `N = 4096` | **9.26 TFLOPS** | 13.5× the card's own `FP64` speed |
+| `FP128` product, `N = 4096` | **4.73 TFLOPS** | 6.7× the card's own `FP64` speed |
+| `FP64` product, `N = 4096` | **9.65 TFLOPS** | 13.7× the card's own `FP64` speed |
 | `FP64` products from quantum chemistry (PySCF) | **4.3–5.5 TFLOPS** | 7.9–9.6× cuBLAS 13, and 1.02–1.28× its `FP64` emulation |
 
-- **Transfers matter:** copying the matrices to the GPU and back is included in the full time, which for the `FP128` product above is 70 ms instead of 32 ms.
-- **Where cuBLAS is faster:** on large square random matrices, its `FP64` emulation beats `crtblas` by 15–25%.
+- The `FP128` product above takes 29 ms on the GPU and 65 ms including transfers.
+- In an [earlier comparison](docs/benchmarks.md), cuBLAS FP64 emulation was 15–25% faster than `crtblas` on large square random matrices.
 - **Without Tensor Cores (GTX 1080):** up to **617 GFLOPS** in `FP64` (2.5–2.8× native, 2.0–2.5× cuBLAS 12 on PySCF) and **280 GFLOPS** in `FP128` — faster in quad precision than the card's own native `FP64`.
 - **Eigenvalues:** all eigenvalues and eigenvectors of a 2048 × 2048 `FP128` matrix take 0.93 s in total, with errors of about `2e-34`.
 - **Linear systems:** on a GTX 1080, a system with 2,000 unknowns takes 0.7 s in total, 10× faster than the multiprecision library FLINT on 16 CPU threads. The error is about `1e-34`, even if the matrix is far too ill-conditioned for `FP64`.
