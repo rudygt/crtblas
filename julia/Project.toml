@@ -1,6 +1,6 @@
 name = "CrtBLAS"
 uuid = "8a9a912b-01f9-4423-85b1-922c9a462dc7"
-version = "0.4.2"
+version = "0.5.0"
 authors = ["crtblas contributors"]
 
 [deps]

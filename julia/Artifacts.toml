@@ -1,17 +1,17 @@
 [[crtblas]]
 arch = "x86_64"
-git-tree-sha1 = "9cd06011f4f607d89137a0e98004ed9bf2aa2580"
+git-tree-sha1 = "0eb204f74f4bf3435916cc5bbb9e06b6263c8cbd"
 libc = "glibc"
 os = "linux"
 
     [[crtblas.download]]
-    sha256 = "a6d067d1fee68472bbfcbde8e35953829847dc9960e7a1ce5225f3d13536f8cc"
-    url = "https://github.com/rudygt/crtblas/releases/download/v0.4.2/crtblas-0.4.2-linux-x86_64-library.tar.gz"
+    sha256 = "66f4280d443fbede0eff239446abcb6e7ff8635f0015f4409e70da360e620a19"
+    url = "https://github.com/rudygt/crtblas/releases/download/v0.5.0/crtblas-0.5.0-linux-x86_64-library.tar.gz"
 [[crtblas]]
 arch = "x86_64"
-git-tree-sha1 = "5bce7119f7cef2f6071df52f82478bc7bd93cb3d"
+git-tree-sha1 = "531aec3e42cc8ac6c280a1c8fb76e677124f02f2"
 os = "windows"
 
     [[crtblas.download]]
-    sha256 = "bb053db3dc51869a022abe076ee991ef71186a74e578383719171ee5f7c63b12"
-    url = "https://github.com/rudygt/crtblas/releases/download/v0.4.2/crtblas-0.4.2-windows-x86_64-library.tar.gz"
+    sha256 = "13312fab54dc735d60ffc35ed2eca979f5c168a19bd1af220e774c17ed58080a"
+    url = "https://github.com/rudygt/crtblas/releases/download/v0.5.0/crtblas-0.5.0-windows-x86_64-library.tar.gz"
