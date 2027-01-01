@@ -617,6 +617,11 @@ def test_crtblas_run():
     # The options after the command belong to it, and other preloaded libraries stay.
     res = run("sh", "-c", "echo $LD_PRELOAD $0", "-v", LD_PRELOAD="libc.so.6")
     assert res.stdout.endswith("libcrtblas_shim.so:libc.so.6 -v\n"), res
+    res = run("-v", "--", "sh", "-c", 'echo "$0" "$1"', "--", "-d")
+    assert (res.returncode, res.stdout) == (0, "-- -d\n"), res
+    assert run("--").returncode == 2
+    res = run("-d", "no such device", "sh", "-c", "echo $LD_PRELOAD", CRTBLAS_DISABLE="1", LD_PRELOAD="libc.so.6")
+    assert (res.returncode, res.stdout, res.stderr) == (0, "libc.so.6\n", ""), res
     res = run("-d", "no such device", "sh", "-c", "echo $LD_PRELOAD")
     assert res.stdout == "\n" and "Running on the CPU" in res.stderr and "'no such device'" in res.stderr, res
     assert run("no-such-command").returncode == 127

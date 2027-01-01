@@ -55,6 +55,8 @@ def main() -> int:
     )  # fmt: skip
     parser.add_argument("command", nargs=argparse.REMAINDER, help="the program to run, with its arguments")
     args = parser.parse_args()
+    if args.command and args.command[0] == "--":
+        args.command.pop(0)
     if not args.command:
         parser.error("missing the command to run")
     if sys.platform != "linux":
@@ -67,13 +69,14 @@ def main() -> int:
     if args.verbose:
         os.environ["CRTBLAS_VERBOSE"] = "1"
 
-    package = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crtblas")
-    library = os.environ.get("CRTBLAS_LIBRARY") or os.path.join(package, "libcrtblas_eigh.so")
-    shim = os.path.join(os.path.dirname(library), "libcrtblas_shim.so")
-    if problem := find_problem(shim, library):
-        print(f"crtblas-run: {problem}. Running on the CPU.", file=sys.stderr)
-    else:
-        os.environ["LD_PRELOAD"] = ":".join(filter(None, (shim, os.environ.get("LD_PRELOAD"))))
+    if os.environ.get("CRTBLAS_DISABLE") != "1":
+        package = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crtblas")
+        library = os.environ.get("CRTBLAS_LIBRARY") or os.path.join(package, "libcrtblas_eigh.so")
+        shim = os.path.join(os.path.dirname(library), "libcrtblas_shim.so")
+        if problem := find_problem(shim, library):
+            print(f"crtblas-run: {problem}. Running on the CPU.", file=sys.stderr)
+        else:
+            os.environ["LD_PRELOAD"] = ":".join(filter(None, (shim, os.environ.get("LD_PRELOAD"))))
 
     try:
         os.execvp(args.command[0], args.command)

@@ -194,6 +194,7 @@ check-shim-symbols: check-device build/test_shim_symbols
 	notice ./build/test_shim_symbols --no-calls | grep -q "no DGEMM, DSYRK, ZGEMM or DPOTRF call was intercepted" && \
 	test -z "$$(notice /bin/true)" || { echo "FAIL: wrong notice about unused shim"; exit 1; }
 	$(CHECK_ENV) python3 tests/check_refused.py
+	LD_PRELOAD=$(CURDIR)/build/libcrtblas_shim.so python3 tests/check_local_blas.py
 
 # The shim falls back to CPU BLAS silently, so also require that calls were really offloaded.
 define run_shim

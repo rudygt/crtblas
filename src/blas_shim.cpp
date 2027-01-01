@@ -213,12 +213,18 @@ static void register_atfork_once() {
     });
 }
 
+static const char *library_name(const char *path) {
+    const char *slash = std::strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
 static std::vector<std::string> loaded_libraries() {
     std::vector<std::string> paths;
     dl_iterate_phdr(
         [](struct dl_phdr_info *info, size_t, void *data) -> int {
-            if (info->dlpi_name && info->dlpi_name[0] && !std::strstr(info->dlpi_name, "libcrtblas")) {
-                static_cast<std::vector<std::string> *>(data)->push_back(info->dlpi_name);
+            const char *path = info->dlpi_name;
+            if (path && *path && !std::strstr(library_name(path), "libcrtblas")) {
+                static_cast<std::vector<std::string> *>(data)->push_back(path);
             }
             return 0;
         },
@@ -569,8 +575,7 @@ struct UnusedNotice {
     ~UnusedNotice() {
         if (!verbose || any_call_intercepted.load()) return;
         for (const std::string &path : loaded_libraries()) {
-            const char *file = std::strrchr(path.c_str(), '/');
-            file = file ? file + 1 : path.c_str();
+            const char *file = library_name(path.c_str());
             if (std::strstr(file, "blas") || std::strstr(file, "mkl")) {
                 std::fprintf(stderr, "[crtblas] %s loaded %s, but no DGEMM, DSYRK, ZGEMM or DPOTRF call was intercepted\n",
                              program_invocation_short_name, file);
