@@ -314,6 +314,21 @@ static int test_subnormals_extremes_and_specials(crtblas_ctx_t *ctx) {
         }
     }
 
+    // Last K with P=56. Inputs just below one push |S|/M near its maximum on both sides.
+    {
+        constexpr int K = 2048;
+        const double x = std::nextafter(1.0, 0.0);
+        std::vector<double> A(2 * K, x), B(K, x);
+        std::fill(A.begin() + K, A.end(), -x);
+        double C[2] = {};
+        crtblas_status_t rc = crtblas_dgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            2, 1, K, 1.0, A.data(), K, B.data(), 1, 0.0, C, 1, nullptr);
+        const double expected = K - std::ldexp(double(K), -52);
+        CHECK(rc == CRTBLAS_OK && C[0] == expected && C[1] == -expected,
+              "FP64 CRT quotient near scale limit: rc=%d got %a, %a", (int)rc, C[0], C[1]);
+    }
+
     // 6. Reviewer adversarial counterexamples & accuracy modes (FAST / ACCURATE / STRICT)
     {
         // A = [1, 2^-30 + 2^-56], B = [-2^-30, 1] -> exact math product = 2^-56

@@ -46,12 +46,13 @@ const int M_INV[16] = int[16](
     130, 123, 90, 43, 48, 43, 152, 54
 );
 
-const double INV_MOD[16] = double[16](
-    1.0lf / 256.0lf, 1.0lf / 255.0lf, 1.0lf / 253.0lf, 1.0lf / 251.0lf,
-    1.0lf / 247.0lf, 1.0lf / 241.0lf, 1.0lf / 239.0lf, 1.0lf / 233.0lf,
-    1.0lf / 229.0lf, 1.0lf / 227.0lf, 1.0lf / 223.0lf, 1.0lf / 211.0lf,
-    1.0lf / 199.0lf, 1.0lf / 197.0lf, 1.0lf / 193.0lf, 1.0lf / 191.0lf
+// Compile-time round(2^25 / m). See docs/algorithm.md for the rounding and overflow bounds.
+#define RECIP(i) (((1u << 25) + uint(MODULI[i]) / 2u) / uint(MODULI[i]))
+const uint INV_MOD[16] = uint[16](
+    RECIP(0), RECIP(1), RECIP(2), RECIP(3), RECIP(4), RECIP(5), RECIP(6), RECIP(7),
+    RECIP(8), RECIP(9), RECIP(10), RECIP(11), RECIP(12), RECIP(13), RECIP(14), RECIP(15)
 );
+#undef RECIP
 
 // M_PROD in 7 x 19-bit limbs
 const int M_LIMBS[7] = int[7](
@@ -178,13 +179,13 @@ void main() {
     uint idx = (pc.symmetric != 0u && col > row) ? col * pc.sum_stride + row : row * pc.sum_stride + col;
 
     int a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0;
-    double q_over_m = 0.0lf;
+    uint turns = 1u << 24; // half a unit for rounding to the nearest multiple of M
 
     // Channel 0 (mod 256)
     {
         int r = sums[idx] & 255;
         int q = (r * M_INV[0]) & 255;
-        q_over_m += double(q) * INV_MOD[0];
+        turns += uint(q) * INV_MOD[0];
         a0 += q * MP[0][0]; a1 += q * MP[0][1]; a2 += q * MP[0][2];
         a3 += q * MP[0][3]; a4 += q * MP[0][4]; a5 += q * MP[0][5]; a6 += q * MP[0][6];
     }
@@ -201,12 +202,12 @@ void main() {
             ur = (rem == 0u) ? 0u : (um - rem);
         }
         int q = int((ur * uint(M_INV[c])) % um);
-        q_over_m += double(q) * INV_MOD[c];
+        turns += uint(q) * INV_MOD[c];
         a0 += q * MP[c][0]; a1 += q * MP[c][1]; a2 += q * MP[c][2];
         a3 += q * MP[c][3]; a4 += q * MP[c][4]; a5 += q * MP[c][5]; a6 += q * MP[c][6];
     }
 
-    int t = int(round(q_over_m));
+    int t = int(turns >> 25);
     a0 -= t * M_LIMBS[0];
     a1 -= t * M_LIMBS[1];
     a2 -= t * M_LIMBS[2];

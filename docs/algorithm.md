@@ -13,6 +13,19 @@ Consumer GPUs are slow at FP64 and have no FP128 hardware, but they are very fas
 - **FP128 (34 channels):** 34 pairwise coprime moduli $\le 256$ (`256, 253, 251, 249, 247, 241, 239, 235, 233, 229, 227, 223, 217, 211, 199, 197, 193, 191, 181, 179, 173, 167, 163, 157, 151, 149, 139, 137, 131, 127, 113, 109, 107, 103`, $M \approx 2^{254.95} < 2^{255}$), 4× `OpUDot` per element for 120-bit (15-byte) splitting, `6×44-bit` signed `int64` limb CRT reconstruction into 256-bit unsigned magnitude, and single-step exact IEEE-754 `binary128` RNE.
 - Both precisions share the exact same `gemm_coopmat_khr.comp` / `gemm_coopmat.comp` / `gemm_dp4a.comp` INT8 matrix multiplication kernels (`Z = 16` or `Z = 34`).
 
+### Choosing the CRT quotient
+
+For a signed integer dot product $S$ and modulus product $M$, the exact limb sum is
+$\sum_c q_c (M/m_c) = tM + S$, where $0 \le q_c < m_c \le 256$.
+The split scale $P$ ensures $|S| \le K 2^{2P} < M/4$, so rounding
+$\sum_c q_c / m_c$ to the nearest integer recovers $t$ with at least $1/4$ to spare.
+
+Both reconstruction shaders use integer reciprocals $F_c = \mathrm{round}(2^{25}/m_c)$.
+The error in $\sum_c q_c F_c / 2^{25}$ is at most $34 \cdot 255 / 2^{26} < 0.00013$,
+so the rounded quotient is unchanged. The accumulator, including the rounding bias,
+is bounded by $2^{24} + 34(2^{25} + 128) < 2^{31}$. Shifting it right by 25 gives
+$t$. The shaders subtract $tM$ from the exact limb sum before rounding to IEEE format.
+
 ## Linear systems
 
 `crtblas.solve` in the Python package solves `a @ x = b` with FP64 inverses from LAPACK and FP128 products:

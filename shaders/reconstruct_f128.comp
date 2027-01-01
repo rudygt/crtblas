@@ -43,15 +43,16 @@ const uint M34_INV[34] = uint[34](
     111u, 45u, 88u, 83u, 141u, 87u, 8u, 5u, 66u, 50u, 82u, 68u, 32u, 18u, 19u, 60u, 96u
 );
 
-const double INV_MOD34[34] = double[34](
-    1.0lf / 256.0lf, 1.0lf / 253.0lf, 1.0lf / 251.0lf, 1.0lf / 249.0lf, 1.0lf / 247.0lf,
-    1.0lf / 241.0lf, 1.0lf / 239.0lf, 1.0lf / 235.0lf, 1.0lf / 233.0lf, 1.0lf / 229.0lf,
-    1.0lf / 227.0lf, 1.0lf / 223.0lf, 1.0lf / 217.0lf, 1.0lf / 211.0lf, 1.0lf / 199.0lf,
-    1.0lf / 197.0lf, 1.0lf / 193.0lf, 1.0lf / 191.0lf, 1.0lf / 181.0lf, 1.0lf / 179.0lf,
-    1.0lf / 173.0lf, 1.0lf / 167.0lf, 1.0lf / 163.0lf, 1.0lf / 157.0lf, 1.0lf / 151.0lf,
-    1.0lf / 149.0lf, 1.0lf / 139.0lf, 1.0lf / 137.0lf, 1.0lf / 131.0lf, 1.0lf / 127.0lf,
-    1.0lf / 113.0lf, 1.0lf / 109.0lf, 1.0lf / 107.0lf, 1.0lf / 103.0lf
+// Compile-time round(2^25 / m). See docs/algorithm.md for the rounding and overflow bounds.
+#define RECIP(i) (((1u << 25) + uint(MODULI34[i]) / 2u) / uint(MODULI34[i]))
+const uint INV_MOD34[34] = uint[34](
+    RECIP(0), RECIP(1), RECIP(2), RECIP(3), RECIP(4), RECIP(5), RECIP(6), RECIP(7),
+    RECIP(8), RECIP(9), RECIP(10), RECIP(11), RECIP(12), RECIP(13), RECIP(14), RECIP(15),
+    RECIP(16), RECIP(17), RECIP(18), RECIP(19), RECIP(20), RECIP(21), RECIP(22), RECIP(23),
+    RECIP(24), RECIP(25), RECIP(26), RECIP(27), RECIP(28), RECIP(29), RECIP(30), RECIP(31),
+    RECIP(32), RECIP(33)
 );
+#undef RECIP
 
 // M34_PROD in 6 x 44-bit limbs
 const int64_t M34_LIMBS[6] = int64_t[6](
@@ -250,13 +251,13 @@ void main() {
     uint idx = row * pc.sum_stride + col;
 
     int64_t a0 = 0l, a1 = 0l, a2 = 0l, a3 = 0l, a4 = 0l, a5 = 0l;
-    double q_over_m = 0.0lf;
+    uint turns = 1u << 24; // half a unit for rounding to the nearest multiple of M
 
     // Channel 0 (mod 256)
     {
         uint ur = uint(sums[idx]) & 255u;
         int64_t q = int64_t((ur * M34_INV[0]) & 255u);
-        q_over_m += double(q) * INV_MOD34[0];
+        turns += uint(q) * INV_MOD34[0];
         a0 += q * MP34[0][0]; a1 += q * MP34[0][1]; a2 += q * MP34[0][2];
         a3 += q * MP34[0][3]; a4 += q * MP34[0][4]; a5 += q * MP34[0][5];
     }
@@ -273,12 +274,12 @@ void main() {
             ur = (rem == 0u) ? 0u : (um - rem);
         }
         int64_t q = int64_t((ur * M34_INV[c]) % um);
-        q_over_m += double(q) * INV_MOD34[c];
+        turns += uint(q) * INV_MOD34[c];
         a0 += q * MP34[c][0]; a1 += q * MP34[c][1]; a2 += q * MP34[c][2];
         a3 += q * MP34[c][3]; a4 += q * MP34[c][4]; a5 += q * MP34[c][5];
     }
 
-    int64_t t = int64_t(round(q_over_m));
+    int64_t t = int64_t(turns >> 25);
     a0 -= t * M34_LIMBS[0];
     a1 -= t * M34_LIMBS[1];
     a2 -= t * M34_LIMBS[2];

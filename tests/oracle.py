@@ -157,13 +157,11 @@ def int_ldexp_exact(val: int, exp_shift: int) -> float:
 def crt_reconstruct_scalar(residues: list[int], exp_shift: int) -> float:
     """Exact arbitrary-precision CRT reconstruction + single-step IEEE RNE."""
     total = 0
-    q_over_m = 0.0
     for c, m in enumerate(MODULI):
         r = residues[c] % m
         q = (r * M_INVERSES[c]) % m
         total += q * M_PARTIALS[c]
-        q_over_m += q / m
-    t = round(q_over_m)
+    t = (total + M_PROD // 2) // M_PROD
     val = total - t * M_PROD
     assert -M_PROD // 2 <= val < M_PROD // 2, f"CRT wrap: {val}"
     return int_ldexp_exact(val, exp_shift)

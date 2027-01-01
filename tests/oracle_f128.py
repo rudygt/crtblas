@@ -245,13 +245,11 @@ def cpu_ozaki_qgemm(A_u64: np.ndarray, B_u64: np.ndarray, P: int | None = None) 
     for i in range(M):
         for j in range(N):
             total = 0
-            qom = 0.0
             for c, m in enumerate(MODULI34):
                 r = int(raw_sums[c, i, j]) % m
                 q = (r * M34_INVERSES[c]) % m
                 total += q * M34_PARTIALS[c]
-                qom += q / m
-            t = round(qom)
+            t = (total + M34_PROD // 2) // M34_PROD
             val = total - t * M34_PROD
             assert -M34_PROD // 2 <= val < M34_PROD // 2
             lo, hi = int_ldexp_f128_exact(val, int(exp_a[i]) + int(exp_b[j]) - 2 * P)

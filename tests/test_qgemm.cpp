@@ -221,6 +221,21 @@ static int run_verify_edge(const char *dev) {
         std::printf("  PASS FP128 limit guards\n");
     }
 
+    // Last K with P=120. Inputs just below one push |S|/M near its maximum on both sides.
+    {
+        constexpr int K = 5792;
+        const __float128 x = nextafterq(1.0Q, 0.0Q);
+        std::vector<crtblas_f128_t> A(2 * K, from_q(x)), B(K, from_q(x));
+        std::fill(A.begin() + K, A.end(), from_q(-x));
+        crtblas_f128_t C[2] = {};
+        crtblas_status_t rc = crtblas_qgemm(
+            ctx, CRTBLAS_ROW_MAJOR, CRTBLAS_NO_TRANS, CRTBLAS_NO_TRANS,
+            2, 1, K, one, A.data(), K, B.data(), 1, zero, C, 1, nullptr);
+        const __float128 expected = K - ldexpq(K, -112);
+        CHECK(rc == CRTBLAS_OK && to_q(C[0]) == expected && to_q(C[1]) == -expected,
+              "FP128 CRT quotient near scale limit (rc=%d)", (int)rc);
+    }
+
     // 6. Reviewer FP128 adversarial counterexamples: spread=7 (exact) vs spread=8 (truncated -> STRICT fallback)
     {
         crtblas_timing_t t{};
